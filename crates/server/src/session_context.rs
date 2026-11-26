@@ -76,6 +76,7 @@ pub(crate) struct SessionRuntimeContext {
     /// the next turn without rebuilding the whole process context graph.
     pub(crate) registry: Arc<StdMutex<Arc<ToolRegistry>>>,
     pub(crate) mcp_manager: Arc<dyn McpManager>,
+    pub(crate) live_workspace_mcp: StdMutex<Option<Arc<dyn McpManager>>>,
     pub(crate) default_model: String,
     pub(crate) model_catalog: Arc<dyn ModelCatalog>,
     pub(crate) skill_catalog: Arc<StdMutex<Box<dyn SkillCatalog + Send>>>,
@@ -171,6 +172,7 @@ impl SessionRuntimeContext {
             child_route_inputs: StdMutex::new(child_route_inputs),
             registry: Arc::new(StdMutex::new(registry)),
             mcp_manager,
+            live_workspace_mcp: StdMutex::new(None),
             default_model,
             model_catalog,
             skill_catalog,
@@ -507,6 +509,7 @@ impl SessionRuntimeContext {
             child_route_inputs: StdMutex::new(child_route_inputs),
             registry,
             mcp_manager,
+            live_workspace_mcp: StdMutex::new(None),
             default_model: provider_default_model,
             model_catalog,
             skill_catalog,
@@ -560,17 +563,13 @@ impl SessionRuntimeContext {
                 &additional_directories,
             )
         };
-        let available_skills_instructions = {
+        let available_skills = {
             let mut skill_catalog = self
                 .skill_catalog
                 .lock()
                 .expect("skill catalog mutex should not be poisoned");
-            match skill_catalog.available_skills_instructions(Some(&cwd), None) {
-                Ok(Some(instructions)) if !instructions.trim().is_empty() => Some(format!(
-                    "<available_skills>\n{}\n</available_skills>",
-                    instructions.trim()
-                )),
-                Ok(_) => None,
+            match skill_catalog.available_skills(Some(&cwd), None) {
+                Ok(available) => available,
                 Err(error) => {
                     tracing::warn!(
                         error = %error,
@@ -582,7 +581,7 @@ impl SessionRuntimeContext {
             }
         };
         session_config.agents_md = self.agents_md.clone();
-        session_config.available_skills_instructions = available_skills_instructions;
+        session_config.set_available_skills(available_skills);
         let mut state = SessionState::new(session_config, cwd);
         state.id = session_id.to_string();
         state
@@ -813,12 +812,19 @@ impl SessionRuntimeContext {
         workspace_root: Option<&Path>,
         force_reload: bool,
     ) -> Result<Vec<SkillRecord>, SkillError> {
+        let watch_for_changes = self
+            .config_store
+            .lock()
+            .expect("app config store mutex")
+            .effective_config()
+            .skills
+            .watch_for_changes;
         let mut skill_catalog = self
             .skill_catalog
             .lock()
             .expect("skill catalog mutex should not be poisoned");
         skill_catalog
-            .discover(workspace_root, force_reload)
+            .discover(workspace_root, force_reload || watch_for_changes)
             .map(|skills| {
                 skills
                     .into_iter()
@@ -839,11 +845,10 @@ impl SessionRuntimeContext {
             .expect("skill catalog mutex should not be poisoned");
         catalog.discover(Some(&state.cwd), true)?;
         let skills = catalog.python_skills(Some(&state.cwd))?;
-        state.config.available_skills_instructions = catalog
-            .available_skills_instructions(Some(&state.cwd), None)?
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| format!("<available_skills>\n{}\n</available_skills>", text.trim()));
-        state.config.installed_python_skills.clear();
+        state
+            .config
+            .set_available_skills(catalog.available_skills(Some(&state.cwd), None)?);
+        state.config.selected_python_skills.clone_from(&skills);
         Ok(skills)
     }
 
@@ -887,7 +892,8 @@ impl SessionRuntimeContext {
             .skill_catalog
             .lock()
             .expect("skill catalog mutex should not be poisoned");
-        let discovered_skills = skill_catalog.discover(workspace_root, false)?;
+        let discovered_skills =
+            skill_catalog.discover(workspace_root, /*force_reload*/ true)?;
 
         let mut parts = Vec::new();
         let mut images = Vec::new();
@@ -1043,7 +1049,7 @@ pub(crate) struct ResolvedInput {
     pub(crate) image_paths: Vec<std::path::PathBuf>,
 }
 
-fn core_skill_record_to_protocol(record: devo_core::CoreSkillRecord) -> SkillRecord {
+pub(crate) fn core_skill_record_to_protocol(record: devo_core::CoreSkillRecord) -> SkillRecord {
     SkillRecord {
         id: record.id.0.to_string(),
         name: record.name,

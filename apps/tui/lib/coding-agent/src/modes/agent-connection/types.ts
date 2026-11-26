@@ -338,6 +338,13 @@ export interface AgentConnectionModelCycleResult {
 	isScoped: boolean;
 }
 
+export interface AgentConnectionTurnRecovery {
+	turnId: string;
+	revision: number;
+	attempt: number;
+	reason: string;
+}
+
 export interface AgentConnectionState {
 	activeSessionId?: string;
 	cwd: string;
@@ -351,6 +358,7 @@ export interface AgentConnectionState {
 	isCompacting: boolean;
 	isBashRunning: boolean;
 	retryAttempt: number;
+	turnRecovery?: AgentConnectionTurnRecovery;
 	steeringMode: AgentConnectionQueueMode;
 	followUpMode: AgentConnectionQueueMode;
 	sessionFile?: string;
@@ -647,6 +655,7 @@ export type AgentConnectionSessionEvent =
 	| AgentEvent
 	| { type: "ipython_sent_agent_message"; toolCallId: string; message: KernelSentAgentMessage }
 	| { type: "session_action_update"; actions: SessionActionSnapshot }
+	| { type: "session_lifecycle"; action: "turn_recovery"; recovery?: AgentConnectionTurnRecovery }
 	| {
 			type: "compaction_start";
 			reason: "manual" | "threshold" | "overflow" | "requested";

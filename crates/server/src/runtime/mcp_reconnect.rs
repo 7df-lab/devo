@@ -43,6 +43,8 @@ impl ServerRuntime {
         };
         let name = params.name.trim().to_string();
         let server_id = McpServerId(name.clone());
+        self.live_mcp_manager(&self.deps.process_context, None)
+            .await;
         let manager = &self.deps.process_context.mcp_manager;
         let _reservation = {
             let mut reconnecting = self

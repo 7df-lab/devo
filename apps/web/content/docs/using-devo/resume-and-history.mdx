@@ -45,6 +45,17 @@ that session appears in the list.
 When you select a session, Devo clears the current visible state and switches
 to the selected session.
 
+## Continue A Paused Turn
+
+When a model request still fails after automatic retries, Devo can save the
+current turn for recovery. Use `/continue` in the TUI or **Continue** on Desktop
+to pick up from the saved context. Send a message while the turn is paused to
+include new instructions in that same turn. Pending agent messages remain in
+queue order.
+
+To move on to a new task, use `/discard-recovery` or choose **Start new task**
+on Desktop, then send your message.
+
 ## What History Contains
 
 Restored history is replay-friendly. It includes visible transcript items such

@@ -39,6 +39,15 @@ Resume browser 在 bottom pane 中打开。当 active session 出现在列表里
 
 选择 session 后，Devo 会清空当前可见状态并切换到所选 session。
 
+## 继续暂停的 turn
+
+模型请求在自动重试后仍失败时，Devo 可以保存当前 turn 以便恢复。在 TUI 中输入
+`/continue`，或在 Desktop 上点击「继续」，即可从保存的上下文接着执行。暂停时发送消息，
+补充指令会带入原 turn。待处理的子代理消息仍按队列顺序投递。
+
+想换任务时，可以输入 `/discard-recovery`，或在 Desktop 上选择「开始新任务」，
+然后发送新消息。
+
 ## History 包含什么
 
 恢复的 history 适合 replay。它包括可见 transcript items，例如：

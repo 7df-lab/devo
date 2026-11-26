@@ -1,6 +1,8 @@
 //! MCP operations use the session manager; credentials never enter host replies.
 
-use devo_core::McpStartupState;
+use std::sync::Arc;
+
+use devo_core::{McpManager, McpStartupState};
 use serde_json::{Value, json};
 
 use super::{
@@ -8,9 +10,16 @@ use super::{
     plan_mode_denies_mutation, synthetic_tool_call_id,
 };
 
+pub(super) async fn live_manager(bridge: &HostBridge) -> Option<Arc<dyn McpManager>> {
+    if let Some((runtime, context)) = bridge.runtime().zip(bridge.runtime_context.as_ref()) {
+        return Some(runtime.live_mcp_manager(context, Some(&bridge.cwd)).await);
+    }
+    bridge.mcp_manager.clone()
+}
+
 /// Return observed connection state without starting servers or exposing config.
 pub(crate) async fn handle_mcp_list_servers(bridge: &HostBridge) -> Value {
-    let Some(manager) = bridge.mcp_manager.as_ref() else {
+    let Some(manager) = live_manager(bridge).await else {
         return error_reply("mcp manager not available on this host bridge");
     };
     let mut statuses = match manager.statuses().await {
@@ -36,7 +45,7 @@ pub(crate) async fn handle_mcp_call(bridge: &HostBridge, params: &Value) -> Valu
     if plan_mode_denies_mutation(bridge) {
         return deny_plan_mutation("mcp.call");
     }
-    let Some(manager) = bridge.mcp_manager.as_ref() else {
+    let Some(manager) = live_manager(bridge).await else {
         return error_reply("mcp manager not available on this host bridge");
     };
     let server = params
@@ -98,7 +107,7 @@ pub(crate) async fn handle_mcp_list_tools(bridge: &HostBridge, params: &Value) -
     };
     // Listing is read-only; skip Ask. Refreshing one configured server lists its
     // tools once and avoids discovering every server for this per-server API.
-    let Some(manager) = bridge.mcp_manager.as_ref() else {
+    let Some(manager) = live_manager(bridge).await else {
         return error_reply("mcp manager not available on this host bridge");
     };
     let server_id = devo_core::McpServerId(server.to_string());

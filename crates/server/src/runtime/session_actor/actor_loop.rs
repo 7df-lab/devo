@@ -134,11 +134,12 @@ pub(super) async fn run_session_actor(
                 let pending_count = queue
                     .iter()
                     .filter(|item| {
-                        matches!(
-                            &item.kind,
-                            devo_core::PendingInputKind::UserText { .. }
-                                | devo_core::PendingInputKind::UserInput { .. }
-                        )
+                        !crate::runtime::handlers::queue_steer::is_parked_host_input(item)
+                            && matches!(
+                                &item.kind,
+                                devo_core::PendingInputKind::UserText { .. }
+                                    | devo_core::PendingInputKind::UserInput { .. }
+                            )
                     })
                     .count();
                 let _ = reply.send(PendingQueueSnapshot { pending_count });
@@ -161,14 +162,13 @@ pub(super) async fn run_session_actor(
                     require_idle_session,
                     "PopQueuedTurnInput"
                 );
-                let popped = if queue
-                    .front()
-                    .is_some_and(crate::runtime::handlers::queue_steer::requires_queue_review)
-                {
-                    None
-                } else {
-                    queue.pop_front().and_then(pop_queued_turn_input_data)
+                use crate::runtime::handlers::queue_steer::{
+                    inbox_head_index, requires_queue_review,
                 };
+                let popped = inbox_head_index(&queue)
+                    .filter(|&index| !requires_queue_review(&queue[index]))
+                    .and_then(|index| queue.remove(index))
+                    .and_then(pop_queued_turn_input_data);
                 let _ = reply.send(popped);
             }
             #[cfg(test)]
@@ -478,6 +478,11 @@ pub(super) async fn run_session_actor(
                 runtime_context,
             } => {
                 state.runtime_context = runtime_context;
+                if state.core.cwd != cwd {
+                    state.core.config.set_available_skills(/*available*/ None);
+                    state.core.config.selected_python_skills.clear();
+                    state.core.config.installed_python_skills.clear();
+                }
                 state.core.cwd = cwd.clone();
                 state.summary.cwd = cwd;
                 state.summary.version = state.summary.version.saturating_add(1);
@@ -772,6 +777,7 @@ fn ensure_session_context_locked(state: &mut SessionActorState, turn_config: &Tu
         &state.core.cwd,
         locked_agents_snapshot,
         state.core.config.available_skills_instructions.clone(),
+        state.core.config.available_skill_entries.clone(),
     ));
 }
 

@@ -130,6 +130,13 @@ progress through server notifications.
 
 - `turn/start`: start a Devo turn with the Native turn request shape.
 - `turn/steer`: send steering input directly to the active turn.
+- `turn/recovery/read` and `turn/resume`: inspect and resume a paused turn. An
+  optional `input` on resume is stored with the recovery revision and reaches
+  the first resumed model request. Ordinary follow-ups remain queued while
+  recovery is available. `turn/start` returns `TurnRecoveryRequired` until the
+  saved turn is resolved.
+- `session/interrupt` with the `recovery` scope takes a session ID, expected turn
+  ID, and recovery revision. It discards that saved attempt.
 - `turn/read`: read a turn snapshot.
 
 ### Queue methods

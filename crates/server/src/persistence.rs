@@ -1440,18 +1440,24 @@ impl RolloutStore {
                 recovered.summary.session_id()
             );
         }
-        if let Some(turn) = &recovered.latest_turn {
-            let execution = devo_core::durable_execution::read_execution_replay_for_session(
-                rollout_path,
-                &turn.turn_id(),
-                &session_id,
-            )?;
-            if execution.has_checkpoint {
-                recovered.core_session.lock().await.set_prompt_messages(
-                    devo_core::history::response_items_to_messages(&execution.items),
-                );
-            }
-        }
+        let checkpoint = recovered
+            .latest_turn
+            .as_ref()
+            .map(|turn| {
+                devo_core::durable_execution::read_execution_replay_for_session(
+                    rollout_path,
+                    &turn.turn_id(),
+                    &session_id,
+                )
+            })
+            .transpose()?
+            .filter(|execution| execution.has_checkpoint);
+        let checkpoint_anchor = recovered
+            .latest_turn
+            .as_ref()
+            .and_then(|turn| recovered.turns_by_id.get(&turn.turn_id()))
+            .and_then(|turn| turn.extras.turn_context.as_ref())
+            .and_then(|context| context.prompt_checkpoint_anchor.clone());
         // Absolute path is actor-owned; Native Session does not expose it.
         recovered.rollout_path = Some(rollout_path.to_path_buf());
         recovered.summary.session_dir = self.session_dir_for(rollout_path, &session_id);
@@ -1520,13 +1526,34 @@ impl RolloutStore {
                         )
                     })
                     .unwrap_or(rebuilt_messages);
+                let mut core = recovered.core_session.lock().await;
+                if let Some(execution) = checkpoint.as_ref()
+                    && execution.completed
+                    && checkpoint_anchor.as_ref().is_some_and(|anchor| {
+                        anchor.leaf_id == history.leaf_id
+                            && anchor.leaf_epoch == history.leaf_epoch
+                            && anchor.compaction_summary_id
+                                == compaction_snapshot
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.summary_item_id)
+                    })
+                {
+                    // A matching completed checkpoint also preserves hidden extension updates.
+                    core.restore_prompt_checkpoint(devo_core::history::response_items_to_messages(
+                        &execution.items,
+                    ));
+                } else {
+                    core.set_prompt_messages(prompt_messages);
+                }
                 recovered.latest_compaction_snapshot = compaction_snapshot;
-                recovered
-                    .core_session
-                    .lock()
-                    .await
-                    .set_prompt_messages(prompt_messages);
+                drop(core);
+                return Ok(recovered);
             }
+        }
+        if let Some(execution) = checkpoint {
+            recovered.core_session.lock().await.set_prompt_messages(
+                devo_core::history::response_items_to_messages(&execution.items),
+            );
         }
         Ok(recovered)
     }
@@ -2875,19 +2902,17 @@ impl ReplayState {
         core_session.session_context = self
             .session_context
             .or_else(|| replayed.extras.session_context.clone());
-        // Skills are environment state, not conversation content: a restart
-        // must re-advertise what is actually on disk (bundle updates, user
-        // edits). Without this, a session restored from its rollout keeps
-        // advertising the skills snapshot captured when it was created —
-        // forever, across every restart. Refresh only the skills block from
-        // the freshly built session config; the rest of the snapshot stays
-        // locked per session (prompt-cache stability).
-        if let Some(context) = core_session.session_context.as_mut() {
-            context.available_skills = core_session.config.available_skills_instructions.clone();
-        }
+        // The next query advertises the live catalog after the locked prefix.
         core_session.latest_turn_context = self.latest_turn_context.clone();
         if let Some(latest_turn_context) = core_session.latest_turn_context.as_ref() {
             core_session.collaboration_mode = latest_turn_context.collaboration_mode;
+            if !latest_turn_context.prompt_python_skills.is_empty()
+                && let Some(context) = core_session.session_context.as_mut()
+            {
+                context
+                    .installed_python_skills
+                    .clone_from(&latest_turn_context.prompt_python_skills);
+            }
         }
         if let Some(mode) = replayed.extras.collaboration_mode {
             core_session.collaboration_mode = mode;

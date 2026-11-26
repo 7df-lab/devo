@@ -163386,6 +163386,35 @@
               }
             },
             {
+              "description": "Discard the specified saved attempt without interrupting live work.",
+              "type": "object",
+              "required": [
+                "expectedTurnId",
+                "recoveryRevision",
+                "scope",
+                "sessionId"
+              ],
+              "properties": {
+                "expectedTurnId": {
+                  "$ref": "#/definitions/TurnId"
+                },
+                "recoveryRevision": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0.0
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "recovery"
+                  ]
+                },
+                "sessionId": {
+                  "$ref": "#/definitions/SessionId"
+                }
+              }
+            },
+            {
               "type": "object",
               "required": [
                 "itemId",
@@ -163422,6 +163451,9 @@
               }
             }
           ]
+        },
+        "TurnId": {
+          "type": "string"
         }
       }
     },
@@ -163454,6 +163486,35 @@
               "type": "string",
               "enum": [
                 "session"
+              ]
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            }
+          }
+        },
+        {
+          "description": "Discard the specified saved attempt without interrupting live work.",
+          "type": "object",
+          "required": [
+            "expectedTurnId",
+            "recoveryRevision",
+            "scope",
+            "sessionId"
+          ],
+          "properties": {
+            "expectedTurnId": {
+              "$ref": "#/definitions/TurnId"
+            },
+            "recoveryRevision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "recovery"
               ]
             },
             "sessionId": {
@@ -163503,6 +163564,9 @@
           "type": "string"
         },
         "SessionId": {
+          "type": "string"
+        },
+        "TurnId": {
           "type": "string"
         }
       }
@@ -223157,6 +223221,16 @@
         "idempotencyKey": {
           "type": "string"
         },
+        "input": {
+          "description": "Optional user direction to apply before the first resumed model request.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/UserInput"
+          }
+        },
         "recoveryRevision": {
           "type": "integer",
           "format": "uint64",
@@ -223167,11 +223241,165 @@
         }
       },
       "definitions": {
+        "ImageDetail": {
+          "type": "string",
+          "enum": [
+            "low",
+            "high",
+            "auto"
+          ]
+        },
         "SessionId": {
           "type": "string"
         },
         "TurnId": {
           "type": "string"
+        },
+        "UserInput": {
+          "description": "One submission = one `UserMessage` item whose content is a list of parts.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "text",
+                "type"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "text"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "uri"
+              ],
+              "properties": {
+                "detail": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ImageDetail"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mimeType": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "image"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "path",
+                "type"
+              ],
+              "properties": {
+                "detail": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ImageDetail"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "localImage"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Experimental; not part of the v1 guaranteed modalities.",
+              "type": "object",
+              "required": [
+                "type",
+                "uri"
+              ],
+              "properties": {
+                "mimeType": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "audio"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "name",
+                "type"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "skill"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "uri"
+              ],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "mention"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
         }
       }
     },
@@ -226941,7 +227169,7 @@
     "TurnStartParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "TurnStartParams",
-      "description": "Precondition: the session is idle; otherwise `TURN_ALREADY_ACTIVE`. What \"send while busy\" means (queue vs. steer) is a client-side choice, not a server policy.",
+      "description": "Starts a new turn when the session is idle and has no queued input or saved recovery. Admit follow-ups through `session/queue/push` or continue a saved turn through `turn/resume`.",
       "type": "object",
       "required": [
         "idempotencyKey",

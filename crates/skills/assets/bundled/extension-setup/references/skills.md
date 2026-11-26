@@ -19,6 +19,8 @@ Two skills with the same name at different paths can coexist in the catalog and 
 
 ## Verify discovery and use
 
-Check the expected `name`, `path`, and `enabled` state in the target workspace's skill catalog. In the TUI, use the skill picker. A Native client can refresh the catalog with `skill/list` using the target session's `cwd` and `forceReload: true`. If the running backend still shows the previous catalog after a file edit, reload the catalog before verifying the skill. For an existing disabled skill, the client can use `skill/set_enabled` with `cwd`, `path`, and `enabled` when enablement was requested.
+In a Python cell, use `import rlm.skill`, then `await rlm.skill.list_skills()` to refresh the catalog and `await rlm.skill.read_skill(name, path=path)` to check the installed entrypoint. Check the expected `name`, `path`, and `enabled` state. New files are picked up automatically at the next turn. If a previously listed skill is temporarily unreadable during an edit, its last discovered metadata can still appear while reading the instructions reports the error.
+
+In the TUI, `/skills` shows the catalog. With a Native connection, `skill/list` accepts the target session's `cwd` and `forceReload: true`. A CLI with Native stdio support can connect through `devo server --transport stdio` under the same `DEVO_HOME`. For an existing disabled skill, `skill/set_enabled` takes `cwd`, `path`, and `enabled` when enablement is requested.
 
 Where available, load the new instructions with Devo's skill tool or use the skill picker. In a fresh view of the catalog, `$name` invokes a skill by name when the name is unambiguous. Test scripts or a representative workflow separately from discovery when safe. If you only verified the files on disk, report the runtime check as pending.

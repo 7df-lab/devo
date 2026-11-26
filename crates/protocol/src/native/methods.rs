@@ -365,6 +365,7 @@ pub static NATIVE_METHODS: &[MethodSpec] = &[
         error_codes: &[
             codes::SESSION_NOT_FOUND,
             codes::TURN_ALREADY_ACTIVE,
+            codes::TURN_RECOVERY_REQUIRED,
             codes::IDEMPOTENCY_CONFLICT,
             codes::UNSUPPORTED_MODALITY,
         ],

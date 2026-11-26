@@ -715,13 +715,17 @@ export type TurnRecoveryReadParams = { sessionId: SessionId, };
 
 export type TurnRecoveryReadResult = { recovery: TurnRecovery | null, };
 
-export type TurnResumeParams = { sessionId: SessionId, expectedTurnId: TurnId, recoveryRevision: bigint, idempotencyKey: string, };
+export type TurnResumeParams = { sessionId: SessionId, expectedTurnId: TurnId, recoveryRevision: bigint, idempotencyKey: string,
+/**
+ * Optional user direction to apply before the first resumed model request.
+ */
+input?: Array<UserInput> | null, };
 
 export type TurnResumeResult = { turn: Turn, attempt: number, };
 
 export type TurnInputDisposition = "started" | "queued" | "steered";
 
-export type SessionInterruptScope = { "scope": "session", sessionId: SessionId, } | { "scope": "task", itemId: ItemId, } | { "scope": "command", processId: string, };
+export type SessionInterruptScope = { "scope": "session", sessionId: SessionId, } | { "scope": "recovery", sessionId: SessionId, expectedTurnId: TurnId, recoveryRevision: bigint, } | { "scope": "task", itemId: ItemId, } | { "scope": "command", processId: string, };
 
 export type SessionInterruptParams = { scope: SessionInterruptScope, };
 

@@ -53,7 +53,9 @@ if child is not None:
   It is consumed at the next safe model/tool boundary, without interrupting an active
   model call or tool. Strict FIFO applies: it cannot overtake earlier follow-up or
   held input, so it may wait until a later turn. An idle eligible session wakes.
-  There is no `delivery_mode` argument and no promotion of already queued messages.
+  Use `receiver_role="parent", delivery_mode="steer"` when the parent needs
+  to see a status update or a request for direction at its next safe model
+  boundary. The same FIFO rules apply, including during turn recovery.
   Self messages preserve agent provenance and cannot grant human authorization.
   All targets use the same ordered inbox. A receipt with `deliveryStatus: "queued"`
   and `queueItemId` means durable admission (in-memory for ephemeral sessions),

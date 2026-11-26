@@ -2664,6 +2664,114 @@ async fn query_locks_system_prompt_and_environment_prefix_per_session() {
 }
 
 #[tokio::test]
+async fn extension_updates_preserve_the_provider_request_prefix() -> Result<(), serde_json::Error> {
+    let mut fixtures = CapturingFixtures::new("extension-prefix");
+    let ipython = IpythonHandler::new();
+    let mut registry = ToolRegistryBuilder::new();
+    registry.push_spec_with_exposure(ipython.spec().clone(), ToolExposure::Direct);
+    registry.register_handler("ipython", Arc::new(ipython));
+    fixtures.registry = Arc::new(registry.build());
+    fixtures.runtime = ToolRuntime::new_without_permissions(Arc::clone(&fixtures.registry));
+    let (mut session, _, _) = empty_query_env("first request");
+    let turn_config = TurnConfig::new(Model::default(), /*reasoning_effort_selection*/ None);
+    let retained_skill = "- retained-skill (path: retained)".to_string();
+    let initial_rows = ["- old-skill (path: old)".into(), retained_skill.clone()];
+    let initial_catalog = crate::skills::render_available_skills_body(&[], &initial_rows);
+    session.config.available_skills_instructions = Some(format!(
+        "<available_skills>\n{initial_catalog}\n</available_skills>"
+    ));
+    session.config.installed_python_skills = vec!["old_binding".into()];
+    fixtures
+        .query(
+            &mut session,
+            &turn_config,
+            QueryOptions {
+                mcp_server_names: Some(vec!["old-server".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("first request");
+
+    let live_rows = vec![retained_skill, "- new-skill (path: new)".into()];
+    let live_catalog = crate::skills::render_available_skills_body(&[], &live_rows);
+    session.config.available_skills_instructions = Some(format!(
+        "<available_skills>\n{live_catalog}\n</available_skills>"
+    ));
+    session.config.available_skill_entries = Some(live_rows);
+    session.config.installed_python_skills = vec!["new_binding".into()];
+    for (input, mcp_server_names) in [
+        (
+            "request after installation",
+            Some(vec!["new-server".into()]),
+        ),
+        ("request while the MCP catalog is unavailable", None),
+    ] {
+        session.push_message(Message::user(input));
+        fixtures
+            .query(
+                &mut session,
+                &turn_config,
+                QueryOptions {
+                    mcp_server_names,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("follow-up request");
+    }
+
+    let captured = fixtures.requests.lock().expect("capture requests");
+    let [first, second, third] = captured.as_slice() else {
+        panic!("expected three provider requests");
+    };
+    assert_eq!(
+        first.tools.as_ref().expect("tool definitions")[0].name,
+        "ipython"
+    );
+    for (before, after) in [(first, second), (second, third)] {
+        assert_eq!(before.system, after.system);
+        assert_eq!(
+            serde_json::to_value(&before.tools)?,
+            serde_json::to_value(&after.tools)?
+        );
+        assert_eq!(
+            serde_json::to_value(&before.messages)?,
+            serde_json::to_value(&after.messages[..before.messages.len()])?,
+        );
+    }
+    for update in [
+        "Removed from Skills: old-skill",
+        "Added to Skills: new-skill",
+        "Removed from Python skill bindings: old_binding",
+        "Added to Python skill bindings: new_binding",
+        "Removed from MCP servers: old-server",
+        "Added to MCP servers: new-server",
+    ] {
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|message| message_contains(message, update)),
+            "{update}"
+        );
+    }
+    assert!(
+        !second.messages[first.messages.len()..]
+            .iter()
+            .any(|message| message_contains(message, "retained-skill"))
+    );
+    assert!(
+        !third.messages[second.messages.len()..]
+            .iter()
+            .any(|message| message_contains(message, "<extension_updates>"))
+    );
+    Ok::<(), serde_json::Error>(())
+}
+
+#[tokio::test]
 async fn query_publishes_last_model_request_for_prefix_reuse() {
     let fixtures = CapturingFixtures::new("capturing-provider");
     let (mut session, _, _) = empty_query_env("hello");

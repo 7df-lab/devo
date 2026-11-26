@@ -3,6 +3,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use devo_protocol::native::ids::SessionId;
 
+use super::super::handlers::queue_steer::{inbox_head_index, requires_queue_review};
 use super::super::*;
 use super::types::{ExecuteTurnRequest, QueuedTurnInput};
 
@@ -39,11 +40,13 @@ impl ServerRuntime {
             return;
         };
         if reservation.active_turn.is_some()
-            || reservation
-                .pending_turn_queue
-                .lock()
-                .expect("pending turn queue mutex should not be poisoned")
-                .is_empty()
+            || inbox_head_index(
+                &reservation
+                    .pending_turn_queue
+                    .lock()
+                    .expect("pending queue mutex poisoned"),
+            )
+            .is_none()
         {
             return;
         }
@@ -71,7 +74,7 @@ impl ServerRuntime {
         // A newer turn (for example a message-edit replacement) may have won
         // admission since the old turn released its runtime handles. Never
         // drain or overwrite that execution, even for an Always-policy kick.
-        if self.runtime_active_turn_id(session_id).await.is_some() {
+        if self.queue_drain_blocked(session_id).await {
             return false;
         }
         let (queued, turn, turn_config) = loop {
@@ -186,7 +189,7 @@ impl ServerRuntime {
         let state_change_guard = session_handle.lock_state_change().await;
         // Post-turn scheduling is spawned after cleanup, not atomically with
         // it. Another turn can already own admission by the time we get here.
-        if self.runtime_active_turn_id(session_id).await.is_some() {
+        if self.queue_drain_blocked(session_id).await {
             return false;
         }
         let queue_len_before = session_handle
@@ -291,6 +294,21 @@ impl ServerRuntime {
         true
     }
 
+    /// Check while holding the session's admission gate. A scheduler may have
+    /// been spawned by an earlier turn before a later turn became recoverable.
+    async fn queue_drain_blocked(&self, session_id: SessionId) -> bool {
+        if self.runtime_active_turn_id(session_id).await.is_some() {
+            return true;
+        }
+        match self.turn_recovery(session_id).await {
+            Ok(recovery) => recovery.is_some(),
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "queue drain could not check turn recovery");
+                true
+            }
+        }
+    }
+
     async fn pop_next_queued_turn_input(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -307,8 +325,8 @@ impl ServerRuntime {
                 .pending_turn_queue
                 .lock()
                 .expect("pending queue mutex poisoned");
-            let item = queue.front()?.clone();
-            if crate::runtime::handlers::queue_steer::requires_queue_review(&item) {
+            let item = queue[inbox_head_index(&queue)?].clone();
+            if requires_queue_review(&item) {
                 return None;
             }
             if !reservation.ephemeral {

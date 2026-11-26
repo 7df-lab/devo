@@ -40,6 +40,10 @@ pub struct SessionConfig {
     pub permission_profile: RuntimePermissionProfile,
     pub agents_md: AgentsMdConfig,
     pub available_skills_instructions: Option<String>,
+    /// Entries selected by the skill renderer before it wraps them in Markdown.
+    pub available_skill_entries: Option<Vec<String>>,
+    /// Most recent successful Python skill selection for this session's workspace.
+    pub selected_python_skills: Vec<crate::skills::PythonSkill>,
     /// Successfully bound Python skills, refreshed at the host turn boundary.
     pub installed_python_skills: Vec<String>,
     /// Active sandbox profile name for child processes spawned by tools.
@@ -75,9 +79,24 @@ impl Default for SessionConfig {
             permission_profile,
             agents_md: AgentsMdConfig::default(),
             available_skills_instructions: None,
+            available_skill_entries: None,
+            selected_python_skills: Vec::new(),
             installed_python_skills: Vec::new(),
             sandbox_profile: Some("workspace".to_string()),
         }
+    }
+}
+
+impl SessionConfig {
+    pub fn set_available_skills(&mut self, available: Option<crate::skills::AvailableSkills>) {
+        self.available_skills_instructions = available.as_ref().map(|available| {
+            let body = crate::skills::render_available_skills_body(
+                &available.skill_root_lines,
+                &available.skill_lines,
+            );
+            format!("<available_skills>\n{}\n</available_skills>", body.trim())
+        });
+        self.available_skill_entries = available.map(|available| available.skill_lines);
     }
 }
 
@@ -305,6 +324,7 @@ pub struct SessionState {
     pub prompt_messages: Option<Vec<Message>>,
     pub session_context: Option<SessionContext>,
     pub latest_turn_context: Option<TurnContext>,
+    pub(crate) prompt_extensions: Option<crate::context::extensions::ExtensionCatalog>,
     pub active_goal: Option<SessionGoalState>,
     pub collaboration_mode: CollaborationMode,
     pub cwd: PathBuf,
@@ -347,6 +367,7 @@ impl SessionState {
             prompt_messages: None,
             session_context: None,
             latest_turn_context: None,
+            prompt_extensions: None,
             active_goal: None,
             collaboration_mode: CollaborationMode::Build,
             cwd,
@@ -376,6 +397,7 @@ impl SessionState {
             prompt_messages: self.prompt_messages.clone(),
             session_context: self.session_context.clone(),
             latest_turn_context: self.latest_turn_context.clone(),
+            prompt_extensions: self.prompt_extensions.clone(),
             active_goal: self.active_goal.clone(),
             collaboration_mode: self.collaboration_mode,
             cwd: self.cwd.clone(),
@@ -439,10 +461,21 @@ impl SessionState {
 
     pub fn set_prompt_messages(&mut self, messages: Vec<Message>) {
         self.prompt_messages = Some(messages);
+        self.prompt_extensions = None;
+    }
+
+    /// Restore the exact acknowledged prompt and its advertised catalog.
+    pub fn restore_prompt_checkpoint(&mut self, messages: Vec<Message>) {
+        self.prompt_messages = Some(messages);
+        self.prompt_extensions = self
+            .latest_turn_context
+            .as_ref()
+            .and_then(|context| context.prompt_extensions.clone());
     }
 
     pub fn clear_prompt_messages(&mut self) {
         self.prompt_messages = None;
+        self.prompt_extensions = None;
     }
 
     pub fn set_active_goal(&mut self, goal: ThreadGoal) {

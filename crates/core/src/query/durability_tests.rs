@@ -160,7 +160,7 @@ async fn acknowledged_final_response_only_finishes_bookkeeping() {
 }
 
 #[tokio::test]
-async fn resumed_compaction_uses_checkpoint_positions_for_resolved_human_inputs() {
+async fn resumed_compaction_protects_checkpointed_and_new_recovery_inputs() {
     let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
     session.config.token_budget = crate::context::TokenBudget::new(24_000, 1024);
     let inputs = [
@@ -194,6 +194,19 @@ async fn resumed_compaction_uses_checkpoint_positions_for_resolved_human_inputs(
     let mut replay = ExecutionReplay::default();
     replay.apply(&checkpoint).unwrap();
     assert_eq!(replay.turn_input_indices, vec![0, 1, 2, 4]);
+    let recovery_input = Message {
+        role: Role::User,
+        content: vec![
+            ContentBlock::Text {
+                text: "Use this updated graph when resuming.".into(),
+            },
+            ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data_base64: "dXBkYXRlZA==".into(),
+            },
+        ],
+    };
+    history.push(recovery_input.clone());
     session.set_prompt_messages(history);
     let journal = Arc::new(Journal {
         state: Mutex::new(replay),
@@ -230,7 +243,8 @@ async fn resumed_compaction_uses_checkpoint_positions_for_resolved_human_inputs(
                 Message::user("Inspect the attached graph. Preserve its labels."),
                 inputs[3].clone(),
             ],
-            journal: Some(journal),
+            recovery_user_inputs: vec![recovery_input.clone()],
+            journal: Some(journal.clone()),
             compaction_provider: Some(summary),
             ..Default::default()
         },
@@ -239,11 +253,17 @@ async fn resumed_compaction_uses_checkpoint_positions_for_resolved_human_inputs(
     .unwrap();
     let sent = serde_json::to_string(&requests.lock().unwrap()[0].messages).unwrap();
     assert!(sent.contains("<compaction_summary>") && !sent.contains("old observation"));
-    let retained: Vec<_> = session
-        .prompt_source_messages()
-        .iter()
-        .filter(|m| inputs.contains(m))
-        .cloned()
+    assert!(sent.contains("Use this updated graph when resuming."));
+    let expected: Vec<_> = inputs
+        .into_iter()
+        .chain([recovery_input])
+        .flat_map(crate::message_to_response_items)
         .collect();
-    assert_eq!(retained, inputs);
+    let replay = journal.replay().await.unwrap();
+    let retained: Vec<_> = replay
+        .turn_input_indices
+        .iter()
+        .map(|&index| replay.items[index].clone())
+        .collect();
+    assert_eq!(retained, expected);
 }

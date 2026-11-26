@@ -56,8 +56,11 @@ impl ServerRuntime {
             ToolAgentScope::Parent
         };
         let agent_tool_policy = state.agent_tool_policy;
-        let session_tool_registry = self.tool_registry_for_actor_state(state);
         let runtime_context = Arc::clone(&state.runtime_context);
+        let mcp_manager = self
+            .live_mcp_manager(&runtime_context, Some(&state.core.cwd))
+            .await;
+        let session_tool_registry = self.tool_registry_for_actor_state(state);
         let mut turn_config = turn_config.clone();
         self.suppress_rejected_hosted_tools(&runtime_context, &mut turn_config);
         let turn_goal = match &input_mode {
@@ -70,9 +73,8 @@ impl ServerRuntime {
                     .map(crate::goal::Goal::to_thread_goal)
             }
             super::super::TurnInputMode::HiddenGoalContinuation { goal } => Some(goal.clone()),
-            super::super::TurnInputMode::ApprovalResume | super::super::TurnInputMode::Recovery => {
-                None
-            }
+            super::super::TurnInputMode::ApprovalResume
+            | super::super::TurnInputMode::Recovery { .. } => None,
         };
         state.core.config.token_budget = turn_config
             .token_budget_for_session(state.core.config.effective_context_window_override);
@@ -86,7 +88,7 @@ impl ServerRuntime {
         );
         if let Some(goal) = turn_goal {
             state.core.set_active_goal(goal);
-        } else if !matches!(input_mode, super::super::TurnInputMode::Recovery) {
+        } else if !matches!(input_mode, super::super::TurnInputMode::Recovery { .. }) {
             state.core.clear_active_goal();
         }
         let input_start = state.core.prompt_source_messages().len();
@@ -100,12 +102,26 @@ impl ServerRuntime {
             }
         }
         let mut turn_user_inputs = Vec::new();
+        let (recovery_input_ids, recovery_user_inputs) = match &input_mode {
+            TurnInputMode::Recovery {
+                input_start,
+                input_ids,
+            } => (
+                input_ids.as_slice(),
+                state.core.prompt_source_messages()[*input_start..].to_vec(),
+            ),
+            TurnInputMode::VisibleUserMessage
+            | TurnInputMode::ApprovalResume
+            | TurnInputMode::HostMessage(_)
+            | TurnInputMode::HiddenGoalContinuation { .. } => (&[][..], Vec::new()),
+        };
         match input_mode {
             super::super::TurnInputMode::VisibleUserMessage => {
                 turn_user_inputs
                     .extend_from_slice(&state.core.prompt_source_messages()[input_start..]);
             }
-            super::super::TurnInputMode::Recovery | super::super::TurnInputMode::ApprovalResume => {
+            super::super::TurnInputMode::Recovery { .. }
+            | super::super::TurnInputMode::ApprovalResume => {
                 // Older checkpoints lack resolved input positions. Native text is a
                 // fallback hint; current checkpoints restore the exact text and images.
                 let stream = state.stream.lock().await;
@@ -116,6 +132,7 @@ impl ServerRuntime {
                 let mut seen = std::collections::HashSet::new();
                 for record in state.persisted_turn_items.iter().chain(live) {
                     if record.turn_id == turn_id
+                        && !recovery_input_ids.contains(&record.item_id)
                         && let devo_protocol::native::item::Item::UserMessage {
                             origin: None,
                             content,
@@ -283,11 +300,10 @@ impl ServerRuntime {
         let python_skills = runtime_context
             .refresh_skill_context(&mut state.core)
             .unwrap_or_else(|error| {
-                tracing::warn!(%error, "skill catalog unavailable; omitting skill bindings");
-                state.core.config.available_skills_instructions = None;
-                state.core.config.installed_python_skills.clear();
-                Vec::new()
+                tracing::warn!(%error, "skill catalog unavailable; retaining the previous selection");
+                state.core.config.selected_python_skills.clone()
             });
+        state.core.config.installed_python_skills.clear();
         let kernel = if agent_tool_policy == devo_protocol::AgentToolPolicy::DenyAll {
             None
         } else if execution_surface == devo_core::ToolExecutionSurface::Discrete {
@@ -374,7 +390,8 @@ impl ServerRuntime {
                 cancel_token: turn_cancel_token.clone(),
                 end_turn_requested: Some(Arc::clone(&end_turn_requested)),
                 kernel_lifetime: Some(kernel.lifetime_token()),
-                mcp_manager: Some(Arc::clone(&runtime_context.mcp_manager)),
+                mcp_manager: Some(Arc::clone(&mcp_manager)),
+                runtime_context: Some(Arc::clone(&runtime_context)),
                 agent_scope,
                 local_web_search: match &turn_config.web_search {
                     devo_core::ResolvedWebSearchConfig::Local(config) => {
@@ -420,7 +437,7 @@ impl ServerRuntime {
             Arc::new(
                 devo_core::tools::handlers::build_registry_from_plan_with_session_mcp(
                     &plan,
-                    Arc::clone(&runtime_context.mcp_manager),
+                    Arc::clone(&mcp_manager),
                     registry.as_ref(),
                 )
                 .await,
@@ -506,6 +523,25 @@ impl ServerRuntime {
                 Some(turn_id),
                 devo_protocol::native::usage::UsagePurpose::Compaction,
             );
+            let mcp_server_names = if runtime.context().kernel.is_some() {
+                match mcp_manager.statuses().await {
+                    Ok(statuses) => Some(
+                        statuses
+                            .into_iter()
+                            .filter(|status| {
+                                status.startup_state != devo_core::McpStartupState::Disabled
+                            })
+                            .map(|status| status.server_id.0)
+                            .collect(),
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, "MCP catalog unavailable; retaining advertised servers");
+                        None
+                    }
+                }
+            } else {
+                Some(Vec::new())
+            };
             let mut query_future = std::pin::pin!(query(
                 &mut state.core,
                 &turn_config,
@@ -515,6 +551,7 @@ impl ServerRuntime {
                 Some(callback),
                 QueryOptions {
                     turn_user_inputs,
+                    recovery_user_inputs,
                     inbox_boundary: Some({
                         let runtime = Arc::clone(self);
                         Arc::new(move || {
@@ -543,6 +580,7 @@ impl ServerRuntime {
                     last_model_request,
                     harness_digest,
                     background_work_results: self.take_background_work_results(session_id),
+                    mcp_server_names,
                 },
             ));
             tokio::select! {
@@ -586,20 +624,11 @@ impl ServerRuntime {
             )
             .await;
         }
-        TurnQueryOutcome {
-            result,
-            session_total_input_tokens: state.core.total_input_tokens,
-            session_total_output_tokens: state.core.total_output_tokens,
-            session_total_tokens: state.core.total_tokens,
-            session_total_cache_creation_tokens: state.core.total_cache_creation_tokens,
-            session_total_cache_read_tokens: state.core.total_cache_read_tokens,
-            session_last_input_tokens: state.core.last_input_tokens,
-            session_prompt_token_estimate: state.core.prompt_token_estimate,
-        }
+        TurnQueryOutcome::from_session(&state.core, result)
     }
 }
 
-fn push_resolved_user_input(
+pub(super) fn push_resolved_user_input(
     session: &mut devo_core::SessionState,
     input: &str,
     input_messages: &[String],

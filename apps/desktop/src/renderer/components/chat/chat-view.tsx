@@ -1964,7 +1964,7 @@ export function ChatInputSection({
 				sending,
 				sessionId: agent.sessionId,
 			})
-			if (recoveryState?.recovery || recoveryState?.pending || !text.trim() || (!onSendMessage && !activeTrigger) || sending) {
+			if (recoveryState?.pending || !text.trim() || (!recoveryState?.recovery && !onSendMessage && !activeTrigger) || sending) {
 				log.warn("handleSend bailed", {
 					emptyText: !text.trim(),
 					noOnSendMessage: !onSendMessage,
@@ -1973,7 +1973,7 @@ export function ChatInputSection({
 				return
 			}
 
-			if (!activeTrigger && text.trim().startsWith("/")) {
+			if (!recoveryState?.recovery && !activeTrigger && text.trim().startsWith("/")) {
 				const handled = await handleSlashCommand(text)
 				if (handled) {
 					slashCommandRef.current?.setText("")
@@ -2013,7 +2013,17 @@ export function ChatInputSection({
 				const commentPrefix = serializeCommentsForChat(diffComments)
 				const finalText = commentPrefix ? `${commentPrefix}${text.trim()}` : text.trim()
 
-				if (activeTrigger) {
+				if (recoveryState?.recovery) {
+					await recoveryState.resolve("continue", [
+						{ type: "text", text: finalText },
+						...(files ?? []).map(file => ({
+							type: "file" as const,
+							mime: file.mediaType ?? "application/octet-stream",
+							filename: file.filename,
+							url: file.url,
+						})),
+					])
+				} else if (activeTrigger) {
 					const trigger = activeTrigger
 					await submitTriggeredPrompt(trigger, finalText, files)
 					log.debug("handleSend triggered prompt completed", {
@@ -2076,13 +2086,15 @@ export function ChatInputSection({
 		],
 	)
 
-	const queuePlaceholder = isWorking
+	const queuePlaceholder = recoveryState?.recovery
+		? "Add instructions to the paused turn…"
+		: isWorking
 		? queueItems.length > 0
 			? "Add to queue…"
 			: "Queue a follow-up…"
 		: "What would you like to do?"
 
-	const canSend = isConnected && !sending && !recoveryState?.recovery && !recoveryState?.pending
+	const canSend = isConnected && !sending && !recoveryState?.pending
 
 	const handleStop = useCallback(() => {
 		if (onStop && isWorking) {
@@ -2327,7 +2339,13 @@ export function ChatInputSection({
 											handleSend(message.text, message.files.length > 0 ? message.files : undefined)
 									}}
 								>
-									{recoveryState && <TurnRecoveryPanel state={recoveryState} />}
+									{recoveryState && (
+										<TurnRecoveryPanel
+											state={recoveryState}
+											pendingAgentMessages={queueItems.filter(item => item.origin?.source === "agent").length}
+											connected={isConnected}
+										/>
+									)}
                                     <ComposerStatusStack
 										goal={activeGoal}
 										goalAction={goalAction}
@@ -2408,7 +2426,7 @@ export function ChatInputSection({
 												onSelectVariant={handleVariantSelect}
 												disabled={!isConnected}
 											/>
-											<ComposerSubmitControls isWorking={isWorking} isConnected={isConnected} canSend={canSend} onStop={handleStop} />
+											<ComposerSubmitControls isWorking={isWorking} isConnected={isConnected} canSend={canSend} isRecovering={Boolean(recoveryState?.recovery)} onStop={handleStop} />
 										</div>
 									</PromptInputFooter>
 								</PromptInput>

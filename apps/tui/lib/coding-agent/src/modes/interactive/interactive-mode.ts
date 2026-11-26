@@ -2638,7 +2638,8 @@ export class InteractiveMode {
 				break;
 			case "agent_start": {
 				const wasNewChat = this.isNewChat();
-				this.patchConnectionState({ isStreaming: true, activeToolNames: [] });
+				this.patchConnectionState({ isStreaming: true, activeToolNames: [], turnRecovery: undefined });
+				this.updatePendingMessagesDisplay();
 				if (wasNewChat) {
 					this.builtInHeader?.invalidate();
 					this.subagentSummaryLine.invalidate();
@@ -2656,6 +2657,13 @@ export class InteractiveMode {
 			}
 			case "agent_end":
 				this.patchConnectionState({ isStreaming: false, activeToolNames: [], activeTurnStartedAt: undefined });
+				break;
+			case "session_lifecycle":
+				if (event.action === "turn_recovery") {
+					this.patchConnectionState(event.recovery
+						? { turnRecovery: event.recovery, isStreaming: false, activeTurnStartedAt: undefined, retryAttempt: 0 }
+						: { turnRecovery: undefined });
+				}
 				break;
 			case "session_action_update":
 				this.patchConnectionState({ sessionActions: event.actions });
@@ -5566,6 +5574,7 @@ export class InteractiveMode {
 				this.ui.requestRender();
 				break;
 
+			case "session_lifecycle":
 			case "session_action_update": {
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
@@ -5753,9 +5762,12 @@ export class InteractiveMode {
 						}
 						this.resetPendingToolState();
 					} else {
-						// Args are now complete - trigger diff computation for edit tools
-						for (const [, component] of this.pendingTools.entries()) {
-							component.setArgsComplete();
+						// Native text and reasoning can end while a separate tool item
+						// is still streaming. Only finish calls owned by this message.
+						for (const content of this.streamingMessage.content) {
+							if (content.type === "toolCall") {
+								this.pendingTools.get(content.id)?.setArgsComplete();
+							}
 						}
 					}
 					this.streamingComponent = undefined;
@@ -7788,6 +7800,14 @@ export class InteractiveMode {
 		}
 		// Pending inputs stay with the composer, not the scrollable transcript.
 		this.queuedMessagesContainer.clear();
+		if (this.connectionState?.turnRecovery) {
+			const pending = this.connectionState.sessionActions.pendingAgentMessages ?? 0;
+			const messages = pending ? ` · ${pending} agent message${pending === 1 ? "" : "s"} pending` : "";
+			this.queuedMessagesContainer.addChild(new Text(
+				theme.fg("warning", `Turn paused${messages}. /continue to resume, or send a message to continue with it.`),
+				1, 0,
+			));
+		}
 		const { steering: steeringMessages, followUp: followUpMessages, ordered } = this.getAllQueuedMessages();
 		const entries: NonNullable<AgentConnectionQueueState["ordered"]> = ordered ?? [
 			...steeringMessages.map((text) => ({ id: "", text, delivery: "steer" as const, blocked: false })),

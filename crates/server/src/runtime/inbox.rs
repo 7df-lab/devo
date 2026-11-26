@@ -1,4 +1,7 @@
 //! Single inbox admission serialization point. No await separates durable and live order.
+use super::handlers::queue_steer::{
+    hold_for_review, inbox_head_index, is_parked_host_input, requires_queue_review,
+};
 use super::*;
 
 impl ServerRuntime {
@@ -57,6 +60,7 @@ impl ServerRuntime {
             .as_ref()
             .is_none_or(|turn| turn.turn_id() != turn_id)
             || handle.queue_steer_closed(turn_id)
+            || self.background_input_suspended(session_id)
         {
             return Ok(());
         }
@@ -66,10 +70,9 @@ impl ServerRuntime {
                 .lock()
                 .expect("pending queue mutex poisoned");
             let mut claimed = Vec::new();
-            while let Some(item) = queue.front() {
-                if item.delivery() != HostMessageDelivery::Steer
-                    || crate::runtime::handlers::queue_steer::requires_queue_review(item)
-                {
+            while let Some(index) = inbox_head_index(&queue) {
+                let item = &queue[index];
+                if item.delivery() != HostMessageDelivery::Steer || requires_queue_review(item) {
                     break;
                 }
                 if !reservation.ephemeral
@@ -86,7 +89,7 @@ impl ServerRuntime {
                         .expect("ephemeral inbox claims poisoned")
                         .insert((session_id, item.id));
                 }
-                let item = queue.pop_front().expect("head checked");
+                let item = queue.remove(index).expect("head checked");
                 reservation
                     .steer_input_queue
                     .lock()
@@ -227,8 +230,8 @@ impl ServerRuntime {
 }
 
 impl ServerRuntime {
-    /// Caller holds the session state-change gate. A pre-admitted input cannot
-    /// bypass the agent's execution budget when earlier turns finish.
+    /// Caller holds the admission gate. Park interrupted deliveries and report
+    /// whether the queue must stop draining.
     pub(super) async fn hold_ineligible_inbox_head(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -249,7 +252,7 @@ impl ServerRuntime {
         if !reached && !suspended {
             return false;
         }
-        let ids = {
+        let (ids, storage_blocked) = {
             let mut queue = reservation
                 .pending_turn_queue
                 .lock()
@@ -257,17 +260,26 @@ impl ServerRuntime {
             if queue.is_empty() {
                 return false;
             }
-            if !reached
-                && queue
-                    .front()
-                    .is_none_or(|item| item.host_message_origin().is_none())
-            {
-                return false;
-            }
-            let count = if reached { queue.len() } else { 1 };
-            for item in queue.iter_mut().take(count) {
-                crate::runtime::handlers::queue_steer::hold_for_review(item);
-                item.metadata
+            let mut ids = Vec::new();
+            let mut storage_blocked = false;
+            for item in queue.iter_mut() {
+                if !reached {
+                    if is_parked_host_input(item) {
+                        continue;
+                    }
+                    if requires_queue_review(item)
+                        || item.host_message_origin().is_none()
+                        || item
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.get("goalContinuation").is_some())
+                    {
+                        break;
+                    }
+                }
+                let mut held = item.clone();
+                hold_for_review(&mut held);
+                held.metadata
                     .as_mut()
                     .and_then(serde_json::Value::as_object_mut)
                     .expect("hold metadata object")
@@ -280,21 +292,24 @@ impl ServerRuntime {
                         .into(),
                         true.into(),
                     );
-                if !reservation.ephemeral
-                    && let Err(error) = self.deps.db.update_pending_content(
+                if !reservation.ephemeral {
+                    let persisted = self.deps.db.update_pending_content(
                         &session_id,
                         crate::db::QueueType::Turn,
-                        item,
-                    )
-                {
-                    tracing::error!(%session_id, %error, "failed to persist turn-limit barrier");
+                        &held,
+                    );
+                    if !matches!(persisted, Ok(true)) {
+                        tracing::error!(%session_id, item_id = %item.id, ?persisted, "failed to persist held inbox input");
+                        if !reached {
+                            storage_blocked = true;
+                            break;
+                        }
+                    }
                 }
+                *item = held;
+                ids.push(item.id);
             }
-            queue
-                .iter()
-                .take(count)
-                .map(|item| item.id)
-                .collect::<Vec<_>>()
+            (ids, storage_blocked)
         };
         if let Some(parent) = reservation.summary.parent_session_id() {
             for id in &ids {
@@ -314,6 +329,6 @@ impl ServerRuntime {
             )
             .await;
         }
-        true
+        reached || storage_blocked
     }
 }

@@ -35,6 +35,7 @@ import type {
   AgentConnectionSnapshot,
   AgentConnectionState,
   AgentConnectionSwitchSessionOptions,
+  AgentConnectionTurnRecovery,
   AgentConnectionForkOptions,
   AgentConnectionSlashCommand,
   AgentConnectionSessionContext,
@@ -124,6 +125,8 @@ export const STRIP_VENDOR_COMMANDS = new Set([
 const DEVO_SLASH_COMMAND_SPECS: ReadonlyArray<{ name: string; description: string }> = [
   // `/permissions` is an InteractiveMode builtin (see CANONICAL_BUILTIN_SLASH_COMMANDS);
   // listing it here too trips the builtin-conflict warning in autocomplete.
+  { name: "/continue", description: "Continue the previous turn from its saved context" },
+  { name: "/discard-recovery", description: "Discard the previous turn’s recovery to start a new task" },
   { name: "/traces", description: "Show, toggle, or preview native protocol traces" },
   { name: "/plan", description: "Switch session to plan mode (read-only mutations denied)" },
   { name: "/build", description: "Switch session to build mode (default)" },
@@ -275,6 +278,9 @@ export class NativeAgentConnection implements AgentConnection {
   private isBashRunning = false;
   /** Live provider retry attempt from model/queryRetrying (0 when idle). */
   private retryAttempt = 0;
+  private turnRecovery?: AgentConnectionTurnRecovery;
+  private recoverySubmission?: { signature: string; key: string };
+  private recoveryRequestPending = false;
   private sessionName: string | undefined;
   private sessionVersion = 0;
   private goal = emptyGoalState();
@@ -494,10 +500,17 @@ export class NativeAgentConnection implements AgentConnection {
       this.sessionHistoryRevision += 1;
     }
 
+    if (method === "turn/recoveryUpdated") {
+      if (this.subscriptionReplayDepth === 0) this.setTurnRecovery(parseTurnRecovery(p.recovery));
+      this.fanoutWatchedSession(method, params);
+      return;
+    }
+
     if (method === "turn/started" || method === "turn/resumed") {
       // Historical turn/started without a live registry owner must not
       // resurrect Waiting; busy is seeded from the subscription snapshot.
       if (this.subscriptionReplayDepth === 0) {
+        this.setTurnRecovery(undefined);
         this.isStreaming = true;
         this.retryAttempt = 0;
         this.localAbortChromePending = false;
@@ -733,19 +746,6 @@ export class NativeAgentConnection implements AgentConnection {
       const sourceTurn = method.startsWith("turn/") && turnId && (ev.type === "agent_start" || ev.type === "agent_end")
         ? { id: turnId, phase: ev.type === "agent_start" ? "started" as const : "terminal" as const }
         : undefined;
-      this.emitSessionEvent(ev, eventSource, sourceTurn);
-      if (ev.type === "auto_retry_start") {
-        this.retryAttempt = Number((ev as { attempt?: unknown }).attempt ?? 0);
-      }
-      if (ev.type === "auto_retry_end") {
-        this.retryAttempt = 0;
-      }
-      if (ev.type === "bash_start") this.isBashRunning = true;
-      if (ev.type === "bash_end") {
-        this.isBashRunning = false;
-        this.activeBashItemId = null;
-        this.streamState.userBashUiMounted = false;
-      }
       if (ev.type === "session_action_update") {
         this.queueRevision += 1;
         const wire = params as { queue?: unknown };
@@ -762,6 +762,20 @@ export class NativeAgentConnection implements AgentConnection {
           ordered: actions.ordered,
         };
         this.syncActionsFromQueue();
+        ev.actions = this.sessionActions;
+      }
+      this.emitSessionEvent(ev, eventSource, sourceTurn);
+      if (ev.type === "auto_retry_start") {
+        this.retryAttempt = Number((ev as { attempt?: unknown }).attempt ?? 0);
+      }
+      if (ev.type === "auto_retry_end") {
+        this.retryAttempt = 0;
+      }
+      if (ev.type === "bash_start") this.isBashRunning = true;
+      if (ev.type === "bash_end") {
+        this.isBashRunning = false;
+        this.activeBashItemId = null;
+        this.streamState.userBashUiMounted = false;
       }
       if (ev.type === "session_info_changed" && ev.name != null) {
         this.sessionName = String(ev.name);
@@ -798,6 +812,7 @@ export class NativeAgentConnection implements AgentConnection {
     const usage = session.usage as { total?: unknown; legacy?: unknown } | undefined;
     this.cumulativeUsage = newerCumulativeUsage(this.cumulativeUsage, nativeCumulativeUsage(usage?.total, usage?.legacy));
     if (session.id) {
+      if (this.sessionId !== String(session.id)) this.turnRecovery = undefined;
       this.sessionId = String(session.id);
       this.activeSessionId = this.sessionId;
     }
@@ -987,6 +1002,7 @@ export class NativeAgentConnection implements AgentConnection {
       isCompacting: this.isCompacting,
       isBashRunning: this.isBashRunning,
       retryAttempt: this.retryAttempt,
+      turnRecovery: this.turnRecovery,
       steeringMode: this.steeringMode,
       followUpMode: this.followUpMode,
       sessionId: this.sessionId ?? "",
@@ -1099,6 +1115,7 @@ export class NativeAgentConnection implements AgentConnection {
         | undefined;
       if (activeTurn && typeof activeTurn === "object" && activeTurn.id) {
         snapshotHasActiveTurn = true;
+        this.setTurnRecovery(undefined);
         this.isStreaming = true;
         this.expectedTurnId = String(activeTurn.id);
         const startedAt = typeof activeTurn.startedAt === "string" ? Date.parse(activeTurn.startedAt) : NaN;
@@ -2425,6 +2442,15 @@ export class NativeAgentConnection implements AgentConnection {
     if (await this.tryHandleCollaborationModeSlash(message)) return;
     if (await this.tryHandleTracesSlash(message)) return;
     if (await this.tryHandleSessionSlash(message)) return;
+    if (await this.tryHandleTurnRecoverySlash(message)) return;
+    if (this.turnRecovery && !this.isStreaming) {
+      if (options.streamingBehavior === "followUp") {
+        await this.followUp(message, options.images);
+      } else {
+        await this.resumeTurn(this.turnRecovery, message, options.images);
+      }
+      return;
+    }
 
     // InteractiveMode always passes streamingBehavior ("steer" by default)
     // with resumeIfIdle semantics: idle → start a turn; busy → steer/queue.
@@ -2438,7 +2464,7 @@ export class NativeAgentConnection implements AgentConnection {
         await this.followUp(message, options.images);
         return;
       }
-      await this.startTurn(message, options.images);
+      await this.startTurn(message, options.images, options.streamingBehavior);
       return;
     }
     if (options.streamingBehavior === "followUp" || options.queueIfBusy) {
@@ -2446,17 +2472,18 @@ export class NativeAgentConnection implements AgentConnection {
         await this.followUp(message, options.images);
         return;
       }
-      await this.startTurn(message, options.images);
+      await this.startTurn(message, options.images, options.streamingBehavior);
       return;
     }
     await this.startTurn(message, options.images);
   }
 
-  private async startTurn(message: string, images?: unknown[]): Promise<void> {
+  private async startTurn(message: string, images?: unknown[], behavior?: AgentConnectionPromptOptions["streamingBehavior"]): Promise<void> {
     if (this.clearedModelSessions.has(this.sessionId ?? "") || (this.selectedModel && this.providerLogout.unavailable(this.selectedModel.provider))) {
       throw new Error(`No model selected. Sign in with /login or select a model with /model.`);
     }
     const sessionId = this.requireSessionId();
+    const generation = this.sessionTransitionGeneration;
     this.isStreaming = true;
     const input = promptInput(message, images);
     try {
@@ -2465,18 +2492,106 @@ export class NativeAgentConnection implements AgentConnection {
         input,
         idempotencyKey: newIdempotencyKey("prompt"),
       })) as { turn?: { id?: string } };
-      if (result?.turn?.id) this.expectedTurnId = String(result.turn.id);
+      if (this.sessionTransitionGeneration === generation && result?.turn?.id && this.isStreaming) {
+        this.expectedTurnId = String(result.turn.id);
+      }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (/already has an active prompt turn/i.test(msg)) {
-        // Server still busy; client thought idle. Queue as follow-up instead of failing.
-        this.isStreaming = true;
+      if (this.sessionTransitionGeneration !== generation) throw error;
+      const code = (error as { code?: unknown })?.code;
+      if (code === "TurnAlreadyRunning") {
+        // A queue can also block turn/start while the session is idle.
+        if (!this.expectedTurnId) this.isStreaming = false;
         await this.followUp(message, images);
         return;
       }
       this.isStreaming = false;
       this.expectedTurnId = null;
+      if (code === "TurnRecoveryRequired") {
+        const recovery = await this.readTurnRecovery();
+        if (recovery) {
+          if (behavior === "followUp") await this.followUp(message, images);
+          else await this.resumeTurn(recovery, message, images);
+          return;
+        }
+      }
       throw error;
+    }
+  }
+
+  private setTurnRecovery(recovery: AgentConnectionTurnRecovery | undefined): void {
+    if (this.turnRecovery?.turnId === recovery?.turnId && this.turnRecovery?.revision === recovery?.revision) return;
+    this.turnRecovery = recovery;
+    if (recovery) {
+      this.isStreaming = false;
+      this.expectedTurnId = null;
+      this.activeTurnClock = undefined;
+      this.retryAttempt = 0;
+      this.resolveIdleWaiters();
+    }
+    this.emitSessionEvent({ type: "session_lifecycle", action: "turn_recovery", recovery });
+  }
+
+  private async readTurnRecovery(): Promise<AgentConnectionTurnRecovery | undefined> {
+    const sessionId = this.requireSessionId();
+    const generation = this.sessionTransitionGeneration;
+    const previous = this.turnRecovery;
+    const activeTurnId = this.expectedTurnId;
+    const result = await this.rpc.request("turn/recovery/read", { sessionId }) as { recovery?: unknown };
+    if (this.sessionId !== sessionId || this.sessionTransitionGeneration !== generation) return undefined;
+    if (this.turnRecovery !== previous || this.expectedTurnId !== activeTurnId) return this.turnRecovery;
+    this.setTurnRecovery(parseTurnRecovery(result.recovery));
+    return this.turnRecovery;
+  }
+
+  private async tryHandleTurnRecoverySlash(message: string): Promise<boolean> {
+    const match = /^\/(continue|discard-recovery)(?:\s+([\s\S]+))?$/i.exec(message.trim());
+    if (!match) return false;
+    const command = match[1].toLowerCase();
+    if (match[2]) throw new Error(`Usage: /${command}`);
+    const generation = this.sessionTransitionGeneration;
+    const recovery = await this.readTurnRecovery();
+    if (generation !== this.sessionTransitionGeneration) return true;
+    if (!recovery) {
+      this.notifyStatus(this.isStreaming ? "This turn is already running." : "There is no paused turn to continue.");
+      return true;
+    }
+    if (command === "continue") await this.resumeTurn(recovery);
+    else {
+      const result = await this.rpc.request("session/interrupt", { scope: {
+        scope: "recovery", sessionId: this.requireSessionId(), expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
+      } }) as { interrupted: boolean };
+      if (generation !== this.sessionTransitionGeneration) return true;
+      await this.readTurnRecovery();
+      if (generation !== this.sessionTransitionGeneration) return true;
+      if (!result.interrupted) throw new Error("Recovery changed. Check the current turn before starting a new task.");
+      this.notifyStatus("Recovery discarded. Send a message to start a new task.");
+    }
+    return true;
+  }
+
+  private async resumeTurn(recovery: AgentConnectionTurnRecovery, message?: string, images?: unknown[]): Promise<void> {
+    if (this.recoveryRequestPending) throw new Error("This turn is already being resumed.");
+    const sessionId = this.requireSessionId();
+    const generation = this.sessionTransitionGeneration;
+    const input = message === undefined ? undefined : promptInput(message, images);
+    const signature = JSON.stringify([sessionId, recovery.turnId, recovery.revision, input]);
+    if (this.recoverySubmission?.signature !== signature) {
+      this.recoverySubmission = { signature, key: newIdempotencyKey("recovery") };
+    }
+    this.recoveryRequestPending = true;
+    try {
+      await this.rpc.request("turn/resume", {
+        sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
+        idempotencyKey: this.recoverySubmission.key, ...(input ? { input } : {}),
+      });
+      if (this.sessionTransitionGeneration === generation && this.turnRecovery === recovery) {
+        this.setTurnRecovery(undefined);
+      }
+    } catch (error) {
+      if (this.sessionTransitionGeneration === generation) await this.readTurnRecovery().catch(() => {});
+      throw error;
+    } finally {
+      if (this.sessionTransitionGeneration === generation) this.recoveryRequestPending = false;
     }
   }
 
@@ -3261,6 +3376,8 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = id;
+    this.turnRecovery = undefined;
+    this.recoveryRequestPending = false;
     this.activeSessionId = id;
     this.sessionName = session?.title as string | undefined;
     this.cwd = String(session?.cwd ?? cwd);
@@ -3319,6 +3436,8 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = resumedSessionId;
+    this.turnRecovery = undefined;
+    this.recoveryRequestPending = false;
     this.goal = emptyGoalState();
     this.retiredGoalIds.clear();
     this.goalRevision += 1;
@@ -3347,24 +3466,14 @@ export class NativeAgentConnection implements AgentConnection {
     if (session.model) {
       this.model = normalizeAgentModel(session.model as Record<string, unknown>) ?? this.model;
     }
-    if (resumed.recovery && typeof resumed.recovery === "object") {
-      this.emitSessionEvent({
-        type: "session_lifecycle",
-        action: "turn_recovery",
-        recovery: resumed.recovery,
-      });
-    }
+    this.setTurnRecovery(parseTurnRecovery(resumed.recovery));
     const historyLoadMode = options?.historyLoadMode ?? "blocking";
     await this.createSubscription({
       supplementalRefreshMode: historyLoadMode === "deferred" ? "deferred" : "blocking",
       transitionGeneration,
     });
     if (transitionGeneration !== this.sessionTransitionGeneration) return { cancelled: true };
-    // Abandoned InProgress + recovery must never leave Waiting chrome.
-    if (resumed.recovery) {
-      this.isStreaming = false;
-      this.expectedTurnId = null;
-    }
+    if (!this.isStreaming) void this.readTurnRecovery().catch(() => {});
     let messages: never[];
     if (historyLoadMode === "deferred") {
       const revision = this.sessionHistoryRevision;
@@ -3846,13 +3955,23 @@ export class NativeAgentConnection implements AgentConnection {
   }
 
   private syncActionsFromQueue(): void {
+    const pendingAgentMessages = this.queueEntries.filter((entry) => entry.origin?.source === "agent").length;
     this.sessionActions = {
       queuedCount: this.queue.steering.length + this.queue.followUp.length,
       steering: [...this.queue.steering],
       followUps: [...this.queue.followUp],
+      ...(pendingAgentMessages ? { pendingAgentMessages } : {}),
       ordered: this.queue.ordered,
     };
   }
+}
+
+function parseTurnRecovery(value: unknown): AgentConnectionTurnRecovery | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { turnId, revision, attempt, reason } = value as Partial<AgentConnectionTurnRecovery>;
+  return typeof turnId === "string" && typeof revision === "number" &&
+    typeof attempt === "number" && typeof reason === "string"
+    ? { turnId, revision, attempt, reason } : undefined;
 }
 
 function unsupported(name: string): Error {

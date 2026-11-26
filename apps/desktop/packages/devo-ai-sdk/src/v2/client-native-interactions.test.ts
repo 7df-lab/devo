@@ -55,6 +55,12 @@ class FakeNativeTransport implements DevoNativeTransport {
 				return { views: [nativeWorkspaceView] }
 			case "turn/start":
 				return { turn: nativeTurnInProgress }
+			case "turn/resume":
+				return { turn: nativeTurnInProgress, attempt: 2 }
+			case "turn/recovery/read":
+				return { recovery: this.resumeRecovery ?? null }
+			case "session/interrupt":
+				return { interrupted: true }
 			case "session/queue/push":
 				if (
 					typeof (params as { input?: Array<{ text?: string }> })?.input?.[0]?.text ===
@@ -310,6 +316,27 @@ async function nextPayloadOfType(stream: AsyncIterator<any>, type: string): Prom
 }
 
 describe("Native desktop SDK interactions", () => {
+	test("resumes with user direction and discards only the targeted recovery", async () => {
+		const transport = new FakeNativeTransport()
+		const recovery = { turnId: nativeTurnInProgress.id, revision: 4, attempt: 1, reason: "Provider unavailable" }
+		transport.resumeRecovery = recovery
+		const client = createDevoClient({ transport })
+		expect(await client.turnRecovery.read(nativeSession.id)).toEqual({ recovery })
+		await client.turnRecovery.resume(nativeSession.id, recovery, "continue-key", [{ type: "text", text: "Check the child result" }])
+		await client.turnRecovery.discard(nativeSession.id, recovery)
+		expect(transport.requests.filter(({ method }) => method === "turn/resume" || method === "session/interrupt")
+			.map(({ method, params }) => ({ method, params }))).toEqual([
+			{ method: "turn/resume", params: {
+				sessionId: nativeSession.id, expectedTurnId: recovery.turnId, recoveryRevision: 4,
+				idempotencyKey: "continue-key", input: [{ type: "text", text: "Check the child result" }],
+			} },
+			{ method: "session/interrupt", params: { scope: {
+				scope: "recovery", sessionId: nativeSession.id, expectedTurnId: recovery.turnId, recoveryRevision: 4,
+			} } },
+		])
+		client.dispose()
+	})
+
 	test("project event consumers subscribe to a lightweight Native folder roster", async () => {
 		const transport = new FakeNativeTransport()
 		const client = createDevoClient({ directory: "/repo", transport })

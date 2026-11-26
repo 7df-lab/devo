@@ -8,7 +8,7 @@ use std::sync::RwLock;
 
 use crate::config_rules::SkillConfigRules;
 use crate::loader::SkillRoot;
-use crate::loader::load_skills_from_roots;
+use crate::loader::reload_skills_from_roots;
 use crate::model::SkillLoadOutcome;
 use crate::model::SkillScope;
 use crate::model::canonicalize_for_identity;
@@ -138,13 +138,12 @@ impl SkillsManager {
 
     pub fn skills_for_cwd(&self, cwd: &Path, force_reload: bool) -> SkillLoadOutcome {
         let cwd = canonicalize_for_identity(cwd);
-        if !force_reload
-            && let Some(outcome) = self
-                .cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&cwd)
-        {
+        let previous = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cwd);
+        if !force_reload && let Some(outcome) = previous {
             return outcome;
         }
 
@@ -154,7 +153,7 @@ impl SkillsManager {
         }
 
         let roots = self.skill_roots(&cwd, &config);
-        let outcome = load_skills_from_roots(roots, &config.config_rules);
+        let outcome = reload_skills_from_roots(roots, &config.config_rules, previous.as_ref());
         self.cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

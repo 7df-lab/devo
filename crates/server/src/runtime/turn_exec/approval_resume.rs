@@ -795,6 +795,7 @@ impl ServerRuntime {
                 end_turn_requested: None,
                 kernel_lifetime: Some(kernel.lifetime_token()),
                 mcp_manager: Some(Arc::clone(&working.state.runtime_context.mcp_manager)),
+                runtime_context: Some(Arc::clone(&working.state.runtime_context)),
                 agent_scope,
                 local_web_search: match &turn_config.web_search {
                     devo_core::ResolvedWebSearchConfig::Local(config) => {

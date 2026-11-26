@@ -41,7 +41,11 @@ impl ServerRuntime {
             });
         }
 
+        let delivery_mode = params.get("delivery_mode");
         if broadcast {
+            if delivery_mode.is_some() {
+                return json!({"status": "error", "error": "broadcast messages use follow-up delivery"});
+            }
             let family = self.observe_family_summaries(from_sid).await;
             let mut receipts = Vec::new();
             for agent in family {
@@ -64,7 +68,13 @@ impl ServerRuntime {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 match self
-                    .deliver_family_agent_message(from_sid, to_sid, relationship, &message)
+                    .deliver_family_agent_message(
+                        from_sid,
+                        to_sid,
+                        relationship,
+                        &message,
+                        devo_protocol::native::host_message::HostMessageDelivery::FollowUp,
+                    )
                     .await
                 {
                     Ok(mut receipt) => {
@@ -111,6 +121,16 @@ impl ServerRuntime {
                 "error": "agent_message.send requires receiver_role (parent|sibling|child|self) or target=\"all\""
             });
         };
+        use devo_protocol::native::host_message::HostMessageDelivery;
+        let delivery = match (role.as_str(), delivery_mode) {
+            ("parent", Some(serde_json::Value::String(mode))) if mode == "steer" => {
+                HostMessageDelivery::Steer
+            }
+            (_, None) => HostMessageDelivery::FollowUp,
+            _ => {
+                return json!({"status": "error", "error": "delivery_mode='steer' is available for parent messages"});
+            }
+        };
         let receiver_name = params
             .get("receiver_name")
             .or_else(|| params.get("target"))
@@ -129,7 +149,13 @@ impl ServerRuntime {
                     });
                 }
                 match self
-                    .deliver_family_agent_message(from_sid, from_sid, role.as_str(), &message)
+                    .deliver_family_agent_message(
+                        from_sid,
+                        from_sid,
+                        role.as_str(),
+                        &message,
+                        delivery,
+                    )
                     .await
                 {
                     Ok(receipt) => {
@@ -185,7 +211,13 @@ impl ServerRuntime {
                     });
                 };
                 match self
-                    .deliver_family_agent_message(from_sid, to_sid, role.as_str(), &message)
+                    .deliver_family_agent_message(
+                        from_sid,
+                        to_sid,
+                        role.as_str(),
+                        &message,
+                        delivery,
+                    )
                     .await
                 {
                     Ok(mut receipt) => {
@@ -226,6 +258,7 @@ impl ServerRuntime {
         to_session_id: SessionId,
         role: &str,
         message: &str,
+        delivery: devo_protocol::native::host_message::HostMessageDelivery,
     ) -> Result<serde_json::Value, String> {
         let target = if role == "parent" {
             self.child_parent_and_path(from_session_id)
@@ -246,8 +279,10 @@ impl ServerRuntime {
             None
         };
         let event_id = uuid::Uuid::new_v4().to_string();
-        let message = if role == "self" {
-            super::host_messages::HostMessage::self_steer(
+        let message = if role == "self"
+            || delivery == devo_protocol::native::host_message::HostMessageDelivery::Steer
+        {
+            super::host_messages::HostMessage::agent_steer(
                 from_session_id,
                 event_id,
                 message.to_string(),

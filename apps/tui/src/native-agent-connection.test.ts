@@ -900,6 +900,78 @@ test("idle prompt with streamingBehavior steer uses turn/start (resumeIfIdle)", 
   await conn.dispose();
 });
 
+test("turn/start reconciles paused recovery and resumes with the draft", async () => {
+  const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
+  const { conn, fake } = await bootConnection([(method, _params, respond, respondError) => {
+    if (method === "turn/start") {
+      respondError("previous turn is paused", "TurnRecoveryRequired");
+    } else if (method === "turn/recovery/read") {
+      respond({ recovery });
+    } else if (method === "turn/resume") {
+      respond({ turn: { id: "paused" }, attempt: 2 });
+    } else return false;
+    return true;
+  }]);
+  try {
+    await conn.prompt("Apply my new direction", { streamingBehavior: "steer" });
+    const resumed = fake.requests.find(({ method }) => method === "turn/resume");
+    assert.deepEqual(resumed?.params, {
+      sessionId: "sess_test",
+      expectedTurnId: "paused",
+      recoveryRevision: 3,
+      idempotencyKey: resumed?.params.idempotencyKey,
+      input: [{ type: "text", text: "Apply my new direction" }],
+    });
+    assert.equal(fake.requests.some(({ method }) => method === "session/queue/push"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("/continue resumes without input and recoverable state is cleared", async () => {
+  const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method === "turn/recovery/read") respond({ recovery });
+    else if (method === "turn/resume") respond({ turn: { id: "paused" }, attempt: 2 });
+    else return false;
+    return true;
+  }]);
+  try {
+    conn.pushChunk(JSON.stringify({
+      jsonrpc: "2.0", method: "turn/recoveryUpdated", params: { sessionId: "sess_test", recovery },
+    }) + "\n");
+    assert.deepEqual((await conn.getState()).turnRecovery, recovery);
+    await conn.prompt("/continue");
+    const resumed = fake.requests.find(({ method }) => method === "turn/resume");
+    assert.deepEqual(resumed?.params, {
+      sessionId: "sess_test",
+      expectedTurnId: "paused",
+      recoveryRevision: 3,
+      idempotencyKey: resumed?.params.idempotencyKey,
+    });
+    assert.equal((await conn.getState()).turnRecovery, undefined);
+    assert.equal(fake.requests.some(({ method }) => method === "turn/start"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("a busy code with queue-only wording still accepts the draft", async () => {
+  const { conn, fake } = await bootConnection([(method, _params, _respond, respondError) => {
+    if (method !== "turn/start") return false;
+    respondError("session already has active or queued input", "TurnAlreadyRunning");
+    return true;
+  }]);
+  try {
+    await conn.prompt("queue this text");
+    assert.deepEqual(fake.requests.find(({ method }) => method === "session/queue/push")?.params.input,
+      [{ type: "text", text: "queue this text" }]);
+    assert.equal((await conn.getState()).isStreaming, false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
 test("busy steer uses turn/steer with raw input", async () => {
   const { conn, fake } = await bootConnection();
   conn.pushChunk(

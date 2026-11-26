@@ -90,8 +90,9 @@ pub(crate) async fn run_prompt(
         app_config.project_root_markers.clone(),
     );
     let python_skills = skill_catalog.python_skills(Some(&cwd))?;
-    session_state.config.available_skills_instructions =
-        skill_catalog.available_skills_instructions(Some(&cwd), None)?;
+    session_state
+        .config
+        .set_available_skills(skill_catalog.available_skills(Some(&cwd), None)?);
     let tool_plan = ToolPlanConfig::from_app_config(&app_config);
     let kernel = if app_config.tools.execution_surface == devo_core::ToolExecutionSurface::Rlm {
         let (kernel, _, imports) = handlers::ensure_kernel_with_skills(
@@ -149,9 +150,10 @@ pub(crate) async fn run_prompt(
     ));
     if let Some(kernel) = &kernel {
         kernel
-            .set_host_handler(Some(crate::prompt_host::host_request_handler(Arc::clone(
-                &runtime,
-            ))))
+            .set_host_handler(Some(crate::prompt_host::host_request_handler(
+                Arc::clone(&runtime),
+                skill_catalog,
+            )))
             .await;
         kernel
             .set_idle_bash_completion_handler(Some(crate::prompt_host::idle_host_request_handler(

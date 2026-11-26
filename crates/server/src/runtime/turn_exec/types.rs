@@ -88,6 +88,24 @@ pub(crate) struct TurnQueryOutcome {
     pub(crate) session_prompt_token_estimate: usize,
 }
 
+impl TurnQueryOutcome {
+    pub(super) fn from_session(
+        state: &devo_core::SessionState,
+        result: Result<(), devo_core::AgentError>,
+    ) -> Self {
+        Self {
+            result,
+            session_total_input_tokens: state.total_input_tokens,
+            session_total_output_tokens: state.total_output_tokens,
+            session_total_tokens: state.total_tokens,
+            session_total_cache_creation_tokens: state.total_cache_creation_tokens,
+            session_total_cache_read_tokens: state.total_cache_read_tokens,
+            session_last_input_tokens: state.last_input_tokens,
+            session_prompt_token_estimate: state.prompt_token_estimate,
+        }
+    }
+}
+
 pub(super) struct QueuedTurnInput {
     pub(super) claimed_turn_id: NativeTurnId,
     pub(super) original: devo_protocol::PendingInputItem,

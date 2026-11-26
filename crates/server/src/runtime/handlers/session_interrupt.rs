@@ -29,6 +29,14 @@ impl ServerRuntime {
                 self.interrupt_session_scope(connection_id, request_id.clone(), session_id)
                     .await
             }
+            devo_protocol::native::rpc_session::SessionInterruptScope::Recovery {
+                session_id,
+                expected_turn_id,
+                recovery_revision,
+            } => self
+                .cancel_saved_turn(session_id, Some(expected_turn_id), Some(recovery_revision))
+                .await
+                .map_err(|error| (ProtocolErrorCode::InternalError, error.to_string())),
             devo_protocol::native::rpc_session::SessionInterruptScope::Task { item_id } => {
                 let response = self
                     .handle_native_task_interrupt(
@@ -119,9 +127,11 @@ impl ServerRuntime {
             }
             true
         } else {
-            self.cancel_saved_turn(session_id)
-                .await
-                .map_err(|error| (ProtocolErrorCode::InternalError, error.to_string()))?
+            self.cancel_saved_turn(
+                session_id, /*expected_turn_id*/ None, /*expected_revision*/ None,
+            )
+            .await
+            .map_err(|error| (ProtocolErrorCode::InternalError, error.to_string()))?
         };
         let task_count = self
             .command_exec_manager

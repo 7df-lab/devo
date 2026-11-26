@@ -38,6 +38,7 @@ export interface SessionActionSnapshot {
 	queuedCount: number;
 	steering: readonly string[];
 	followUps: readonly string[];
+	pendingAgentMessages?: number;
 	active?: {
 		kind: "turn" | "session_command";
 		phase: "preparing" | "committing" | "running";

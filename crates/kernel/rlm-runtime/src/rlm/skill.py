@@ -1,4 +1,4 @@
-"""Shared CLI helpers for Devo Python skills."""
+"""Inspect Devo's live skill catalog and run Python skill CLI entry points."""
 
 from __future__ import annotations
 
@@ -8,11 +8,29 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-import tyro
+from . import host_request
+
+
+async def list_skills() -> list[dict[str, Any]]:
+    """List skill metadata in the current Devo workspace, including enablement."""
+    result = await host_request("skill.list")
+    skills = result.get("skills")
+    if not isinstance(skills, list):
+        raise RuntimeError("The host returned an invalid Devo skill catalog")
+    return skills
+
+
+async def read_skill(name: str, *, path: str | None = None) -> dict[str, Any]:
+    """Read an enabled discovered skill. Use its catalog path if names collide."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name must be a non-empty string")
+    return await host_request("skill.read", {"name": name, "path": path})
 
 
 async def run_cli(func: Callable[..., Any], prog: str | None = None) -> None:
     """Parse CLI arguments for a skill function and print a non-None result."""
+    import tyro
+
     result = tyro.cli(func, prog=prog)
     if inspect.isawaitable(result):
         result = await result

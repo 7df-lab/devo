@@ -1,5 +1,6 @@
 //! Typed, host-only input ingress. Background and child completions and explicit
-//! self messages use safe-boundary steering; other agent messages use follow-up delivery.
+//! self messages use safe-boundary steering. A child may opt in when messaging
+//! its parent. Other agent messages use follow-up delivery.
 //! All delivery preserves inbox order; idle sessions wake.
 //! This is not an RPC and no producer can choose a human or system origin.
 use super::*;
@@ -19,8 +20,8 @@ pub(super) struct HostMessage {
 }
 
 impl HostMessage {
-    /// Explicit self input may steer only at an eligible FIFO model boundary.
-    pub(super) fn self_steer(sender: SessionId, event_id: String, text: String) -> Self {
+    /// Agent steering takes effect only at an eligible FIFO model boundary.
+    pub(super) fn agent_steer(sender: SessionId, event_id: String, text: String) -> Self {
         Self {
             origin: HostMessageOrigin {
                 event_id,

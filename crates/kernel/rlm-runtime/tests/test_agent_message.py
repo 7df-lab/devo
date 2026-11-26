@@ -42,6 +42,15 @@ class AgentMessageTests(unittest.IsolatedAsyncioTestCase):
                 await agent_message.send("check", receiver_role="self", delivery_mode="steer")
         host.assert_not_awaited()
 
+    async def test_child_can_request_steering_for_its_parent(self):
+        host = AsyncMock(return_value={"status": "ok"})
+        with patch.object(agent_message, "host_request", host):
+            await agent_message.send("need direction", receiver_role="parent", delivery_mode="steer")
+        host.assert_awaited_once_with("agent_message.send", {
+            "message": "need direction", "receiver_role": "parent", "receiver_name": None,
+            "delivery_mode": "steer",
+        })
+
     async def test_host_failure_does_not_emit_a_success_receipt(self):
         host = AsyncMock(side_effect=RuntimeError("session closed"))
         with patch.object(agent_message, "host_request", host), patch.object(rlm, "emit") as emit:

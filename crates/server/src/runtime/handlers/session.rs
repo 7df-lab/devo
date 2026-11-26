@@ -1772,6 +1772,7 @@ impl ServerRuntime {
                     &cwd,
                     locked_agents_snapshot,
                     core.config.available_skills_instructions.clone(),
+                    core.config.available_skill_entries.clone(),
                 );
                 context.build_system_prompt_for_agent(core.collaboration_mode, &agent_identity)
             }

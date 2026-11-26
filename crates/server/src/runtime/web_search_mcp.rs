@@ -217,19 +217,36 @@ pub(super) fn selected_tool_note(
     }
 }
 
-pub(super) async fn invoke(route: &McpWebSearchRoute, query: &str) -> Result<Value, String> {
-    let manager = route.manager.as_ref().map_err(Clone::clone)?;
+pub(super) async fn custom_mcp_status(
+    manager: &dyn McpManager,
+    server_id: &McpServerId,
+) -> Option<McpServerStatus> {
+    let status = manager
+        .statuses()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|status| status.server_id == *server_id)?;
+    if status.startup_state == McpStartupState::NotStarted {
+        return Some(manager.refresh(server_id).await.unwrap_or(status));
+    }
+    Some(status)
+}
+
+pub(super) async fn invoke(
+    route: &McpWebSearchRoute,
+    live_manager: Option<&dyn McpManager>,
+    query: &str,
+) -> Result<Value, String> {
+    let configured_manager = route.manager.as_ref().map_err(Clone::clone)?;
+    let manager = live_manager.unwrap_or(configured_manager.as_ref());
     let status = if route.is_builtin() {
         Some(manager.refresh(&route.server_id).await.map_err(|_| {
             "Could not start the built-in web MCP. Check /web and the supplier configuration."
                 .to_string()
         })?)
     } else {
-        manager.statuses().await.ok().and_then(|statuses| {
-            statuses
-                .into_iter()
-                .find(|status| status.server_id == route.server_id)
-        })
+        custom_mcp_status(manager, &route.server_id).await
     };
     if let Some(note) = selected_tool_note(status.as_ref(), &route.tool_name) {
         return Err(format!("{note}. Check /web or your MCP configuration."));

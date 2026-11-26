@@ -64,7 +64,7 @@ export function smokeBundle(bundle: string): void {
     // This starts the runtime alone, without the host's enabled-skill catalog.
     // Bundled skill installation and imports are tested through the host path.
     const requests = [
-      { type: "execute", id: "execute", code: "import socket\ndef deny(*args, **kwargs):\n    raise RuntimeError('Network disabled in bundle QA')\nsocket.socket.connect = deny\nimport asyncio, mcp, tyro, dill, rlm.mcp\nawait asyncio.sleep(0.01)\nbundle_answer = 40 + 2\nprint('PRIVATE_KERNEL_OK')" },
+      { type: "execute", id: "execute", code: "import socket\ndef deny(*args, **kwargs):\n    raise RuntimeError('Network disabled in bundle QA')\nsocket.socket.connect = deny\nimport asyncio, mcp, tyro, dill, rlm.mcp, rlm.skill\nassert callable(mcp.Client)\nassert callable(rlm.mcp.list_tools) and callable(rlm.mcp.call_tool)\nassert callable(rlm.skill.list_skills) and callable(rlm.skill.read_skill)\nawait asyncio.sleep(0.01)\nbundle_answer = 40 + 2\nprint('PRIVATE_KERNEL_OK')" },
       { type: "snapshot", id: "snapshot", path: snapshot, manifest_path: snapshot + ".json" },
       { type: "execute", id: "change", code: "bundle_answer = 0" },
       { type: "restore", id: "restore", path: snapshot },

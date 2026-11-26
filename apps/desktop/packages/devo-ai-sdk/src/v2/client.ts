@@ -1935,13 +1935,19 @@ class NativeClient {
 
     readonly turnRecovery = {
         read: async (sessionId: string) => this.request("turn/recovery/read", { sessionId }),
-        resume: async (sessionId: string, recovery: { turnId: string; revision: number }, idempotencyKey: string) => {
+        resume: async (sessionId: string, recovery: { turnId: string; revision: number }, idempotencyKey: string, parts?: PromptPartInput[]) => {
             const result = await this.request("turn/resume", {
                 sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision, idempotencyKey,
+                ...(parts ? { input: userInputsFromPromptParts(parts) } : {}),
             })
             return result
         },
-        cancel: async (sessionId: string) => this.session.abort({ sessionId }),
+        discard: async (sessionId: string, recovery: { turnId: string; revision: number }) => {
+            const result = await this.request("session/interrupt", { scope: {
+                scope: "recovery", sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
+            } }) as { interrupted: boolean }
+            if (!result.interrupted) throw new Error("Recovery changed. Check the current turn before starting a new task.")
+        },
         subscribe: (listener: () => void) => {
             this.recoveryListeners.add(listener)
             return () => { this.recoveryListeners.delete(listener) }

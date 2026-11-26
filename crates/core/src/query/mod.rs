@@ -86,6 +86,7 @@ use crate::context::AgentsMdManager;
 use crate::context::ContextualUserFragment;
 use crate::context::SessionContext;
 use crate::context::TurnContext;
+use crate::context::extensions::{EXTENSION_UPDATES, ExtensionCatalog};
 use crate::context::load_workspace_instructions;
 use crate::context::turn_aborted::TurnAborted;
 use crate::history::ContextView;
@@ -279,6 +280,7 @@ fn is_injected_context_message(message: &RequestMessage) -> bool {
                     || trimmed.starts_with("<live_python_names>")
                     || trimmed.starts_with("<background_work_results>")
                     || trimmed.starts_with("<available_skills>")
+                    || trimmed.starts_with(EXTENSION_UPDATES)
                     || trimmed.starts_with("<language_preference>")
                     || trimmed.starts_with("<context_changes>")
                     || trimmed.starts_with("<user_instructions_updates>")
@@ -360,6 +362,9 @@ pub async fn query(
     if turn_user_inputs.is_empty() {
         // Standalone callers can enter the loop with several user parts followed by tool results.
         let messages = session.prompt_source_messages();
+        let messages = messages
+            .strip_suffix(options.recovery_user_inputs.as_slice())
+            .unwrap_or(messages);
         let is_human = crate::history::compaction::is_user_message;
         if let Some(last) = messages.iter().rposition(is_human) {
             let first = messages[..last]
@@ -374,6 +379,12 @@ pub async fn query(
             );
         }
     }
+    turn_user_inputs.extend(
+        options
+            .recovery_user_inputs
+            .into_iter()
+            .flat_map(crate::response_item::message_to_response_items),
+    );
     let compaction_provider = options
         .compaction_provider
         .as_ref()
@@ -401,11 +412,14 @@ pub async fn query(
             &session.cwd,
             current_agents_snapshot.clone(),
             session.config.available_skills_instructions.clone(),
+            session.config.available_skill_entries.clone(),
         ));
     }
-    // Skills are live catalog state, unlike the locked workspace/model snapshot.
-    if let Some(context) = session.session_context.as_mut() {
-        context.available_skills = session.config.available_skills_instructions.clone();
+    // Capture the initial extension prefix only before the first request.
+    if session.latest_turn_context.is_none()
+        && session.turn_count == 0
+        && let Some(context) = session.session_context.as_mut()
+    {
         context.installed_python_skills = session.config.installed_python_skills.clone();
     }
     let current_turn_context =
@@ -502,6 +516,11 @@ pub async fn query(
                 applied_live_generation = live.generation;
             }
         }
+        ExtensionCatalog::append_updates(
+            session,
+            &session_context,
+            options.mcp_server_names.as_deref(),
+        );
         session.turn_count += 1;
         let turn_span = info_span!(
             "turn",

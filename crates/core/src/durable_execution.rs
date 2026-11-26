@@ -24,6 +24,8 @@ pub enum ExecutionRecord {
     },
     Recovery {
         state: RecoveryState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<RecoveryInput>,
     },
     IntentBatch {
         calls: Vec<ResponseItem>,
@@ -105,6 +107,17 @@ pub struct RecoveryState {
     pub idempotency_key: Option<String>,
 }
 
+/// User direction durably accepted with a recovery revision. The next prompt
+/// checkpoint acknowledges that these inputs have been installed in context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryInput {
+    pub item_id: devo_protocol::native::ids::ItemId,
+    pub content: Vec<devo_protocol::native::item::UserInput>,
+    pub prompt_text: String,
+    pub prompt_messages: Vec<String>,
+    pub prompt_images: Vec<devo_protocol::PromptImagePart>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryDisposition {
     Available,
@@ -135,6 +148,7 @@ pub struct ExecutionReplay {
     pub completed: bool,
     pub stop_reason: Option<crate::StopReason>,
     pub recovery: Option<RecoveryState>,
+    pub recovery_inputs: Vec<RecoveryInput>,
     pub items: Vec<ResponseItem>,
     pub has_checkpoint: bool,
     pub turn_input_indices: Vec<usize>,
@@ -176,14 +190,25 @@ impl ExecutionReplay {
                 }
                 return Ok(());
             }
-            ExecutionRecord::Recovery { state } => {
+            ExecutionRecord::Recovery { state, input } => {
                 if let Some(previous) = &self.recovery {
+                    if state == previous {
+                        return Ok(());
+                    }
                     anyhow::ensure!(
-                        state.revision > previous.revision || state == previous,
+                        state.revision > previous.revision,
                         "conflicting recovery revision"
                     );
                 }
                 self.recovery = Some(state.clone());
+                if let Some(input) = input
+                    && !self
+                        .recovery_inputs
+                        .iter()
+                        .any(|entry| entry.item_id == input.item_id)
+                {
+                    self.recovery_inputs.push(input.clone());
+                }
                 return Ok(());
             }
             ExecutionRecord::IntentBatch { calls } => ("call", calls),
@@ -197,6 +222,7 @@ impl ExecutionReplay {
                 self.counters.clone_from(counters);
                 self.items.clone_from(items);
                 self.has_checkpoint = true;
+                self.recovery_inputs.clear();
                 return Ok(());
             }
             ExecutionRecord::LegCheckpoint {
@@ -215,6 +241,7 @@ impl ExecutionReplay {
                 self.items.truncate(*from);
                 self.items.extend(items.iter().cloned());
                 self.has_checkpoint = true;
+                self.recovery_inputs.clear();
                 return Ok(());
             }
         };

@@ -39,19 +39,23 @@ impl RmcpMcpManager {
         server_id: &McpServerId,
         mode: ConnectionMode,
     ) -> Result<(McpServerStatus, Vec<McpToolInfo>), McpError> {
-        let slot = self.operations.get(server_id).cloned().ok_or_else(|| {
-            McpError::McpServerUnavailable {
-                server_id: server_id.clone(),
-            }
-        })?;
         let mut joined_discovery = false;
-        let (record, generation, _reservation, previous) = loop {
+        let (record, slot, generation, _reservation, previous) = loop {
+            let gate = self.operation_gate.lock().await;
+            let slot = self
+                .operations
+                .read()
+                .await
+                .get(server_id)
+                .cloned()
+                .ok_or_else(|| McpError::McpServerUnavailable {
+                    server_id: server_id.clone(),
+                })?;
             // Register before checking busy so completion/cancellation cannot
             // race the waiter between dropping the gate and awaiting notification.
             let completed = slot.completed.notified();
             tokio::pin!(completed);
             completed.as_mut().enable();
-            let _gate = self.operation_gate.lock().await;
             let record = self.record(server_id).await?;
             if !record.enabled {
                 return Err(McpError::McpServerUnavailable {
@@ -65,7 +69,7 @@ impl RmcpMcpManager {
                         message: "MCP discovery or reconnect is already in progress".into(),
                     });
                 }
-                drop(_gate);
+                drop(gate);
                 completed.await;
                 joined_discovery = true;
                 continue;
@@ -104,7 +108,7 @@ impl RmcpMcpManager {
                 server_id.clone(),
                 empty_status(server_id.clone(), McpStartupState::Starting),
             );
-            break (record, generation, reservation, previous);
+            break (record, Arc::clone(&slot), generation, reservation, previous);
         };
 
         // No state lock is held across process startup, initialization or tools/list.

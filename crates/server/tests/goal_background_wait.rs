@@ -474,8 +474,24 @@ async fn queued_user_input_runs_while_goal_waits_for_background_work() -> Result
 }
 
 #[tokio::test]
-async fn interrupted_parent_does_not_resume_goal_when_background_work_finishes() -> Result<()> {
+async fn interrupted_goal_holds_late_results_without_blocking_user_input() -> Result<()> {
     let mut test = WaitingGoal::new().await?;
+    let subscribed = test
+        .runtime
+        .handle_incoming(
+            test.connection_id,
+            serde_json::json!({
+                "id": "subscribe-interrupted-goal",
+                "method": "subscription/create",
+                "params": {
+                    "selectors": [{"kind": "session", "sessionId": test.session_id}],
+                    "includeSnapshot": false
+                }
+            }),
+        )
+        .await
+        .context("queue subscription")?;
+    assert!(subscribed.get("error").is_none(), "{subscribed}");
     test.start_work("interrupted-command");
     let response = test
         .runtime
@@ -494,7 +510,74 @@ async fn interrupted_parent_does_not_resume_goal_when_background_work_finishes()
     assert!(response.get("error").is_none(), "{response}");
     support::collect_until_turn_completed(&mut test.notifications).await?;
     test.finish_work("interrupted-command", "completion after parent interrupt");
-    test.assert_no_new_turn(/*expected_requests*/ 1).await
+    let held = support::wait_for_notification(&mut test.notifications, "queue/updated").await?;
+    assert_eq!(held["params"]["queue"][0]["recoveryRequired"], true);
+    let held_id = held["params"]["queueItemId"].clone();
+    test.assert_no_new_turn(/*expected_requests*/ 1).await?;
+
+    for (method, key, input) in [
+        ("turn/start", "after-esc", "New user input after Escape"),
+        (
+            "session/queue/push",
+            "queued-after-esc",
+            "Follow-up queued after Escape",
+        ),
+    ] {
+        let response = test
+            .runtime
+            .handle_incoming(
+                test.connection_id,
+                serde_json::json!({
+                    "id": key,
+                    "method": method,
+                    "params": {
+                        "sessionId": test.session_id,
+                        "input": [{"type": "text", "text": input}],
+                        "idempotencyKey": key
+                    }
+                }),
+            )
+            .await
+            .context("submit input after Escape")?;
+        assert!(response.get("error").is_none(), "{response}");
+    }
+    test.wait_for_second_turn().await?;
+    test.finish_turn(/*index*/ 1).await?;
+    test.wait_for_turn(/*expected_requests*/ 3, "regular")
+        .await?;
+    {
+        let requests = test.provider.requests.lock().expect("requests");
+        assert!(support::request_contains_text(
+            &requests[1],
+            "New user input after Escape"
+        ));
+        assert!(support::request_contains_text(
+            &requests[2],
+            "Follow-up queued after Escape"
+        ));
+        assert!(requests[1..].iter().all(|request| {
+            !support::request_contains_text(request, "completion after parent interrupt")
+        }));
+    }
+    let queue = test
+        .runtime
+        .handle_incoming(
+            test.connection_id,
+            serde_json::json!({
+                "id": "queue-after-user-input",
+                "method": "session/queue/list",
+                "params": {"sessionId": test.session_id}
+            }),
+        )
+        .await
+        .context("read queue after user input")?;
+    let entries = queue["result"]["entries"]
+        .as_array()
+        .context("queue entries")?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["queueItemId"], held_id);
+    assert_eq!(entries[0]["recoveryRequired"], true);
+    test.stop().await
 }
 
 #[tokio::test]

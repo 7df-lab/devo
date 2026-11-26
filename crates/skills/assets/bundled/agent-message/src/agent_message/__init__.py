@@ -20,14 +20,19 @@ async def send(
     *,
     receiver_role: ReceiverRole | str | None = None,
     receiver_name: str | None = None,
+    delivery_mode: Literal["steer"] | None = None,
 ) -> dict[str, Any]:
-    """Queue a self steer or a family follow-up, preserving strict inbox FIFO.
+    """Queue a family message in FIFO. Parent messages may opt into steering.
 
     Self steering runs at a safe boundary, never interrupts active work, and
     cannot overtake earlier follow-up or held input. Receipts mean admission,
     not that the model has processed the message.
     """
     roles = ("parent", "sibling", "child", "self")
+    if delivery_mode is not None and (
+        receiver_role != "parent" or broadcast_message is not None or delivery_mode != "steer"
+    ):
+        raise TypeError("delivery_mode='steer' is available for parent messages")
     if broadcast_message is not None:
         if message != "all":
             raise TypeError(
@@ -55,6 +60,8 @@ async def send(
             "receiver_role": receiver_role,
             "receiver_name": receiver_name,
         }
+        if delivery_mode is not None:
+            payload["delivery_mode"] = delivery_mode
     receipt = await host_request("agent_message.send", payload)
     receipts = receipt.get("receipts") if isinstance(receipt, dict) else None
     if isinstance(receipts, list):

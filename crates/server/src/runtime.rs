@@ -139,6 +139,7 @@ mod kernel_idle_bash;
 mod lifecycle;
 mod mcp;
 mod mcp_reconnect;
+mod mcp_reload;
 mod model_api;
 mod model_catalog_projection;
 mod outbound;
@@ -252,8 +253,7 @@ pub struct ServerRuntime {
     /// In-process idempotency for canonical `turn/start`
     /// (`(session, idempotencyKey) -> turn`). Retry-safe within the process;
     /// cross-restart dedup is a documented follow-up (L2-DES-APP-008 Phase B).
-    recovery_idempotency:
-        Mutex<HashMap<(SessionId, String), devo_protocol::native::rpc_turn::TurnResumeResult>>,
+    recovery_idempotency: Mutex<HashMap<(SessionId, String), turn_exec::RecoveryAdmission>>,
     recovery_gates: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
     queue_snapshot_revision: std::sync::atomic::AtomicU64,
     ephemeral_inbox_claimed:
@@ -318,8 +318,11 @@ pub(crate) enum TurnInputMode {
     },
     /// Resume a turn after interactive approval without emitting a user message.
     ApprovalResume,
-    /// Continue an unexpectedly stopped turn without synthetic input.
-    Recovery,
+    /// Continue a saved turn with any newly resolved human input.
+    Recovery {
+        input_start: usize,
+        input_ids: Vec<devo_protocol::native::ids::ItemId>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -357,6 +360,8 @@ impl TerminalTurnSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnStartQueuePolicy {
     RejectActive,
+    /// A direct Native start also requires any saved recovery to be resolved.
+    NativeStart,
     /// Accept a busy session by materializing the input into its Native
     /// session queue. This is used only by `session/queue/push` after the
     /// request has been decoded on the canonical protocol surface.

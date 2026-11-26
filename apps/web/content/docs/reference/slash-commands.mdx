@@ -17,6 +17,8 @@ current task is idle.
 | `/mcps` | Browse configured MCP servers. | Opens interactive MCP picker (`/mcp` still accepted). |
 | `/compact` | Compact current session context. | Not available during generation. |
 | `/resume` | Resume a saved chat. | Not available during generation. |
+| `/continue` | Continue the current paused turn from saved context. | Available when the turn can be recovered. |
+| `/discard-recovery` | Discard the paused turn so you can start a new task. | Applies to the current recovery attempt. |
 | `/new` | Start a new chat. | Not available during generation. |
 | `/status` | Show current session config and token usage. | Includes model, reasoning effort, cwd, turns, and tokens. |
 | `/permissions` | Choose what Devo is allowed to do. | Alias: `/approvals`. |

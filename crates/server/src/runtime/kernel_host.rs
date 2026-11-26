@@ -276,6 +276,13 @@ pub async fn dispatch_host_request_with_bridge(bridge: &HostBridge, data: Value)
         }
         "web.fetch" => crate::runtime::kernel_host_bridge::handle_web_fetch(bridge, &params).await,
         "mcp.call" => crate::runtime::kernel_host_bridge::handle_mcp_call(bridge, &params).await,
+        "skill.list" | "skill.read" => {
+            let Some(context) = &bridge.runtime_context else {
+                return error_reply("skill catalog not available on this host");
+            };
+            let mut catalog = context.skill_catalog.lock().expect("skill catalog mutex");
+            crate::dispatch_skill_catalog_request(catalog.as_mut(), &bridge.cwd, &action, params)
+        }
         "mcp.list_tools" => {
             crate::runtime::kernel_host_bridge::handle_mcp_list_tools(bridge, &params).await
         }
@@ -584,6 +591,7 @@ mod tests {
             end_turn_requested: None,
             kernel_lifetime: None,
             mcp_manager: None,
+            runtime_context: None,
             agent_scope: ToolAgentScope::Parent,
             local_web_search: None,
             web_routes: crate::runtime::kernel_host_bridge::WebRoutes::default(),

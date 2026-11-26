@@ -399,7 +399,22 @@ impl ServerRuntime {
         terminal_error: Option<TurnError>,
     ) {
         let rollout_path = state.rollout_path.clone();
-        let turn_context = state.core.latest_turn_context.clone();
+        let mut turn_context = state.core.latest_turn_context.clone();
+        if final_turn.native.status == devo_protocol::native::turn::TurnStatus::Completed
+            && let Some(context) = turn_context.as_mut()
+        {
+            let stream = state.stream.lock().await;
+            let inline = stream.turn_inline.as_ref();
+            let latest_compaction = inline
+                .and_then(|inline| inline.latest_compaction_snapshot.as_ref())
+                .or(state.latest_compaction_snapshot.as_ref());
+            context.prompt_checkpoint_anchor = Some(devo_core::PromptCheckpointAnchor {
+                leaf_id: inline
+                    .map_or(state.transcript_leaf_id, |inline| inline.transcript_leaf_id),
+                leaf_epoch: inline.map_or(state.leaf_epoch, |inline| inline.leaf_epoch),
+                compaction_summary_id: latest_compaction.map(|snapshot| snapshot.summary_item_id),
+            });
+        }
         let session_context = state.core.session_context.clone();
         let extras = crate::persistence::turn_persistence_extras_from_runtime(
             final_turn,

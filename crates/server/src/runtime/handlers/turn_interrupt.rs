@@ -45,16 +45,10 @@ impl ServerRuntime {
         // for that terminal status; claiming `active_turn` is only an orphan
         // fallback after the wait times out.
         if self.runtime_active_turn_id(session_id).await != Some(turn_id) {
-            let matches_saved = session_handle
-                .turn_reservation_snapshot()
+            match self
+                .cancel_saved_turn(session_id, Some(turn_id), /*expected_revision*/ None)
                 .await
-                .and_then(|snapshot| snapshot.latest_turn)
-                .is_some_and(|turn| turn.native.id == turn_id);
-            match if matches_saved {
-                self.cancel_saved_turn(session_id).await
-            } else {
-                Ok(false)
-            } {
+            {
                 Ok(true) => {
                     return self.turn_interrupt_success(
                         request_id,

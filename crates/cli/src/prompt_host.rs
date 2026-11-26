@@ -1,7 +1,8 @@
 mod harness;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use devo_core::FileSystemSkillCatalog;
 use devo_core::tools::{PermissionChecker, PermissionGrant, ToolCall, ToolContent, ToolRuntime};
 use devo_kernel::HostRequestHandler;
 use serde_json::{Map, Value, json};
@@ -19,10 +20,27 @@ pub(crate) fn permission_checker() -> PermissionChecker {
     })
 }
 
-pub(crate) fn host_request_handler(runtime: Arc<ToolRuntime>) -> HostRequestHandler {
+pub(crate) fn host_request_handler(
+    runtime: Arc<ToolRuntime>,
+    skill_catalog: FileSystemSkillCatalog,
+) -> HostRequestHandler {
+    let skill_catalog = Arc::new(Mutex::new(skill_catalog));
     Arc::new(move |request_id, data| {
         let runtime = Arc::clone(&runtime);
-        Box::pin(async move { dispatch_host_request(&runtime, request_id, data).await })
+        let skill_catalog = Arc::clone(&skill_catalog);
+        Box::pin(async move {
+            let (action, params) = devo_kernel::parse_host_request_data(&data);
+            if matches!(action.as_str(), "skill.list" | "skill.read") {
+                let mut catalog = skill_catalog.lock().expect("skill catalog mutex");
+                return devo_server::dispatch_skill_catalog_request(
+                    &mut *catalog,
+                    &runtime.context().cwd,
+                    &action,
+                    params,
+                );
+            }
+            dispatch_host_request(&runtime, request_id, data).await
+        })
     })
 }
 

@@ -107,6 +107,8 @@ pub struct SessionContext {
     pub base_instructions: String,
     #[serde(default)]
     pub available_skills: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_skill_entries: Option<Vec<String>>,
     #[serde(default)]
     pub installed_python_skills: Vec<String>,
     pub workspace_instructions: Option<String>,
@@ -129,6 +131,7 @@ impl SessionContext {
         cwd: &Path,
         locked_agents_snapshot: Option<AgentsMdSnapshot>,
         available_skills: Option<String>,
+        available_skill_entries: Option<Vec<String>>,
     ) -> Self {
         let normalized_reasoning_effort_selection =
             model.normalize_reasoning_effort_selection(reasoning_effort_selection);
@@ -140,6 +143,7 @@ impl SessionContext {
         Self {
             base_instructions: model.base_instructions.clone(),
             available_skills,
+            available_skill_entries,
             installed_python_skills: Vec::new(),
             workspace_instructions,
             locked_agents_snapshot,
@@ -239,8 +243,24 @@ pub struct TurnContext {
     pub reasoning_effort_selection: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub observed_agents_snapshot: Option<AgentsMdSnapshot>,
+    /// Bindings advertised in the locked system prompt, captured when the first kernel starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_python_skills: Vec<String>,
+    /// Catalog delivered by the latest model request in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_extensions: Option<super::extensions::ExtensionCatalog>,
+    /// Associates a durable prompt checkpoint with its transcript path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_checkpoint_anchor: Option<PromptCheckpointAnchor>,
     #[serde(default)]
     pub collaboration_mode: CollaborationMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCheckpointAnchor {
+    pub leaf_id: Option<devo_protocol::native::ids::ItemId>,
+    pub leaf_epoch: u64,
+    pub compaction_summary_id: Option<crate::ItemId>,
 }
 
 impl TurnContext {
@@ -264,6 +284,13 @@ impl TurnContext {
             reasoning_effort_selection: normalized_reasoning_effort_selection,
             reasoning_effort: resolved.effective_reasoning_effort,
             observed_agents_snapshot,
+            prompt_python_skills: session
+                .session_context
+                .as_ref()
+                .map(|context| context.installed_python_skills.clone())
+                .unwrap_or_default(),
+            prompt_extensions: session.prompt_extensions.clone(),
+            prompt_checkpoint_anchor: None,
             collaboration_mode,
         }
     }
@@ -533,6 +560,7 @@ mod tests {
                 rendered_instructions: "workspace".into(),
             }),
             Some("<available_skills>skills</available_skills>".to_string()),
+            /*available_skill_entries*/ None,
         );
 
         let prefix = context.prefix_user_inputs();
@@ -619,6 +647,9 @@ mod tests {
             reasoning_effort_selection: Some("enabled".into()),
             reasoning_effort: Some(ReasoningEffort::Medium),
             observed_agents_snapshot: None,
+            prompt_python_skills: Vec::new(),
+            prompt_extensions: None,
+            prompt_checkpoint_anchor: None,
             collaboration_mode: devo_protocol::CollaborationMode::Build,
         };
         let current = TurnContext {
@@ -637,6 +668,9 @@ mod tests {
             reasoning_effort_selection: Some("disabled".into()),
             reasoning_effort: None,
             observed_agents_snapshot: None,
+            prompt_python_skills: Vec::new(),
+            prompt_extensions: None,
+            prompt_checkpoint_anchor: None,
             collaboration_mode: devo_protocol::CollaborationMode::Build,
         };
 
@@ -668,6 +702,9 @@ mod tests {
             reasoning_effort_selection: None,
             reasoning_effort: None,
             observed_agents_snapshot: None,
+            prompt_python_skills: Vec::new(),
+            prompt_extensions: None,
+            prompt_checkpoint_anchor: None,
             collaboration_mode: devo_protocol::CollaborationMode::Build,
         };
         let fragment = context
@@ -697,6 +734,9 @@ mod tests {
             reasoning_effort_selection: None,
             reasoning_effort: None,
             observed_agents_snapshot: None,
+            prompt_python_skills: Vec::new(),
+            prompt_extensions: None,
+            prompt_checkpoint_anchor: None,
             collaboration_mode: devo_protocol::CollaborationMode::Plan,
         };
         let current = TurnContext {
@@ -737,6 +777,9 @@ mod tests {
             reasoning_effort_selection: None,
             reasoning_effort: None,
             observed_agents_snapshot: None,
+            prompt_python_skills: Vec::new(),
+            prompt_extensions: None,
+            prompt_checkpoint_anchor: None,
             collaboration_mode: devo_protocol::CollaborationMode::Build,
         };
         let current = previous.clone();
@@ -755,6 +798,7 @@ mod tests {
             Path::new("/tmp/a"),
             None,
             /*available_skills*/ None,
+            /*available_skill_entries*/ None,
         );
 
         let prompt = context.build_system_prompt(devo_protocol::CollaborationMode::Build);

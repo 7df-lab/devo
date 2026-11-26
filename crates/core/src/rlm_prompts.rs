@@ -63,6 +63,7 @@ pub const DEFAULT_RLM_EXTRA_IMPORT_LABELS: &[&str] = &[
     "lxml",
     "pydantic",
     "tyro",
+    "mcp",
 ];
 
 /// Options for [`build_rlm_base_prompt`].
@@ -181,6 +182,10 @@ pub fn build_rlm_base_prompt(options: &RlmPromptOptions) -> String {
         parts.push(String::new());
         parts.push(
             "The Python kernel is a trusted orchestration process with user-level OS access, not a sandbox for untrusted code. Plan mode does not OS-confine Python; respect its no-mutation policy. Use host-mediated APIs for shell execution and approval requests. Never use direct Python process or filesystem APIs to bypass a denied host operation."
+                .to_string(),
+        );
+        parts.push(
+            "The initial extension listings can change. Apply later <extension_updates> in order. Use `await mcp.list_servers()` and `await mcp.list_tools(server)` for the live workspace. Use `import rlm.skill` and `await rlm.skill.list_skills()` to discover skills or `await rlm.skill.read_skill(name)` to read their instructions."
                 .to_string(),
         );
     }

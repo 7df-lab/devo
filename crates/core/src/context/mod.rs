@@ -7,6 +7,9 @@ use crate::{ItemId, ResponseItem, SessionId, SummaryModelSelection, TurnId};
 use devo_protocol::approx_tokens_from_byte_count;
 use devo_protocol::{ContentBlock, Message, Model, Role};
 
+pub(crate) mod extensions;
+pub use extensions::ExtensionCatalog;
+
 // ---------------------------------------------------------------------------
 // Contextual user fragment traits
 // ---------------------------------------------------------------------------

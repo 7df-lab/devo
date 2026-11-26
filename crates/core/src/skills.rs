@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+pub use devo_skills::AvailableSkills;
 pub use devo_skills::PythonSkill;
 pub use devo_skills::SkillDependencies;
 pub use devo_skills::SkillInterface;
@@ -115,7 +116,24 @@ pub trait SkillCatalog {
         &mut self,
         workspace_root: Option<&Path>,
         context_window: Option<i64>,
-    ) -> Result<Option<String>, SkillError>;
+    ) -> Result<Option<String>, SkillError> {
+        self.available_skills(workspace_root, context_window)
+            .map(|available| {
+                available.map(|available| {
+                    render_available_skills_body(
+                        &available.skill_root_lines,
+                        &available.skill_lines,
+                    )
+                })
+            })
+    }
+
+    /// Selects the rows shown in the prompt, including its metadata budget.
+    fn available_skills(
+        &mut self,
+        workspace_root: Option<&Path>,
+        context_window: Option<i64>,
+    ) -> Result<Option<AvailableSkills>, SkillError>;
 
     /// Refreshes skill runtime configuration and clears cached discovery results.
     fn set_config(&mut self, config: SkillsConfig, project_root_markers: Vec<String>);
@@ -255,6 +273,16 @@ impl SkillCatalog for FileSystemSkillCatalog {
                 path: skill.path_to_skills_md,
             });
         }
+        if let Some(error) = outcome
+            .errors
+            .iter()
+            .find(|error| error.path == skill.path_to_skills_md)
+        {
+            return Err(SkillError::SkillParseFailed {
+                path: error.path.clone(),
+                message: error.message.clone(),
+            });
+        }
         let content = std::fs::read_to_string(&skill.path_to_skills_md).map_err(|source| {
             SkillError::SkillParseFailed {
                 path: skill.path_to_skills_md.clone(),
@@ -273,24 +301,19 @@ impl SkillCatalog for FileSystemSkillCatalog {
         self.manager.include_instructions()
     }
 
-    fn available_skills_instructions(
+    fn available_skills(
         &mut self,
         workspace_root: Option<&Path>,
         context_window: Option<i64>,
-    ) -> Result<Option<String>, SkillError> {
+    ) -> Result<Option<AvailableSkills>, SkillError> {
         if !self.include_instructions() {
             return Ok(None);
         }
         let outcome = self.outcome(workspace_root, false);
-        let Some(available) =
-            build_available_skills(&outcome, default_skill_metadata_budget(context_window))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(render_available_skills_body(
-            &available.skill_root_lines,
-            &available.skill_lines,
-        )))
+        Ok(build_available_skills(
+            &outcome,
+            default_skill_metadata_budget(context_window),
+        ))
     }
 
     fn set_config(&mut self, config: SkillsConfig, project_root_markers: Vec<String>) {

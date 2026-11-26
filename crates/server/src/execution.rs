@@ -135,6 +135,9 @@ pub struct ServerRuntimeDependencies {
     pub(crate) config_store: Arc<std::sync::Mutex<AppConfigStore>>,
     /// User-level process context used before a concrete session exists.
     pub(crate) process_context: Arc<SessionRuntimeContext>,
+    /// Set when the process owns the disk-backed MCP configuration.
+    pub(crate) reload_mcp_from_disk: bool,
+    pub(crate) tui_mcp_snapshot: StdMutex<Vec<devo_core::McpServerRecord>>,
     /// LRU of workspace-scoped contexts (canonical cwd → context).
     ///
     /// Avoids rebuilding MCP/tool registry/skill catalog on every
@@ -166,6 +169,8 @@ impl ServerRuntimeDependencies {
             db,
             config_store: Arc::clone(&process_context.config_store),
             process_context,
+            reload_mcp_from_disk: false,
+            tui_mcp_snapshot: StdMutex::new(Vec::new()),
             workspace_contexts: StdMutex::new(workspace_context_cache(
                 WORKSPACE_CONTEXT_CACHE_CAPACITY,
             )),

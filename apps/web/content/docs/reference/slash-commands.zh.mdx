@@ -15,6 +15,8 @@ Slash commands 在 TUI composer 中输入。有些命令在模型生成时仍可
 | `/mcps` | 浏览已配置 MCP servers。 | 打开交互式 MCP picker（仍接受 `/mcp`）。 |
 | `/compact` | Compact 当前 session context。 | Generation 期间不可用。 |
 | `/resume` | 恢复保存的 chat。 | Generation 期间不可用。 |
+| `/continue` | 从已保存的上下文继续当前暂停的 turn。 | 当前 turn 可恢复时可用。 |
+| `/discard-recovery` | 放弃当前暂停的 turn，以便开始新任务。 | 只针对当前这次恢复。 |
 | `/new` | 开始新的 chat。 | Generation 期间不可用。 |
 | `/status` | 显示当前 session config 和 token usage。 | 包含 model、reasoning effort、cwd、turns 和 tokens。 |
 | `/permissions` | 选择 Devo 被允许做什么。 | Alias：`/approvals`。 |

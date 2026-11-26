@@ -233,6 +233,12 @@ pub fn sanitize_model_name(value: &str) -> String {
 pub trait McpManager: Send + Sync {
     async fn statuses(&self) -> Result<Vec<McpServerStatus>, McpError>;
 
+    /// Apply a new configuration without transport I/O and return changed server IDs.
+    /// Managers without disk-backed configuration may leave their state unchanged.
+    async fn reconfigure(&self, _config: McpConfig) -> Vec<McpServerId> {
+        Vec::new()
+    }
+
     async fn discover_tools(&self) -> Result<Vec<McpToolInfo>, McpError>;
 
     async fn refresh(&self, server_id: &McpServerId) -> Result<McpServerStatus, McpError>;
