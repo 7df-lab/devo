@@ -249,8 +249,15 @@ print('GRANDCHILD_INHERITANCE_OK')
         Some("never"),
     )
     .await?;
-    let parent_completed =
-        wait_for_session_notification(&mut notifications, "turn/completed", root).await?;
+    // This turn boots Python, discovers models and starts two children before
+    // returning to the provider. Use the family tests' multi-step budget.
+    let parent_completed = wait_for_session_notification_with_timeout(
+        &mut notifications,
+        "turn/completed",
+        root,
+        std::time::Duration::from_secs(/*secs*/ 15),
+    )
+    .await?;
     assert_eq!(
         parent_completed["params"]["turn"]["status"],
         json!("completed"),
