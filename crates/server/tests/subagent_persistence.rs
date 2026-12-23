@@ -46,11 +46,13 @@ use devo_server::ProtocolErrorCode;
 use devo_server::ServerRuntime;
 use devo_server::db::Database;
 use devo_server::db::SessionIndexRow;
+use futures::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Barrier;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -70,17 +72,23 @@ use support::wait_for_session_notification;
 
 const DB_FILE: &str = "subagent_lifecycle.db";
 
-/// A provider that holds task streams until all expected task turns have
-/// arrived. This makes the concurrent-append test deterministic without sleeps
-/// or polling.
+const CHILD_TASK: &str = "concurrent child task";
+const GRANDCHILD_TASK: &str = "concurrent grandchild task";
+
+/// All three tasks stream concurrently. Only the final responses are ordered
+/// so each completion wakes an idle parent instead of steering an active one.
 struct BarrierProvider {
     barrier: Arc<Barrier>,
+    finish_child: Arc<Notify>,
+    finish_grandchild: Arc<Notify>,
 }
 
 impl BarrierProvider {
     fn new(expected_turns: usize) -> Self {
         Self {
             barrier: Arc::new(Barrier::new(expected_turns)),
+            finish_child: Arc::new(Notify::new()),
+            finish_grandchild: Arc::new(Notify::new()),
         }
     }
 }
@@ -95,21 +103,33 @@ impl ModelProviderSDK for BarrierProvider {
         &self,
         request: ModelRequest,
     ) -> Result<Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
-        if !support::is_child_completion_request(&request) {
-            self.barrier.wait().await;
-        }
-        let events = vec![
-            StreamEvent::TextDelta {
-                index: 0,
-                text: "concurrent reply".to_string(),
-            },
-            StreamEvent::MessageDone {
+        let task = (!support::is_child_completion_request(&request)).then(|| {
+            let texts = support::message_texts(&request);
+            let finish = if texts.iter().any(|text| text.contains(CHILD_TASK)) {
+                Some(Arc::clone(&self.finish_child))
+            } else if texts.iter().any(|text| text.contains(GRANDCHILD_TASK)) {
+                Some(Arc::clone(&self.finish_grandchild))
+            } else {
+                None
+            };
+            (Arc::clone(&self.barrier), finish)
+        });
+        let delta = futures::stream::iter([Ok(StreamEvent::TextDelta {
+            index: 0,
+            text: "concurrent reply".to_string(),
+        })]);
+        let done = futures::stream::once(async move {
+            if let Some((barrier, finish)) = task {
+                barrier.wait().await;
+                if let Some(finish) = finish {
+                    finish.notified().await;
+                }
+            }
+            Ok(StreamEvent::MessageDone {
                 response: text_response("concurrent reply"),
-            },
-        ];
-        Ok(Box::pin(futures::stream::iter(
-            events.into_iter().map(Ok).collect::<Vec<_>>(),
-        )))
+            })
+        });
+        Ok(Box::pin(delta.chain(done)))
     }
 
     fn name(&self) -> &str {
@@ -778,15 +798,15 @@ async fn legacy_child_journal_remains_readable_and_unmodified() -> Result<()> {
 #[tokio::test]
 async fn concurrent_turns_keep_shared_journal_attributed_and_sequenced() -> Result<()> {
     let data_root = TempDir::new()?;
-    let provider: Arc<dyn ModelProviderSDK> = Arc::new(BarrierProvider::new(3));
-    let runtime = build_runtime(data_root.path(), provider)?;
+    let provider = Arc::new(BarrierProvider::new(/*expected_turns*/ 3));
+    let runtime = build_runtime(data_root.path(), provider.clone())?;
     let (connection_id, mut notifications) = initialize_connection(&runtime).await?;
     let root_session_id = start_parent_session(&runtime, connection_id, data_root.path()).await?;
 
     let child = spawn_child_named(
         &runtime,
         root_session_id,
-        "concurrent child task",
+        CHILD_TASK,
         Some("none"),
         Some("child"),
     )
@@ -797,7 +817,7 @@ async fn concurrent_turns_keep_shared_journal_attributed_and_sequenced() -> Resu
     let grandchild = spawn_child_named(
         &runtime,
         child.child_session_id,
-        "concurrent grandchild task",
+        GRANDCHILD_TASK,
         Some("none"),
         Some("grandchild"),
     )
@@ -811,16 +831,24 @@ async fn concurrent_turns_keep_shared_journal_attributed_and_sequenced() -> Resu
         "concurrent root task",
     )
     .await?;
+    // Leave the other streams open until their parents have settled. The
+    // child and grandchild then trigger distinct, observable completion turns.
+    wait_for_turn_completions(&mut notifications, &[root_session_id]).await?;
+    wait_for_session_idle(&runtime, connection_id, root_session_id).await?;
+    provider.finish_child.notify_one();
+    wait_for_turn_completions(
+        &mut notifications,
+        &[child.child_session_id, root_session_id],
+    )
+    .await?;
+    wait_for_session_idle(&runtime, connection_id, child.child_session_id).await?;
+    wait_for_session_idle(&runtime, connection_id, root_session_id).await?;
+    provider.finish_grandchild.notify_one();
     wait_for_turn_completions(
         &mut notifications,
         &[
-            root_session_id,
-            child.child_session_id,
             grandchild.child_session_id,
-            // Grandchild completion wakes the child, and both child turns
-            // produce distinct completion turns in the root.
             child.child_session_id,
-            root_session_id,
             root_session_id,
         ],
     )
