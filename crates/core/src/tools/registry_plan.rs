@@ -484,7 +484,7 @@ fn write_stdin_schema() -> JsonSchema {
     )
 }
 
-fn register_web_tools(plan: &mut ToolRegistryPlan, config: &ToolPlanConfig) {
+pub(crate) fn register_web_tools(plan: &mut ToolRegistryPlan, config: &ToolPlanConfig) {
     if config.web_fetch {
         plan.push(
             ToolSpec {
@@ -528,9 +528,7 @@ pub fn build_tool_registry_plan(config: &ToolPlanConfig) -> ToolRegistryPlan {
     config.validate();
 
     if config.execution_surface == devo_kernel::ExecutionSurface::Rlm {
-        let mut plan = build_rlm_registry_plan();
-        register_web_tools(&mut plan, config);
-        return plan;
+        return build_rlm_registry_plan();
     }
 
     let mut plan = ToolRegistryPlan::new();
@@ -1020,8 +1018,8 @@ mod tests {
     fn rlm_surface_selects_rlm_root_plan() {
         let config = ToolPlanConfig {
             execution_surface: devo_kernel::ExecutionSurface::Rlm,
-            web_fetch: false,
-            web_search: false,
+            web_fetch: true,
+            web_search: true,
             ..ToolPlanConfig::default()
         };
         let plan = build_tool_registry_plan(&config);

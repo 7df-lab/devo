@@ -119,7 +119,7 @@ pub(crate) async fn run_prompt(
     } else {
         None
     };
-    let registry = Arc::new(handlers::build_registry_from_plan(&tool_plan));
+    let registry = Arc::new(handlers::build_prompt_registry(&tool_plan));
     let cell_wait_ms = cell_timeout_secs
         .map(|seconds| u64::from(seconds.get()) * 1000)
         .or_else(|| completion_review.map(|_| devo_core::tools::PYTHON_CELL_FIRST_WAIT_MS_DEFAULT));
@@ -152,8 +152,8 @@ pub(crate) async fn run_prompt(
                     agent_type: None,
                 },
             }),
-            network_proxy: None,
-            network_no_proxy: None,
+            network_proxy: tool_plan.network_proxy,
+            network_no_proxy: tool_plan.network_no_proxy,
             sandbox_profile: session_state.config.sandbox_profile.clone(),
             sandbox_profile_live: None,
             kernel: kernel.clone(),

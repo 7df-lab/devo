@@ -59,7 +59,9 @@ use crate::mcp::McpManager;
 use crate::mcp::build_mcp_tool_exposure;
 use crate::registry::ToolExposure;
 use crate::registry::ToolRegistryBuilder;
-use crate::registry_plan::{ToolPlanConfig, build_tool_registry_plan};
+use crate::registry_plan::{
+    ToolPlanConfig, ToolRegistryPlan, build_tool_registry_plan, register_web_tools,
+};
 use crate::tool_handler::ToolHandler;
 use crate::tool_spec::ToolSpec;
 use crate::unified_exec::store::ProcessStore;
@@ -83,7 +85,23 @@ fn register_plan_specs(
 }
 
 pub fn build_registry_from_plan(config: &ToolPlanConfig) -> crate::registry::ToolRegistry {
-    let plan = build_tool_registry_plan(config);
+    build_local_registry(config, build_tool_registry_plan(config))
+}
+
+/// Build the one-shot prompt host after resolving local, hosted and disabled routes.
+/// The server routes web calls through its own host and approval machinery.
+pub fn build_prompt_registry(config: &ToolPlanConfig) -> crate::registry::ToolRegistry {
+    let mut plan = build_tool_registry_plan(config);
+    if config.execution_surface == devo_kernel::ExecutionSurface::Rlm {
+        register_web_tools(&mut plan, config);
+    }
+    build_local_registry(config, plan)
+}
+
+fn build_local_registry(
+    config: &ToolPlanConfig,
+    plan: ToolRegistryPlan,
+) -> crate::registry::ToolRegistry {
     let specs = plan.specs;
     let handlers = plan.handlers;
     let mut builder = ToolRegistryBuilder::new();
@@ -421,10 +439,10 @@ mod tests {
     }
 
     #[test]
-    fn rlm_web_handlers_follow_route_flags_and_stay_hidden() {
+    fn one_shot_rlm_web_handlers_follow_route_flags_and_stay_hidden() {
         for (web_search, web_fetch) in [(false, false), (true, false), (false, true), (true, true)]
         {
-            let registry = build_registry_from_plan(&ToolPlanConfig {
+            let registry = build_prompt_registry(&ToolPlanConfig {
                 execution_surface: devo_kernel::ExecutionSurface::Rlm,
                 web_search,
                 web_fetch,
@@ -450,6 +468,23 @@ mod tests {
                 vec!["ipython"]
             );
             assert!(prompt.deferred.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn session_rlm_registries_never_dispatch_web_calls_directly() {
+        let config = ToolPlanConfig {
+            execution_surface: devo_kernel::ExecutionSurface::Rlm,
+            web_search: true,
+            web_fetch: true,
+            ..ToolPlanConfig::default()
+        };
+        let manager: Arc<dyn McpManager> = Arc::new(EmptyMcpManager::default());
+        let session = build_registry_from_plan_with_mcp(&config, Arc::clone(&manager)).await;
+        let resumed = build_registry_from_plan_with_session_mcp(&config, manager, &session).await;
+        for registry in [session, resumed, build_registry_from_plan(&config)] {
+            assert!(registry.get("webfetch").is_none());
+            assert!(registry.get("web_search").is_none());
         }
     }
 
