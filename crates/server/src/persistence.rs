@@ -261,7 +261,7 @@ struct JournalStamp {
     #[cfg(windows)]
     creation_time: u64,
     #[cfg(windows)]
-    last_write_time: u64,
+    file_id: Option<(u64, [u8; 16])>,
 }
 
 impl JournalStamp {
@@ -276,12 +276,22 @@ impl JournalStamp {
             #[cfg(windows)]
             creation_time: 0,
             #[cfg(windows)]
-            last_write_time: 0,
+            file_id: None,
         }
+    }
+
+    fn matches(self, observed: Self) -> bool {
+        // A filesystem without stable IDs must rehydrate on every append.
+        #[cfg(windows)]
+        if self.file_id.is_none() {
+            return false;
+        }
+        self == observed
     }
 }
 
 fn journal_stamp(path: &Path) -> JournalStamp {
+    #[cfg(not(windows))]
     let Ok(metadata) = std::fs::metadata(path) else {
         return JournalStamp::missing();
     };
@@ -297,12 +307,43 @@ fn journal_stamp(path: &Path) -> JournalStamp {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
+        };
+
+        // Windows can preserve timestamps across a delete and recreate.
+        // Read the volume and file ID from the same handle as the length.
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+            .ok();
+        let Ok(metadata) = file
+            .as_ref()
+            .map_or_else(|| std::fs::metadata(path), File::metadata)
+        else {
+            return JournalStamp::missing();
+        };
+        let file_id = file.and_then(|file| {
+            let mut info = FILE_ID_INFO::default();
+            // SAFETY: the handle remains open and the output buffer has the
+            // type and size required by FileIdInfo.
+            let success = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileIdInfo,
+                    (&raw mut info).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            (success != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+        });
         JournalStamp {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             creation_time: metadata.creation_time(),
-            last_write_time: metadata.last_write_time(),
+            file_id,
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -1820,7 +1861,7 @@ impl RolloutStore {
         }
         let observed = journal_stamp(rollout_path);
         let mut state = match guard.write.take() {
-            Some(state) if state.observed == observed => state,
+            Some(state) if state.observed.matches(observed) => state,
             _ => hydrate_write_state(rollout_path)?,
         };
         // Hydration may repair a crash tail; the rollback length must be the

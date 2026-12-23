@@ -678,16 +678,53 @@ fn same_length_recreate_changes_journal_stamp() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"same-length-content").unwrap();
     let before = super::journal_stamp(&path);
+    let unchanged = super::journal_stamp(&path);
+    #[cfg(windows)]
+    assert_eq!(before.matches(unchanged), before.file_id.is_some());
+    #[cfg(not(windows))]
+    assert!(before.matches(unchanged));
+    // Prevent immediate inode reuse on Unix, where unlink keeps open files alive.
+    #[cfg(unix)]
+    let _original = std::fs::File::open(&path).unwrap();
+    #[cfg(windows)]
+    let created = std::fs::metadata(&path).unwrap().created().unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, b"same-length-content").unwrap();
+    // Force a timestamp collision so the test exercises physical file identity.
+    let times = std::fs::FileTimes::new().set_modified(before.modified.unwrap());
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt;
+        times.set_created(created)
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
     let after = super::journal_stamp(&path);
-    #[cfg(any(unix, windows))]
-    assert_ne!(
-        before, after,
-        "platform identity must distinguish a same-length recreate"
-    );
-    #[cfg(not(any(unix, windows)))]
+    assert_eq!(before.modified, after.modified);
+    #[cfg(windows)]
+    assert_eq!(before.creation_time, after.creation_time);
     assert_eq!(before.len, after.len);
+    #[cfg(any(unix, windows))]
+    assert!(
+        !before.matches(after),
+        "a same-length replacement must invalidate cached writer state"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn journal_stamp_without_file_identity_never_reuses_cached_state() {
+    let stamp = super::JournalStamp {
+        len: 128,
+        modified: Some(std::time::SystemTime::UNIX_EPOCH),
+        creation_time: 1,
+        file_id: None,
+    };
+    assert!(!stamp.matches(stamp));
 }
 
 #[test]
