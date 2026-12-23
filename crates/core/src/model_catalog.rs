@@ -6,6 +6,7 @@ use crate::{
     ProviderModelInfo, ProviderModelVariant, ProviderWireApi, ReasoningCapability,
 };
 use devo_config::{ModelOverrideConfig, ProviderConfigFile, ProviderModelConfig, model_reference};
+use devo_protocol::ReasoningImplementation;
 
 const DEFAULT_BASE_INSTRUCTIONS: &str = include_str!("../default_base_instructions.txt");
 
@@ -56,6 +57,11 @@ impl PresetModelCatalog {
         let remote_provider_ids = directory.providers.keys().cloned().collect();
         merge_user_connections(&mut directory, provider_config);
         directory.apply_model_overrides(model_overrides);
+        // Legacy overrides include a projection of saved model metadata. Live
+        // account capabilities must take precedence over that older projection.
+        if let Some(home) = home_dir {
+            crate::account_catalog::apply_codex_models(home, provider_config, &mut directory);
+        }
         let providers = directory
             .providers
             .iter()
@@ -130,7 +136,15 @@ impl PresetModelCatalog {
                 (provider_id.clone(), models)
             })
             .collect();
-        models.sort_by_key(|left| std::cmp::Reverse(left.0));
+        // Directory-only templates must never displace a usable connection
+        // as the implicit default when a background refresh finishes.
+        models.sort_by_key(|(priority, model)| {
+            let connected = model
+                .slug
+                .split_once('/')
+                .is_some_and(|(id, _)| provider_config.providers.contains_key(id));
+            (!connected, std::cmp::Reverse(*priority))
+        });
         let mut models = models
             .into_iter()
             .map(|(_, model)| model)
@@ -254,6 +268,9 @@ pub fn effective_provider_catalog_with_home(
 ) -> Result<ProviderConfigFile, PresetModelCatalogError> {
     let mut directory = load_base_provider_config(home_dir)?;
     merge_user_connections(&mut directory, overlay);
+    if let Some(home) = home_dir {
+        crate::account_catalog::apply_codex_models(home, overlay, &mut directory);
+    }
     // Session defaults live on the overlay / config.toml projection.
     if directory.model.is_none() {
         directory.model = overlay.model.clone();
@@ -275,10 +292,36 @@ fn model_from_provider_config(
 ) -> Model {
     let mut config = config.clone();
     config.migrate_reasoning_implementation_into_variants();
+    let provider = config.wire_api.unwrap_or(provider_wire_api);
+    // Distinguish an absent legacy capability from an explicit opt-out before
+    // both become Unsupported on the runtime model. Never infer a default level.
+    if matches!(
+        provider,
+        ProviderWireApi::OpenAIChatCompletions | ProviderWireApi::OpenAIResponses
+    ) && matches!(
+        config.reasoning_capability,
+        None | Some(ReasoningCapability::Unsupported)
+    ) && matches!(
+        config.reasoning_implementation,
+        None | Some(ReasoningImplementation::RequestParameter)
+    ) {
+        let has_map = config
+            .thinking_level_map
+            .as_ref()
+            .is_some_and(|map| !map.is_empty());
+        let enabled = config.reasoning_capability.is_none() && config.reasoning.unwrap_or(has_map);
+        config.reasoning_implementation =
+            enabled.then_some(ReasoningImplementation::RequestParameter);
+        if enabled && config.default_reasoning_selection.is_none() {
+            config.default_reasoning_selection = config
+                .default_reasoning_effort
+                .map(|effort| effort.to_string());
+        }
+    }
     Model {
         slug: model_reference(provider_id, model_id),
         display_name: config.name.clone().unwrap_or_else(|| model_id.to_string()),
-        provider: config.wire_api.unwrap_or(provider_wire_api),
+        provider,
         reasoning_capability: config
             .reasoning_capability
             .clone()
@@ -472,6 +515,8 @@ pub enum PresetModelCatalogError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devo_protocol::ReasoningEffort;
+    use devo_protocol::ResolvedReasoningRequest;
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -568,6 +613,70 @@ mod tests {
                 ProviderWireApi::AnthropicMessages
             ]
         );
+    }
+
+    #[test]
+    fn openai_reasoning_metadata_controls_explicit_effort_without_legacy_levels() {
+        let config: ProviderConfigFile = serde_json::from_value(json!({"provider": {"custom": {
+            "wire_api": "openai_chat_completions",
+            "models": {
+                "mapped": {
+                    "reasoning": true,
+                    "thinking_level_map": {"off": "none", "high": "high", "xhigh": "xhigh"}
+                },
+                "flag": {"reasoning": true},
+                "default": {"reasoning": true, "default_reasoning_effort": "high"},
+                "mapped-only": {"thinking_level_map": {"high": "xhigh"}},
+                "responses": {"wire_api": "openai_responses", "reasoning": true},
+                "plain": {},
+                "disabled": {"reasoning": true, "reasoning_implementation": "disabled"},
+                "unsupported": {"reasoning": true, "reasoning_capability": "unsupported"},
+                "conflict": {
+                    "reasoning": true,
+                    "reasoning_capability": "unsupported",
+                    "reasoning_implementation": "request_parameter"
+                },
+                "off": {
+                    "reasoning": false,
+                    "reasoning_implementation": "request_parameter",
+                    "thinking_level_map": {"off": "none", "high": "high"}
+                },
+                "other": {"wire_api": "anthropic_messages", "reasoning": true}
+            }
+        }}}))
+        .unwrap();
+        let catalog = PresetModelCatalog::load_from_provider_config(&config).unwrap();
+        for (name, selection, expected) in [
+            ("mapped", Some("high"), Some(ReasoningEffort::High)),
+            ("mapped", Some("xhigh"), Some(ReasoningEffort::XHigh)),
+            ("mapped", Some("off"), Some(ReasoningEffort::None)),
+            ("mapped", None, None),
+            ("flag", Some("high"), Some(ReasoningEffort::High)),
+            ("flag", None, None),
+            ("default", None, Some(ReasoningEffort::High)),
+            ("mapped-only", Some("high"), Some(ReasoningEffort::XHigh)),
+            ("responses", Some("high"), Some(ReasoningEffort::High)),
+            ("plain", Some("high"), None),
+            ("disabled", Some("high"), None),
+            ("unsupported", Some("high"), None),
+            ("conflict", Some("high"), None),
+            ("off", Some("high"), None),
+            ("other", Some("high"), None),
+        ] {
+            let slug = format!("custom/{name}");
+            let model = catalog.resolve_for_turn(Some(&slug)).unwrap();
+            assert_eq!(
+                model.resolve_reasoning_effort_selection(selection),
+                ResolvedReasoningRequest {
+                    request_model: slug.clone(),
+                    request_thinking: expected.map(|effort| effort.to_string()),
+                    request_reasoning_effort: expected,
+                    effective_reasoning_effort: expected,
+                    extra_body: None,
+                },
+                "{slug} with {selection:?}"
+            );
+        }
     }
 
     #[test]

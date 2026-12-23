@@ -71,7 +71,11 @@ function SettingsSidebarContent() {
 									<TopActionRow
 										key={tab.id}
 										icon={<Icon aria-hidden="true" className={sidebarPrimaryIconClass} />}
-										onClick={() => navigate({ to: `/settings/${tab.id}` })}
+										onClick={() =>
+											navigate({
+												to: tab.id === "providers" ? "/settings/models" : `/settings/${tab.id}`,
+											})
+										}
 										isActive={activeTab === tab.id}
 									>
 										{tab.label}

@@ -550,6 +550,7 @@ impl ServerRuntime {
                 &runtime,
                 Some(callback),
                 QueryOptions {
+                    completion_review: None,
                     turn_user_inputs,
                     recovery_user_inputs,
                     inbox_boundary: Some({

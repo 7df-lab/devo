@@ -654,11 +654,19 @@ impl SessionRuntimeContext {
         };
         let provider_config = config.provider_catalog_config();
         // Resolve live metadata over pinned user connection routes.
-        let effective = devo_core::effective_provider_catalog_with_home(
+        let mut effective = devo_core::effective_provider_catalog_with_home(
             &provider_config,
             Some(user_config_dir.as_path()),
         )
         .unwrap_or_else(|_| provider_config.clone());
+        // A process started before the first discovery has no default yet.
+        // Keep implicit resolution consistent with workspace startup, where
+        // browse-only templates cannot become the selected connection.
+        if requested_model.is_none() && !provider_config.providers.is_empty() {
+            effective
+                .providers
+                .retain(|id, _| provider_config.providers.contains_key(id));
+        }
         let selected_model = requested_model
             .or(effective.model.as_deref())
             .or(Some(self.default_model.as_str()));

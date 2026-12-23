@@ -61,6 +61,10 @@ export function useSessionController(sessionId: string, isActive = true) {
 	const { canUndo, canRedo, undo, redo, isReverted } = useSessionRevert(
 		agent?.directory ?? null,
 		agent?.sessionId ?? null,
+		projectSlug ? sessionId => navigate({
+			to: "/project/$projectSlug/session/$sessionId",
+			params: { projectSlug, sessionId },
+		}) : undefined,
 	)
 
 	const directory = agent?.directory ?? null

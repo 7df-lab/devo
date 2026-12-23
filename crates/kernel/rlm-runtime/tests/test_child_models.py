@@ -9,6 +9,24 @@ repl = import_module("rlm.repl")
 
 
 class ChildModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_positional_worker_name_matches_keyword_without_positional_model(self):
+        bridge = AsyncMock(return_value={"status": "ok", "result": {
+            "rlm_child_id": "child", "name": "reviewer",
+            "session_dir": "child-session", "model": "gateway/org/model",
+        }})
+        with patch.object(repl, "host_request", bridge):
+            for spawn in (rlm.spawn, rlm.rlm.spawn):
+                expected = await spawn("Review changes", name="reviewer")
+                bridge.reset_mock()
+                self.assertEqual(await spawn("Review changes", "reviewer"), expected)
+                with self.assertRaises(TypeError):
+                    await spawn("Review changes", "reviewer", "gateway/org/model")
+                with self.assertRaises(TypeError):
+                    await spawn("Review changes", "reviewer", name="other")
+                bridge.assert_awaited_once_with({
+                    "type": "rlm.run", "prompt": "Review changes", "kwargs": {"name": "reviewer"},
+                })
+
     async def test_harness_documents_discovery_and_no_fallback(self):
         harness = import_module("rlm.harness")
         overview = harness.HarnessState(in_memory=True).overview()

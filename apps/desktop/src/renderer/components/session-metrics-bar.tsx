@@ -2,7 +2,7 @@
  * Compact session metrics bar for the agent-detail app bar.
  *
  * Inline: work time, cost, and error/retry alerts.
- * Popover: full token breakdown, exchanges, model distribution,
+ * Popover: full token breakdown, exchanges, retries,
  * tool calls, and cache efficiency.
  *
  * Context window occupancy is the circular progress control in the session
@@ -194,28 +194,21 @@ function MetricsPopover({
 
 					<SessionUsageDetails usage={metrics.usage} />
 
-					{/* Exchanges + model distribution */}
+					{/* Activity in the loaded transcript */}
 					<div>
-						<p className="mb-1.5 font-medium text-foreground/80">Exchanges</p>
+						<p className="mb-1.5 font-medium text-foreground/80">Loaded transcript</p>
 						<div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-muted-foreground">
 							<span>User messages</span>
 							<span className="text-right tabular-nums">{metrics.userMessageCount}</span>
 							<span>Agent responses</span>
 							<span className="text-right tabular-nums">{metrics.assistantMessageCount}</span>
 						</div>
-						{metrics.modelDistributionDisplay.length > 0 && (
-							<div className="mt-1.5 border-t border-border/50 pt-1.5">
-								<p className="mb-0.5 font-medium text-foreground/80">Models</p>
-								<div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-muted-foreground">
-									{metrics.modelDistributionDisplay.map(({ name, count }) => (
-										<Fragment key={name}>
-											<span>{name}</span>
-											<span className="text-right tabular-nums">{count}</span>
-										</Fragment>
-									))}
-								</div>
-							</div>
-						)}
+						<div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-muted-foreground">
+							<span>Failed turns</span>
+							<span className="text-right tabular-nums">{metrics.errorCount}</span>
+							<span>Recent provider retries</span>
+							<span className="text-right tabular-nums">{metrics.retryCount ?? "Unknown"}</span>
+						</div>
 					</div>
 
 					{/* Tool calls */}

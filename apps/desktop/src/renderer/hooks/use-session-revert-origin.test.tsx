@@ -10,7 +10,8 @@ import { sessionFamily } from "../atoms/sessions"
 
 const dom = new Window({ url: "http://localhost" })
 Object.assign(globalThis, {
-	window: dom, document: dom.document, navigator: dom.navigator,
+	window: dom,
+	localStorage: dom.localStorage, document: dom.document, navigator: dom.navigator,
 	Node: dom.Node, Element: dom.Element, HTMLElement: dom.HTMLElement,
 	IS_REACT_ACT_ENVIRONMENT: true,
 })
@@ -28,7 +29,9 @@ let hook: ReturnType<typeof useSessionRevert>
 let root: Root | undefined
 const sessionId = "undo-origin-session"
 function Harness() {
-	hook = useSessionRevert("/repo", sessionId)
+	hook = useSessionRevert("/repo", sessionId, id => {
+		calls.push({ method: "navigate", params: id })
+	})
 	return null
 }
 function message(id: string, text: string, source?: string): NativeItemEnvelope {
@@ -60,6 +63,21 @@ afterEach(async () => {
 	calls.length = 0
 })
 
+test("a real route cannot undo optimistic or in-progress human turns", async () => {
+	const item = message("1", "Latest human")
+	await mount([item], "busy")
+	expect(hook.canUndo).toBe(false)
+	await act(async () => {
+		const current = appStore.get(sessionFamily(sessionId))!
+		appStore.set(sessionFamily(sessionId), { ...current, status: { type: "idle" } })
+		appStore.set(itemsFamily(sessionId), [{ ...item, id: "optimistic-1" }])
+	})
+	expect(hook.canUndo).toBe(false)
+	await act(async () => { appStore.set(itemsFamily(sessionId), [item]) })
+	expect(hook.canUndo).toBe(true)
+	expect(calls).toEqual([])
+})
+
 for (const status of ["idle", "busy"] as const) {
 	for (const source of ["agent", "backgroundTask", "schedule"]) {
 		for (const withHuman of [true, false]) {
@@ -70,8 +88,8 @@ for (const status of ["idle", "busy"] as const) {
 				]
 				await mount(items, status)
 				expect({ canUndo: hook.canUndo, canRedo: hook.canRedo }).toEqual({ canUndo: false, canRedo: false })
-				for (const action of [hook.undo, hook.redo])
-					await expect(action()).rejects.toThrow("not supported")
+				await hook.undo()
+				await hook.redo()
 				expect({ calls, items: appStore.get(itemsFamily(sessionId)) }).toEqual({ calls: [], items })
 			})
 		}

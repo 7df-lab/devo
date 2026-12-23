@@ -62,6 +62,20 @@ test("Settings retains login when the directory fails", async () => {
 	await act(async () => (mount.querySelector('[aria-label="Account sign-in"] button') as HTMLElement).click())
 	expect(mount.querySelector('[role="dialog"]')?.getAttribute("data-provider")).toBe("openai-codex")
 })
+test("custom setup waits for provider IDs and only appears after a successful read", async () => {
+	loading = true
+	await render(<ProviderSettings />)
+	const custom = () => [...mount.querySelectorAll("button")].find(button => button.textContent === "Custom")
+	expect(custom()).toBeUndefined()
+	loading = false
+	error = "Offline"
+	await act(async () => root?.render(<ProviderSettings />))
+	expect(custom()).toBeUndefined()
+	expect(mount.querySelector('[role="alert"]')?.textContent).toContain("Retry")
+	error = null
+	await act(async () => root?.render(<ProviderSettings />))
+	expect(custom()).toBeDefined()
+})
 test("a saved OAuth-only connection absent from the remote directory can open discovery", async () => {
 	catalog = { providers: [{ id: "openai-codex", name: "My Codex", models: {}, enabled: true, wireApis: [] }],
 		connectedIds: new Set(["openai-codex"]), templateIds: new Set(), connectionModels: {} }

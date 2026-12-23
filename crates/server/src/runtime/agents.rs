@@ -5,8 +5,12 @@ use super::*;
 
 mod closure;
 mod coordinator;
+pub(in crate::runtime) mod family;
+#[cfg(test)]
+mod family_tests;
 pub(in crate::runtime) mod handlers;
 mod lifecycle;
+mod names;
 
 const AGENT_NAME_ADJECTIVES: &[&str] = &[
     "brave", "clever", "silent", "happy", "gentle", "swift", "bright", "lazy", "wild", "calm",
@@ -70,41 +74,17 @@ impl ServerRuntime {
         let parent_usage_turn_id = parent_active_turn_id
             .or_else(|| parent_latest_turn.as_ref().map(|turn| turn.turn_id()));
 
-        let nickname = match params
-            .nickname
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            // RLM `spawn(name=…)` contract: the requested name IS the child's
-            // address (agent_message/observe/delete all match on it), so honor
-            // it verbatim and only reject duplicates among siblings.
-            Some(requested) => {
-                let taken = {
-                    let registries = self.agent_registries.lock().await;
-                    registries
-                        .get(&parent_session_id)
-                        .map(|registry| {
-                            registry
-                                .children_of(&parent_session_id)
-                                .into_iter()
-                                .filter_map(|child_id| registry.get(&child_id))
-                                .any(|meta| meta.nickname == requested)
-                        })
-                        .unwrap_or(false)
-                };
-                if taken {
-                    return Err(ToolCallError::InvalidInput(format!(
-                        "agent name already in use: {requested}"
-                    )));
-                }
-                requested.to_string()
-            }
-            None => {
-                self.generate_unique_agent_name(parent_session_id, child_session_id)
-                    .await?
-            }
-        };
+        // A retained child owns its address even before the first collect.
+        self.restore_direct_children(parent_session_id)
+            .await
+            .map_err(ToolCallError::InternalError)?;
+        let (nickname, reservation) = self
+            .reserve_agent_name(
+                parent_session_id,
+                child_session_id,
+                params.nickname.as_deref(),
+            )
+            .await?;
         let role = "default".to_string();
         let parent_path = parent_summary
             .agent_path
@@ -383,6 +363,32 @@ impl ServerRuntime {
             .await
             .entry(parent_session_id)
             .or_default();
+        if !summary.ephemeral
+            && let Err(error) = self.deps.db.upsert_session(
+                &summary,
+                rollout_path_for_db.as_deref().map(std::path::Path::new),
+            )
+        {
+            tracing::warn!(
+                session_id = %child_session_id,
+                error = %error,
+                "failed to persist child session metadata to database"
+            );
+        }
+        // Persist the assignment before another agent can resolve this child.
+        // The startup ticket owns this input until turn activation. Later sends
+        // enter the same inbox, but cannot wake a still-spawning child.
+        let assignment = self
+            .admit_host_message(
+                child_session_id,
+                super::host_messages::HostMessage::agent(
+                    parent_session_id,
+                    format!("agent:{child_session_id}:startup"),
+                    params.message.clone(),
+                ),
+                /*queued_metadata*/ None,
+            )
+            .await;
         self.register_background_work(
             parent_session_id,
             format!("agent:{child_session_id}:startup"),
@@ -405,6 +411,7 @@ impl ServerRuntime {
             },
         )
         .await;
+        drop(reservation);
         if let Some(parent_turn_id) = parent_usage_turn_id {
             self.record_subagent_status_event(
                 parent_session_id,
@@ -420,18 +427,6 @@ impl ServerRuntime {
             parent_usage_turn_id,
         )
         .await;
-        if !summary.ephemeral
-            && let Err(error) = self.deps.db.upsert_session(
-                &summary,
-                rollout_path_for_db.as_deref().map(std::path::Path::new),
-            )
-        {
-            tracing::warn!(
-                session_id = %child_session_id,
-                error = %error,
-                "failed to persist child session metadata to database"
-            );
-        }
         // A historical snapshot of the parent's spawn action. Current child
         // lifecycle remains authoritative in agent/list, not in this row.
         // Direct RPC spawns before the first parent turn have no transcript
@@ -465,15 +460,6 @@ impl ServerRuntime {
             .native_session()
             .await
             .expect("newly inserted child session actor has a Native session");
-        let start_message = params.message.clone();
-        tracing::debug!(
-            parent_session_id = %parent_session_id,
-            child_session_id = %child_session_id,
-            agent_path = %agent_path,
-            "subagent startup task spawned"
-        );
-        let start_parent_session_id = parent_session_id;
-        let start_child_session_id = child_session_id;
         tokio::spawn(async move {
             start_runtime
                 .broadcast_notification(
@@ -482,74 +468,49 @@ impl ServerRuntime {
                     },
                 )
                 .await;
-            start_runtime
-                .run_subagent_start_hook(start_child_session_id)
-                .await;
-            if start_runtime
-                .agent_close_requested(start_parent_session_id, start_child_session_id)
-                .await
-            {
-                return;
-            }
-            match start_runtime
-                .deliver_host_message(
-                    start_child_session_id,
-                    super::host_messages::HostMessage::agent(
-                        start_parent_session_id,
-                        format!("agent:{start_child_session_id}:startup"),
-                        start_message,
-                    ),
-                    /*queued_metadata*/ None,
-                )
-                .await
-            {
-                Ok(_) => {
-                    // The turn-specific reservation is registered before execution.
-                    start_runtime.complete_background_work(
-                        start_parent_session_id,
-                        format!("agent:{start_child_session_id}:startup"),
-                        String::new(),
-                    );
-                    if start_runtime
-                        .agent_close_requested(start_parent_session_id, start_child_session_id)
-                        .await
-                    {
-                        let _ = start_runtime
-                            .close_child_agent(start_parent_session_id, start_child_session_id)
+            let error = match assignment {
+                Ok(receipt) => {
+                    if receipt.admitted {
+                        start_runtime
+                            .broadcast_queue_updated(
+                                child_session_id,
+                                devo_protocol::native::queue::QueueChange::Added,
+                                receipt.queue_item_id,
+                                None,
+                            )
                             .await;
-                        return;
                     }
-                    start_runtime
-                        .set_agent_status(
-                            start_parent_session_id,
-                            start_child_session_id,
-                            SubagentStatus::Running,
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    let error_message = error.to_string();
-                    tracing::warn!(
-                        parent_session_id = %start_parent_session_id,
-                        child_session_id = %start_child_session_id,
-                        error = %error_message,
-                        "failed to start child agent turn"
-                    );
-                    if start_runtime
-                        .agent_close_requested(start_parent_session_id, start_child_session_id)
+                    if let Some(reason) = start_runtime
+                        .run_subagent_start_hook(child_session_id)
                         .await
                     {
-                        return;
-                    }
-                    start_runtime
-                        .fail_child_agent_startup(
-                            start_parent_session_id,
-                            start_child_session_id,
-                            error_message,
+                        reason
+                    } else if start_runtime
+                        .spawn_next_turn_from_queue_with_policy(
+                            child_session_id,
+                            super::turn_exec::QueueDrainPolicy::InitialAssignment(
+                                receipt.queue_item_id,
+                            ),
                         )
-                        .await;
+                        .await
+                    {
+                        // Only turn activation sets Running. The turn may have
+                        // already completed by the time this task resumes.
+                        start_runtime.complete_background_work(
+                            parent_session_id,
+                            format!("agent:{child_session_id}:startup"),
+                            String::new(),
+                        );
+                        return;
+                    } else {
+                        "initial assignment could not start".to_string()
+                    }
                 }
-            }
+                Err(error) => error.to_string(),
+            };
+            start_runtime
+                .fail_child_agent_startup(parent_session_id, child_session_id, error)
+                .await;
         });
 
         let legacy_child_session_id = child_session_id;
@@ -758,12 +719,6 @@ impl ServerRuntime {
             )),
         )
         .await?;
-        self.set_agent_status(
-            from_session_id,
-            route.to_session_id,
-            SubagentStatus::Running,
-        )
-        .await;
         Ok(route)
     }
 
@@ -816,11 +771,6 @@ impl ServerRuntime {
                 first_error.get_or_insert(error);
                 continue;
             }
-            if let Some((parent_session_id, _)) = self.child_parent_and_path(child_session_id).await
-            {
-                self.set_agent_status(parent_session_id, child_session_id, SubagentStatus::Running)
-                    .await;
-            }
         }
         match first_error {
             Some(error) => Err(error),
@@ -839,11 +789,9 @@ impl ServerRuntime {
                 "agent not found: {target}"
             )));
         };
-        let Some(child_session_id) = registry.find_child(&parent_session_id, target) else {
-            return Err(ToolCallError::InvalidInput(format!(
-                "agent not found: {target}"
-            )));
-        };
+        let child_session_id = registry
+            .resolve_child_id(&parent_session_id, target)
+            .map_err(ToolCallError::InvalidInput)?;
         registry
             .get(&child_session_id)
             .cloned()
@@ -866,14 +814,10 @@ impl ServerRuntime {
         from_session_id: SessionId,
         target: &str,
     ) -> Result<AgentRoute, ToolCallError> {
-        if let Ok(child) = self.resolve_child_agent(from_session_id, target).await {
-            return Ok(AgentRoute {
-                to_session_id: child.session_id,
-            });
-        }
-        Err(ToolCallError::InvalidInput(format!(
-            "agent not found: {target}"
-        )))
+        let child = self.resolve_child_agent(from_session_id, target).await?;
+        Ok(AgentRoute {
+            to_session_id: child.session_id,
+        })
     }
 
     async fn resolve_wait_agent_targets(
@@ -886,11 +830,9 @@ impl ServerRuntime {
             return Ok(Vec::new());
         };
         if let Some(target) = target {
-            let Some(child_session_id) = registry.find_child(&parent_session_id, target) else {
-                return Err(ToolCallError::InvalidInput(format!(
-                    "agent not found: {target}"
-                )));
-            };
+            let child_session_id = registry
+                .resolve_child_id(&parent_session_id, target)
+                .map_err(ToolCallError::InvalidInput)?;
             return Ok(vec![child_session_id]);
         }
         Ok(registry.children_of(&parent_session_id))
@@ -1200,6 +1142,10 @@ impl ServerRuntime {
                         }
                     })
             };
+            if was_spawning {
+                self.discard_child_queued_work(parent_session_id, child_session_id)
+                    .await;
+            }
             let turn_id = self.active_turns.active_turn_id(child_session_id).await;
             let _ = self.interrupt_child_runtime_work(child_session_id).await;
             self.set_agent_status(
@@ -1258,50 +1204,16 @@ impl ServerRuntime {
         self.run_subagent_stop_hook(child_session_id).await;
     }
 
-    async fn generate_unique_agent_name(
-        &self,
-        parent_session_id: SessionId,
-        child_session_id: SessionId,
-    ) -> Result<String, ToolCallError> {
-        let used_names = {
-            let registries = self.agent_registries.lock().await;
-            registries
-                .get(&parent_session_id)
-                .map(|registry| {
-                    registry
-                        .children_of(&parent_session_id)
-                        .into_iter()
-                        .filter_map(|child_id| registry.get(&child_id))
-                        .map(|metadata| metadata.nickname.clone())
-                        .collect::<std::collections::HashSet<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let max_count = AGENT_NAME_ADJECTIVES.len() * AGENT_NAME_NOUNS.len();
-        if used_names.len() >= max_count {
-            return Err(ToolCallError::InvalidInput(
-                "no unique generated agent names available".to_string(),
-            ));
-        }
-        let start = generated_name_start_index(child_session_id, max_count);
-        for offset in 0..max_count {
-            let index = (start + offset) % max_count;
-            let adjective = AGENT_NAME_ADJECTIVES[index / AGENT_NAME_NOUNS.len()];
-            let noun = AGENT_NAME_NOUNS[index % AGENT_NAME_NOUNS.len()];
-            let candidate = format!("{adjective}-{noun}");
-            if !used_names.contains(&candidate) {
-                return Ok(candidate);
-            }
-        }
-        Err(ToolCallError::InvalidInput(
-            "no unique generated agent names available".to_string(),
-        ))
-    }
-
     /// Kernel `host_request("agent_observe.list")` — nuclear family roster.
-    pub(crate) async fn host_agent_observe_list(&self, session_id: &str) -> serde_json::Value {
+    pub(crate) async fn host_agent_observe_list(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> serde_json::Value {
         let sid = SessionId::from_string(session_id.to_owned());
-        let family = self.observe_family_summaries(sid).await;
+        let family = match self.observe_family_summaries(sid).await {
+            Ok(family) => family,
+            Err(error) => return serde_json::json!({"status": "error", "error": error}),
+        };
         let current = family
             .iter()
             .find(|a| a.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
@@ -1315,7 +1227,7 @@ impl ServerRuntime {
 
     /// Kernel `host_request("agent_observe.get")`.
     pub(crate) async fn host_agent_observe_get(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         params: &serde_json::Value,
     ) -> serde_json::Value {
@@ -1332,11 +1244,11 @@ impl ServerRuntime {
                 "error": "agent_observe.get requires target"
             });
         }
-        let family = self.observe_family_summaries(sid).await;
-        let matched: Vec<_> = family
-            .into_iter()
-            .filter(|a| observe_target_matches(a, target))
-            .collect();
+        let family = match self.observe_family_summaries(sid).await {
+            Ok(family) => family,
+            Err(error) => return serde_json::json!({"status": "error", "error": error}),
+        };
+        let matched = family::matching_family_agents(family, target);
         if matched.len() != 1 {
             return serde_json::json!({
                 "status": "error",
@@ -1351,7 +1263,7 @@ impl ServerRuntime {
 
     /// Kernel `host_request("agent_observe.recent")`.
     pub(crate) async fn host_agent_observe_recent(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         params: &serde_json::Value,
     ) -> serde_json::Value {
@@ -1392,53 +1304,6 @@ impl ServerRuntime {
             "maxChars": max_chars,
             "truncated": messages.len() >= limit,
         })
-    }
-
-    pub(super) async fn observe_family_summaries(
-        &self,
-        session_id: SessionId,
-    ) -> Vec<serde_json::Value> {
-        let mut out = Vec::new();
-        let parent = self.child_parent_and_path(session_id).await.map(|(p, _)| p);
-        let root = parent.unwrap_or(session_id);
-
-        out.push(self.observe_summary_for(session_id, "self").await);
-
-        if let Some(parent_id) = parent {
-            out.push(self.observe_summary_for(parent_id, "parent").await);
-            let siblings: Vec<SessionId> = {
-                let registries = self.agent_registries.lock().await;
-                registries
-                    .get(&parent_id)
-                    .map(|r| {
-                        r.children_of(&parent_id)
-                            .into_iter()
-                            .filter(|c| *c != session_id)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            for sib in siblings {
-                out.push(self.observe_summary_for(sib, "sibling").await);
-            }
-        }
-
-        let children: Vec<SessionId> = {
-            let registries = self.agent_registries.lock().await;
-            registries
-                .get(&root)
-                .map(|r| r.children_of(&session_id))
-                .or_else(|| {
-                    registries
-                        .get(&session_id)
-                        .map(|r| r.children_of(&session_id))
-                })
-                .unwrap_or_default()
-        };
-        for child in children {
-            out.push(self.observe_summary_for(child, "child").await);
-        }
-        out
     }
 
     async fn observe_summary_for(
@@ -1631,6 +1496,9 @@ impl ServerRuntime {
                 "error": "rlm.delete_subagent requires target"
             });
         }
+        if let Err(error) = self.restore_direct_children(sid).await {
+            return serde_json::json!({"status": "error", "error": error});
+        }
         let child = match self.resolve_child_agent(sid, target).await {
             Ok(child) => child,
             Err(error) => {
@@ -1658,26 +1526,6 @@ impl ServerRuntime {
             }),
         }
     }
-}
-
-fn observe_target_matches(agent: &serde_json::Value, target: &str) -> bool {
-    observe_target_matches_for_host(agent, target)
-}
-
-pub(super) fn observe_target_matches_for_host(agent: &serde_json::Value, target: &str) -> bool {
-    let t = target.to_ascii_lowercase();
-    agent
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case(target) || s.to_ascii_lowercase().ends_with(&t))
-        || agent
-            .get("sessionName")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case(target))
-        || agent
-            .get("agentPath")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case(target) || s.ends_with(target))
 }
 
 #[derive(Clone)]

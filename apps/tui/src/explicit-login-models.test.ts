@@ -128,6 +128,38 @@ test("reselecting a legacy Codex pin fills in effort without changing its route 
   } }]);
 });
 
+test("selecting a legacy Codex route repairs effort from the published account row only", async () => {
+  const provider = { id: "openai-codex", name: "Codex", baseUrl: "https://pinned.example", wireApis: ["openai_responses"] };
+  const saved = { origin: "user", requestModel: "chosen", baseUrl: "https://saved.example", name: "Keep my label" };
+  const effort = { reasoningCapability: { levels: ["high"] }, defaultReasoningEffort: "high" };
+  const row = { ...saved, ...effort, baseUrl: "https://other.example", name: "Live", cost: { input: 1 }, contextWindow: 12345 };
+  const writes: unknown[] = [];
+  let route: Record<string, unknown> = saved;
+  let overrides: Record<string, unknown> = {};
+  const models = new ExplicitLoginModels({ request: async (method, params) => {
+    if (method === "provider/list") return {
+      providers: [{ ...provider, models: { chosen: row, other: { origin: "remote" } }, modelOverrides: overrides }],
+      connectedProviderIds: [provider.id],
+      connectionModels: { [provider.id]: { chosen: route } },
+    };
+    assert.equal(method, "provider/upsert");
+    writes.push(params);
+    return {};
+  } });
+  await models.pinSelected(provider.id, "chosen");
+  for (const authored of [{ reasoning: false }, { ...effort }, { requestModel: "alias" }, { variants: { fast: {} } }]) {
+    route = { ...saved, ...authored };
+    await models.pinSelected(provider.id, "chosen");
+  }
+  route = saved;
+  overrides = { chosen: { defaultReasoningEffort: "low" } };
+  await models.pinSelected(provider.id, "chosen");
+  assert.deepEqual(writes, [{ provider: {
+    ...provider, enabled: true, modelOverrides: {},
+    models: { chosen: { ...saved, ...effort } },
+  } }]);
+});
+
 test("pin preserves provider settings while excluding unrelated models and discovered metadata", async () => {
   const connection = {
     id: "custom", name: "My provider", description: "Private gateway",

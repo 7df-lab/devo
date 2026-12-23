@@ -8,6 +8,9 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.js";
+import type { FollowUpSuggestion } from "../follow-up-suggestion.js";
+import { theme } from "../theme/theme.js";
+import { formatKeyText } from "./keybinding-hints.js";
 import { ArgTokenHighlighter } from "./prompt-highlight.js";
 
 const COMMAND_TOKEN_PATTERN = /^(\s*)\/(\S+)/;
@@ -28,6 +31,8 @@ export class CustomEditor extends Editor {
 	private readonly placeholderColor: (text: string) => string;
 	private readonly isArgumentCommand: (name: string) => boolean;
 	private readonly argTokenHighlighter = new ArgTokenHighlighter();
+	public followUp?: FollowUpSuggestion;
+	private displayedSuggestion?: string;
 	public actionHandlers: Map<AppKeybinding, () => void> = new Map();
 
 	// Special handlers that can be dynamically replaced
@@ -151,8 +156,11 @@ export class CustomEditor extends Editor {
 		let lines = compactRows === undefined
 			? super.render(width)
 			: this.renderInput(width, Math.max(1, compactRows - (headerLine === undefined ? 0 : 1)));
-		if (this.placeholder && this.getText().length === 0 && lines.length >= 2) {
-			lines = [lines[0]!, this.renderPlaceholderLine(width), ...lines.slice(2)];
+		this.displayedSuggestion = undefined;
+		const suggestion = this.focused && !this.isShowingAutocomplete() && !this.isHistoryNavigationActive()
+			? this.followUp?.text : undefined;
+		if ((this.placeholder || suggestion) && this.getText().length === 0 && lines.length >= 2) {
+			lines = [lines[0]!, this.renderPlaceholderLine(width, suggestion), ...lines.slice(2)];
 		}
 		if (compactRows !== undefined) {
 			const content = lines.slice(1, -1);
@@ -175,6 +183,11 @@ export class CustomEditor extends Editor {
 	}
 
 	handleInput(data: string): void {
+		const suggestion = this.displayedSuggestion;
+		this.displayedSuggestion = undefined;
+		const canAccept = suggestion && suggestion === this.followUp?.text &&
+			this.focused && !this.getText() && !this.isShowingAutocomplete();
+		this.followUp?.dismiss();
 		// Check extension-registered shortcuts first
 		if (this.onExtensionShortcut?.(data)) {
 			return;
@@ -256,6 +269,12 @@ export class CustomEditor extends Editor {
 			return;
 		}
 
+		// Inserting a draft is a single undoable edit. Enter always goes to the editor.
+		if (canAccept && this.keybindings.matches(data, "tui.editor.cursorRight")) {
+			this.insertTextAtCursor(suggestion);
+			return;
+		}
+
 		// Pass to parent for editor handling
 		super.handleInput(data);
 	}
@@ -314,7 +333,7 @@ export class CustomEditor extends Editor {
 			.join("\x1b[0m");
 	}
 
-	private renderPlaceholderLine(width: number): string {
+	private renderPlaceholderLine(width: number, suggestion?: string): string {
 		const paddingX = this.getEffectivePaddingX(width);
 		const contentWidth = Math.max(1, width - paddingX * 2);
 		const promptPrefixText = this.getPromptPrefix();
@@ -327,10 +346,19 @@ export class CustomEditor extends Editor {
 		const promptTrailingPadding = " ".repeat(Math.max(0, paddingX - promptPrefixInset));
 		const rightPadding = " ".repeat(paddingX);
 		const placeholderWidth = Math.max(0, inputWidth - 1);
-		const placeholderText = truncateToWidth(this.placeholder ?? "", placeholderWidth, "");
+		let placeholderText = this.placeholderColor(truncateToWidth(this.placeholder ?? "", placeholderWidth, ""));
+		if (suggestion) {
+			const key = this.keybindings.getKeys("tui.editor.cursorRight")[0];
+			const hint = key && `  ${formatKeyText(key)} accept`;
+			if (hint && placeholderWidth >= visibleWidth(hint) + 14) {
+				this.displayedSuggestion = suggestion;
+				placeholderText = theme.fg("dim", truncateToWidth(suggestion, placeholderWidth - visibleWidth(hint))) +
+					theme.fg("muted", hint);
+			}
+		}
 		const cursorMarker = this.focused && !this.isShowingAutocomplete() ? CURSOR_MARKER : "";
 		const cursorReset = this.backgroundColor ? "\x1b[27m" : "\x1b[0m";
-		const displayText = `${cursorMarker}\x1b[7m ${cursorReset}${this.placeholderColor(placeholderText)}`;
+		const displayText = `${cursorMarker}\x1b[7m ${cursorReset}${placeholderText}`;
 		const padding = " ".repeat(Math.max(0, placeholderWidth - visibleWidth(placeholderText)));
 		const line = `${promptLeadingPadding}${promptPrefix}${promptTrailingPadding}${displayText}${padding}${rightPadding}`;
 		const padded = line + " ".repeat(Math.max(0, width - visibleWidth(line)));

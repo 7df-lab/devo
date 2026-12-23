@@ -80,6 +80,18 @@ class QueueTransport implements DevoNativeTransport {
 		switch (method) {
 			case "initialize": return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
 			case "session/new": return { session: nativeSession }
+			case "skill/list": return { skills: [
+				{ name: "delegate-check", description: "Delegate checks", enabled: true, source: "User" },
+				{ name: "command-draft", description: "Write a draft", enabled: true, source: "User" },
+				{ name: "delegate-other", enabled: false, source: "User" },
+				{ name: "delegate-unsafe", enabled: true, source: "User" },
+				{ name: "delegate-conflict", enabled: true, source: "User" },
+				{ name: "delegate-conflict", enabled: false, source: { Workspace: { cwd: "/repo" } } },
+				{ name: "delegate-unsafe", enabled: true, source: { Workspace: { cwd: "/repo" } } },
+			].map((item, index) => ({
+				...item, id: String(index), path: "/skills/" + item.name,
+				description: item.description ?? item.name, scope: item.source === "User" ? "user" : "repo",
+			})) }
 			case "subscription/create": return { subscriptionId: "sub-1", cursors: [] }
 			case "subscription/ack": return { serverTimeMs: 1 }
 			case "session/queue/list": {
@@ -119,6 +131,24 @@ async function setup(active = true) {
 }
 
 describe("Native queued steering", () => {
+	test("enabled personal agents and commands carry structured skills to the queue", async () => {
+		const { client, transport } = await setup()
+		expect((await client.app.agents()).data.map(a => a.name)).toEqual(["build", "delegate-check"])
+		expect((await client.command.list()).data.map(c => c.name)).toEqual(["compact", "command-draft"])
+		const sessionId = nativeSession.id
+		const parts = [{ type: "text", text: "Inspect" }]
+		await client.session.promptAsync({ sessionId, parts, agent: "delegate-check" })
+		await client.session.command({ sessionId, command: "command-draft", arguments: "Notes" })
+		for (const agent of ["delegate-other", "delegate-unsafe", "delegate-deleted", "delegate-conflict"]) {
+			await expect(client.session.promptAsync({ sessionId, parts, agent })).rejects.toThrow("unavailable")
+		}
+		expect(transport.requests.filter(r => r.method === "session/queue/push")
+			.map(r => (r.params as { input: unknown }).input)).toEqual([
+			[{ type: "text", text: "Inspect" }, { type: "skill", name: "delegate-check" }],
+			[{ type: "text", text: "Notes" }, { type: "skill", name: "command-draft" }],
+		])
+	})
+
 	test("steers atomically by identity without resubmitting Native attachments", async () => {
 		const { client, transport } = await setup()
 		try {

@@ -77,6 +77,25 @@ describe("desktop model directory", () => {
 			filterPickerModels(models, "missing", "all"),
 		]).toEqual([[models[0]], [models[1]], [], []])
 	})
+	test("pasting a full route prioritizes the exact model over longer variants", () => {
+		const routes = buildPickerModels({
+			...available,
+			providers: [{
+				...available.providers[0],
+				models: {
+					"team/coder/high": { name: "A variant" },
+					"team/coder": { name: "Base" },
+				},
+			}],
+		} as ProvidersData, null)
+		expect(filterPickerModels(routes, " TEAM/Coder ", "ready").map((model) => ({
+			provider: model.providerName,
+			selection: model.selection,
+		}))).toEqual([
+			{ provider: "team", selection: { providerID: "session", modelID: "team/coder" } },
+			{ provider: "team", selection: { providerID: "session", modelID: "team/coder/high" } },
+		])
+	})
 	test("keeps duplicate labels and connection variant paths distinct", () => {
 		const variants = {
 			providers: [
@@ -140,6 +159,7 @@ describe("desktop model directory", () => {
 				modelID: "flash",
 				displayName: "Flash",
 				ready: false,
+				setup: "manage",
 			},
 			{
 				value: "openai-codex/gpt-codex",

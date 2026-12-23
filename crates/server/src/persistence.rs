@@ -169,6 +169,29 @@ impl RolloutStore {
         })
     }
 
+    /// A child can recover or close while siblings append to the same journal.
+    /// Capture its committed length under the append mutex, then release it
+    /// before the two scans so a long history does not stall sibling writes.
+    pub(crate) fn read_execution_replay_for_session(
+        &self,
+        path: &Path,
+        turn_id: &NativeTurnId,
+        session_id: &SessionId,
+    ) -> Result<devo_core::durable_execution::ExecutionReplay> {
+        let snapshot = {
+            let shared = self.shared_journal(path)?;
+            let guard = shared
+                .state
+                .lock()
+                .expect("rollout journal state mutex poisoned");
+            if guard.closed {
+                anyhow::bail!("journal {} was deleted", path.display());
+            }
+            devo_core::durable_execution::ExecutionReplaySnapshot::open(path)?
+        };
+        snapshot.read_for_session(turn_id, session_id)
+    }
+
     fn shared_journal(&self, rollout_path: &Path) -> Result<Arc<JournalShared>> {
         let key = crate::journal_path::canonical_journal_key(rollout_path)?;
         {
@@ -1444,11 +1467,7 @@ impl RolloutStore {
             .latest_turn
             .as_ref()
             .map(|turn| {
-                devo_core::durable_execution::read_execution_replay_for_session(
-                    rollout_path,
-                    &turn.turn_id(),
-                    &session_id,
-                )
+                self.read_execution_replay_for_session(rollout_path, &turn.turn_id(), &session_id)
             })
             .transpose()?
             .filter(|execution| execution.has_checkpoint);

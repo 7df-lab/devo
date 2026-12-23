@@ -11,6 +11,7 @@ use devo_protocol::native::host_message::{
 #[derive(Debug)]
 pub(super) struct HostDeliveryReceipt {
     pub(super) queue_item_id: devo_protocol::QueueItemId,
+    pub(super) admitted: bool,
 }
 
 #[derive(Clone)]
@@ -164,6 +165,32 @@ impl ServerRuntime {
         message: HostMessage,
         queued_metadata: Option<serde_json::Value>,
     ) -> Result<HostDeliveryReceipt, ToolCallError> {
+        let receipt = self
+            .admit_host_message(session_id, message, queued_metadata)
+            .await?;
+        if receipt.admitted {
+            self.broadcast_queue_updated(
+                session_id,
+                devo_protocol::native::queue::QueueChange::Added,
+                receipt.queue_item_id,
+                None,
+            )
+            .await;
+        }
+        // Queue acceptance is not a claim that the model has consumed the input.
+        // Both idle and busy delivery retain the same persist-first ordering.
+        self.drain_queue_if_idle(session_id).await;
+        Ok(receipt)
+    }
+
+    /// Admit without waking the session. A new child needs its assignment at
+    /// the head of the inbox before publication, while its start hook runs.
+    pub(super) async fn admit_host_message(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        message: HostMessage,
+        queued_metadata: Option<serde_json::Value>,
+    ) -> Result<HostDeliveryReceipt, ToolCallError> {
         let (queue_item_id, _) = message.inbox_identity(session_id);
         let HostMessage { mut origin, text } = message;
         if origin.source == HostMessageSource::Agent
@@ -303,21 +330,9 @@ impl ServerRuntime {
                 format!("agent:{session_id}:queued:{}", item.id),
             );
         }
-        drop(_state_change_guard);
-        if admitted {
-            self.broadcast_queue_updated(
-                session_id,
-                devo_protocol::native::queue::QueueChange::Added,
-                item.id,
-                None,
-            )
-            .await;
-        }
-        // Queue acceptance is not a claim that the model has consumed the input.
-        // Both idle and busy delivery retain the same persist-first ordering.
-        self.drain_queue_if_idle(session_id).await;
         Ok(HostDeliveryReceipt {
             queue_item_id: item.id,
+            admitted,
         })
     }
 }

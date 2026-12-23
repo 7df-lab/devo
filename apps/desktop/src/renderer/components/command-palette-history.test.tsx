@@ -4,7 +4,7 @@ import { Provider } from "jotai"
 import { act, type ReactNode } from "react"
 import type { Root } from "react-dom/client"
 import { itemsFamily } from "../atoms/messages"
-import { sessionFamily } from "../atoms/sessions"
+import { redoTargetFamily, sessionFamily } from "../atoms/sessions"
 import { appStore } from "../atoms/store"
 import type { Agent } from "../lib/types"
 
@@ -44,8 +44,9 @@ mock.module("@devo/ui/components/command", () => ({
 		</button>
 	),
 }))
+const navigate = mock(async (_target: unknown) => {})
 mock.module("@tanstack/react-router", () => ({
-	useNavigate: () => () => {},
+	useNavigate: () => navigate,
 	useParams: () => ({ sessionId: "session", projectSlug: "project" }),
 }))
 mock.module("../hooks/use-agents", () => ({ useProjectList: () => [] }))
@@ -58,11 +59,14 @@ mock.module("../hooks/use-theme", () => ({
 	useSetColorScheme: () => () => {},
 }))
 const rpc = mock(() => {})
+const fork = mock(async (_params: unknown) => ({ data: { id: "fork" } }))
+const summarize = mock(async (_params: unknown) => {})
 mock.module("../services/connection-manager", () => ({
-	getProjectClient: () => ({ session: { revert: rpc, unrevert: rpc, abort: rpc } }),
+	getProjectClient: () => ({ session: { fork, summarize, revert: rpc, unrevert: rpc, abort: rpc } }),
 	getBaseClient: () => null,
 	reloadConfig: async () => {},
 }))
+const { draftsAtom } = await import("../atoms/preferences")
 const { CommandPalette } = await import("./command-palette")
 const { createRoot } = await import("react-dom/client")
 let root: Root | undefined
@@ -104,10 +108,16 @@ afterEach(async () => {
 	document.body.replaceChildren()
 	appStore.set(itemsFamily("session"), [])
 	appStore.set(sessionFamily("session"), null)
+	appStore.set(sessionFamily("fork"), null)
+	appStore.set(redoTargetFamily("fork"), null)
+	appStore.set(redoTargetFamily("session"), null)
+	fork.mockClear()
+	summarize.mockClear()
+	navigate.mockClear()
 	rpc.mockClear()
 	closed.mockClear()
 })
-test("palette explains unsupported session history without selectable actions or advertised shortcuts", async () => {
+test("palette forks before the latest user turn, drafts its text and compacts the active session", async () => {
 	appStore.set(sessionFamily("session"), {
 		session: { id: "session" },
 		status: { type: "idle" },
@@ -129,24 +139,35 @@ test("palette explains unsupported session history without selectable actions or
 		},
 	])
 	const mount = await render([agent])
-	const rows = [...mount.querySelectorAll("button")].filter((button) =>
-		/^(Undo Last Turn|Redo)/.test(button.textContent ?? ""),
-	)
-	expect(
-		rows.map((row) => ({
-			disabled: row.disabled,
-			unavailable: row.textContent?.includes("Not supported"),
-			shortcut: row.querySelector("kbd")?.textContent ?? null,
-		})),
-	).toEqual([
-		{ disabled: true, unavailable: true, shortcut: null },
-		{ disabled: true, unavailable: true, shortcut: null },
-	])
-	for (const row of rows) {
-		expect(row.title).toContain("not supported")
-		await act(async () => row.click())
-	}
-	expect({ rpc: rpc.mock.calls, closed: closed.mock.calls }).toEqual({ rpc: [], closed: [] })
+	const buttons = [...mount.querySelectorAll("button")]
+	const undo = buttons.find(row => row.textContent?.startsWith("Undo Last Turn"))!
+	expect(undo.disabled).toBe(false)
+	expect(undo.textContent).toContain("files unchanged")
+	await act(async () => undo.click())
+	expect(fork.mock.calls).toEqual([[{ sessionId: "session", atTurnId: "turn", cut: "before" }]])
+	expect(navigate.mock.calls).toEqual([[{
+		to: "/project/$projectSlug/session/$sessionId",
+		params: { projectSlug: "project", sessionId: "fork" },
+	}]])
+	expect(appStore.get(draftsAtom).fork).toBe("Original")
+	expect(appStore.get(redoTargetFamily("fork"))).toBe("session")
+	await act(async () => buttons.find(row => row.textContent === "Compact Conversation")!.click())
+	expect(summarize.mock.calls).toEqual([[{ sessionId: "session" }]])
+	expect(rpc).not.toHaveBeenCalled()
+})
+test("redo opens the source without modifying either session", async () => {
+	appStore.set(sessionFamily("session"), {
+		session: { id: "session" }, status: { type: "idle" },
+		directory: "/fixture", permissions: [], questions: [],
+	})
+	appStore.set(redoTargetFamily("session"), "original")
+	const mount = await render([agent])
+	await act(async () => [...mount.querySelectorAll("button")].find(row => row.textContent?.startsWith("Redo"))!.click())
+	expect(navigate.mock.calls).toEqual([[{
+		to: "/project/$projectSlug/session/$sessionId",
+		params: { projectSlug: "project", sessionId: "original" },
+	}]])
+	expect([...rpc.mock.calls, ...fork.mock.calls]).toEqual([])
 })
 test("palette does not show session-history entries without an active session", async () => {
 	const mount = await render([])

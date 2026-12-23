@@ -10,6 +10,9 @@ use std::time::Duration;
 use support::*;
 use tempfile::TempDir;
 
+#[path = "subagent_python_controls/family.rs"]
+mod family;
+
 #[tokio::test]
 async fn python_collect_progress_and_graceful_end_turn() -> Result<()> {
     let home = TempDir::new()?;
@@ -190,6 +193,20 @@ await rlm.end_turn()
         .await
         .context("resume parent")?;
     assert!(response.get("error").is_none(), "{response}");
+    // A resumed child still owns its address before the first list or collect.
+    let duplicate = spawn_child_named(
+        &restored,
+        parent,
+        "Replace the original worker",
+        Some("none"),
+        Some("retained"),
+    )
+    .await
+    .expect_err("retained child still owns its name");
+    assert!(
+        duplicate.to_string().contains("already in use"),
+        "{duplicate}"
+    );
     start_turn_with_approval_policy(
         &restored,
         connection,

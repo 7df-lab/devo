@@ -15,7 +15,9 @@ def classify(paths):
     selected = set()
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
-        if path.startswith("apps/tui/"):
+        if path == "apps/tui/lib/coding-agent/src/core/next-prompt.ts":
+            selected.update(("tui", "desktop"))
+        elif path.startswith("apps/tui/"):
             selected.add("tui")
         elif path.startswith("apps/desktop/"):
             selected.add("desktop")

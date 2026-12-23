@@ -17,6 +17,10 @@ does not install its `pyproject.toml` dependencies. When adding a dependency to
 a bundled skill, check the release requirements as well as the development
 environment.
 
+The `word`, `powerpoint` and `excel` packages use the shared kernel's
+`rlm._office` helper. See [Office files](../../docs/office.md) for the
+supported formats, source setup and offline verification commands.
+
 Regression checks:
 
 ```sh

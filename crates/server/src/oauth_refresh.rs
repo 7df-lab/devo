@@ -8,14 +8,20 @@ use reqwest::Client;
 use serde::Deserialize;
 
 /// Retain protocol headers required by the OAuth adapter independently of catalog
-/// metadata. Explicit user headers win, including differently cased names.
+/// metadata. Explicit user headers win except for the signed-in account, which
+/// must match the active credential for discovery and generation alike.
 pub(crate) fn apply_oauth_adapter_headers(
     provider_id: &str,
     auth_kind: Option<devo_core::AuthCredentialKind>,
+    account_id: Option<&str>,
     headers: &mut std::collections::BTreeMap<String, String>,
 ) {
     if provider_id != "openai-codex" || auth_kind != Some(devo_core::AuthCredentialKind::Oauth) {
         return;
+    }
+    if let Some(account) = account_id.filter(|id| !id.is_empty()) {
+        headers.retain(|name, _| !name.eq_ignore_ascii_case("chatgpt-account-id"));
+        headers.insert("chatgpt-account-id".to_owned(), account.to_owned());
     }
     for (name, value) in [
         ("OpenAI-Beta", "responses=experimental"),
@@ -333,6 +339,7 @@ mod tests {
         apply_oauth_adapter_headers(
             "openai-codex",
             Some(AuthCredentialKind::Oauth),
+            /*account_id*/ None,
             &mut headers,
         );
         assert_eq!(
@@ -352,9 +359,13 @@ mod tests {
             ("user-agent".to_string(), "user-agent-value".to_string()),
         ]);
         let mut overridden = expected.clone();
+        overridden.insert("ChatGPT-Account-Id".to_string(), "previous".to_string());
+        let mut expected = expected;
+        expected.insert("chatgpt-account-id".to_string(), "current".to_string());
         apply_oauth_adapter_headers(
             "openai-codex",
             Some(AuthCredentialKind::Oauth),
+            Some("current"),
             &mut overridden,
         );
         assert_eq!(overridden, expected);
@@ -362,6 +373,7 @@ mod tests {
         apply_oauth_adapter_headers(
             "openai-codex",
             Some(AuthCredentialKind::ApiKey),
+            /*account_id*/ None,
             &mut api_key_headers,
         );
         assert!(api_key_headers.is_empty());

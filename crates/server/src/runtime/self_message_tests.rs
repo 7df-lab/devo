@@ -461,6 +461,14 @@ async fn self_steer_restart_recovers_claimed_input_and_preserves_later_delivery(
     }
     runtime.drain_queue_if_idle(session).await;
     assert!(provider.requests.lock().unwrap().is_empty());
+    let recovery = runtime
+        .handle_incoming(
+            connection,
+            json!({"id": 6, "method": "turn/recovery/read", "params": {"sessionId": session}}),
+        )
+        .await
+        .context("read interrupted turn recovery")?;
+    assert_eq!(recovery["result"]["recovery"]["turnId"], json!(turn));
     let retried = runtime
         .handle_incoming(
             connection,
@@ -473,6 +481,27 @@ async fn self_steer_restart_recovers_claimed_input_and_preserves_later_delivery(
         .await
         .context("explicit recovery retry")?;
     assert!(retried.get("error").is_none(), "{retried}");
+    // Retrying the claimed message must not implicitly abandon its original
+    // turn. Resolve that separate recovery decision through the Native API.
+    runtime.drain_queue_if_idle(session).await;
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let discarded = runtime
+        .handle_incoming(
+            connection,
+            json!({
+                "id": 7, "method": "session/interrupt", "params": {"scope": {
+                    "scope": "recovery", "sessionId": session, "expectedTurnId": turn,
+                    "recoveryRevision": recovery["result"]["recovery"]["revision"]
+                }}
+            }),
+        )
+        .await
+        .context("discard interrupted turn and continue the queue")?;
+    assert_eq!(
+        discarded["result"],
+        json!({"interrupted": true}),
+        "{discarded}"
+    );
     tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
         .await??
         .forget();

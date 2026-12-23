@@ -32,6 +32,7 @@ import {
 } from "./git-service"
 import { getResolvedChromeTier, resolveTitleBarOverlay } from "./liquid-glass"
 import { createProjectAgentsMd, listRuleFiles } from "./rules-files"
+import { registerCustomizationHandlers } from "./customization-ipc"
 import { createLogger } from "./logger"
 import { readModelState, updateModelRecent } from "./model-state"
 import { dismissNotification, updateBadgeCount } from "./notifications"
@@ -540,6 +541,8 @@ export function registerIpcHandlers({ recreateWindows }: { recreateWindows?: () 
 			async (_, directory: string, remote?: string) => await getRemoteUrl(directory, remote),
 		),
 	)
+
+	registerCustomizationHandlers()
 
 	// --- Directory picker ---
 

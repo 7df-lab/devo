@@ -10,6 +10,11 @@ export default defineConfig({
       name: 'skill-fixture-data-boundary',
       enforce: 'pre',
       resolveId(source, importer) {
+        const owner = importer?.replaceAll('\\', '/');
+        if ((source === '../../services/connection-manager' && owner?.includes('/components/sidebar/')) ||
+            (source === './connection-manager' && owner?.endsWith('/services/worktree-service.ts'))) {
+          return path('./sidebar-data.ts');
+        }
         // These production modules only use pure Native item helpers, not transport.
         if (source === '@devo-ai/sdk/v2/client' &&
             ['/components/chat/session-task-list.tsx', '/atoms/messages.ts',

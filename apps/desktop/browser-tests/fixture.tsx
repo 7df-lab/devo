@@ -1,4 +1,5 @@
 import { AssistantCopyFixture } from "./assistant-copy-fixture"
+import { FollowUpFixture } from "./follow-up-fixture"
 import { TaskListFixture } from "./task-list-fixture"
 import { SkillErrorFixture } from "./skill-error-fixture"
 import { SkillImeFixture } from "./skill-ime-fixture"
@@ -41,6 +42,7 @@ function Fixture() {
 	const [marked, setMarked] = useState(0)
 	const [archived, setArchived] = useState(0)
 	const variant = new URLSearchParams(location.search).get("variant")
+	if (variant === "follow-up") return <FollowUpFixture />
 	const run = {
 		...base,
 		...(variant === "archived" ? { status: "archived" as const } : {}),

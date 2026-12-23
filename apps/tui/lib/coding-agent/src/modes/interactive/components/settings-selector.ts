@@ -31,6 +31,7 @@ const THINKING_DESCRIPTIONS: Record<ThinkingLevel, string> = {
 };
 
 export interface SettingsConfig {
+	serverManagedSettings?: boolean;
 	autoCompact: boolean;
 	idleEvictionMinutes: IdleEvictionMinutes;
 	showImages: boolean;
@@ -365,8 +366,8 @@ export class SettingsSelectorComponent extends Container {
 		const skillCommandsItemIndex = items.findIndex((item) => item.id === "skill-commands");
 		items.splice(skillCommandsItemIndex + 1, 0, {
 			id: "builtin-skills",
-			label: "Built-in skills",
-			description: "Load built-in skills shipped with Devo (takes effect after reload)",
+			label: "Built-in skill shortcuts",
+			description: "Show built-ins in autocomplete. Use /skills to enable or disable individual skills.",
 			currentValue: config.enableBuiltinSkills ? "true" : "false",
 			values: ["true", "false"],
 		});
@@ -433,8 +434,9 @@ export class SettingsSelectorComponent extends Container {
 
 		this.addChild(new DynamicBorder());
 
+		const managed = new Set(["autocompact", "idle-eviction-minutes", "steering-mode", "follow-up-mode", "transport"]);
 		this.settingsList = new SettingsList(
-			items,
+			config.serverManagedSettings ? items.filter(item => !managed.has(item.id)) : items,
 			10,
 			getSettingsListTheme(),
 			(id, newValue) => {

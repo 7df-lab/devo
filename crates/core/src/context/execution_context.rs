@@ -177,14 +177,24 @@ impl SessionContext {
             .display()
             .to_string()
             .replace('\\', "/");
-        let mut options = match identity {
-            crate::AgentPromptIdentity::Root => crate::RlmPromptOptions::root(cwd, "not persisted"),
-            crate::AgentPromptIdentity::Child { depth, parent } => {
-                crate::RlmPromptOptions::child(cwd, "not persisted", (*depth).max(1), parent)
+        let mut base = match identity {
+            crate::AgentPromptIdentity::Headless => {
+                let language = crate::rlm_prompts::LANGUAGE_PREFERENCE_PROMPT;
+                let instructions = include_str!("../../prompts/rlm/headless.md").trim();
+                format!("{instructions}\n\n{language}\nWorking directory: {cwd}")
+            }
+            crate::AgentPromptIdentity::Root | crate::AgentPromptIdentity::Child { .. } => {
+                let mut options = if let crate::AgentPromptIdentity::Child { depth, parent } =
+                    identity
+                {
+                    crate::RlmPromptOptions::child(cwd, "not persisted", (*depth).max(1), parent)
+                } else {
+                    crate::RlmPromptOptions::root(cwd, "not persisted")
+                };
+                options.installed_skills = self.installed_python_skills.clone();
+                crate::build_rlm_base_prompt(&options)
             }
         };
-        options.installed_skills = self.installed_python_skills.clone();
-        let mut base = crate::build_rlm_base_prompt(&options);
         // Allow catalog/custom model instructions as additional guidance only
         // when they differ from the legacy static default (avoid double doctrine).
         let catalog = self.base_instructions.trim();
@@ -785,6 +795,38 @@ mod tests {
         let current = previous.clone();
 
         assert_eq!(current.context_changes_since(Some(&previous)), None);
+    }
+
+    #[test]
+    fn one_shot_contract_keeps_catalog_guidance_without_promising_a_future_turn() {
+        let cwd = std::env::temp_dir();
+        let context = SessionContext::capture(
+            &Model {
+                base_instructions: "custom provider guidance".into(),
+                ..Model::default()
+            },
+            /*reasoning_effort_selection*/ None,
+            &cwd,
+            /*locked_agents_snapshot*/ None,
+            /*available_skills*/ None,
+            /*available_skill_entries*/ None,
+        );
+        let prompt = context.build_system_prompt_for_agent(
+            devo_protocol::CollaborationMode::Build,
+            &crate::AgentPromptIdentity::Headless,
+        );
+        assert!(prompt.contains("custom provider guidance"));
+        assert!(prompt.contains("Finish the work in this turn"));
+        assert!(prompt.contains("rlm.shell("));
+        assert!(prompt.contains("<collaboration_mode_build>"));
+        for unavailable in [
+            "rlm.spawn(",
+            "rlm.history.",
+            "Pre-installed Python packages",
+            "otherwise end the turn",
+        ] {
+            assert!(!prompt.contains(unavailable), "{unavailable}");
+        }
     }
 
     #[test]

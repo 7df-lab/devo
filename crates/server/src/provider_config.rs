@@ -15,8 +15,8 @@ use devo_core::ProviderConfigFile;
 use devo_core::ProviderHttpConfig;
 use devo_core::ProviderWireApi;
 use devo_core::UserAuthConfigFile;
-use devo_core::default_provider_credential_id;
 use devo_core::read_user_auth_config;
+pub(crate) use devo_core::resolve_provider_credential_id;
 use devo_protocol::ModelRequest;
 use devo_protocol::ModelResponse;
 use devo_protocol::StreamEvent;
@@ -402,24 +402,17 @@ async fn build_provider_route(
         );
     }
     let credential_id = resolve_provider_credential_id(provider_id, provider, auth);
-    let auth_kind = credential_id
+    let credential = credential_id
         .as_deref()
-        .and_then(|id| auth.credentials.get(id))
-        .map(|credential| credential.kind);
-    let account_id = credential_id.as_deref().and_then(|id| {
-        auth.credentials
-            .get(id)
-            .and_then(|credential| credential.account_id.clone())
-    });
+        .and_then(|id| auth.credentials.get(id));
+    let auth_kind = credential.map(|entry| entry.kind);
     let mut headers = provider.headers.clone().unwrap_or_default();
-    crate::oauth_refresh::apply_oauth_adapter_headers(provider_id, auth_kind, &mut headers);
-    if provider_id == "openai-codex"
-        && let Some(account_id) = account_id.filter(|value| !value.is_empty())
-    {
-        headers
-            .entry("chatgpt-account-id".to_string())
-            .or_insert(account_id);
-    }
+    crate::oauth_refresh::apply_oauth_adapter_headers(
+        provider_id,
+        auth_kind,
+        credential.and_then(|entry| entry.account_id.as_deref()),
+        &mut headers,
+    );
     build_provider_adapter(
         wire_api,
         provider.base_url.clone(),
@@ -492,46 +485,6 @@ pub(crate) async fn resolve_provider_api_key(
         .await
         .map(Some),
     }
-}
-
-/// Prefer an explicit provider `credential` binding; otherwise discover the
-/// Provider-keyed auth.json entry, with legacy `{provider}_oauth` /
-/// `{provider}_api_key` fallbacks for unmigrated files.
-pub(crate) fn resolve_provider_credential_id(
-    provider_id: &str,
-    provider: &ProviderConfigEntry,
-    auth: &devo_core::UserAuthConfigFile,
-) -> Option<String> {
-    if let Some(credential_id) = provider
-        .credential
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        if auth.credentials.contains_key(credential_id) {
-            return Some(credential_id.to_string());
-        }
-        let migrated = devo_core::provider_id_from_credential_id(credential_id);
-        if auth.credentials.contains_key(&migrated) {
-            return Some(migrated);
-        }
-    }
-    if auth.credentials.contains_key(provider_id) {
-        return Some(provider_id.to_string());
-    }
-    let provider_key = default_provider_credential_id(provider_id);
-    if auth.credentials.contains_key(&provider_key) {
-        return Some(provider_key);
-    }
-    let oauth_id = format!("{}_oauth", provider_id.replace(['/', '\\'], "_"));
-    if auth.credentials.contains_key(&oauth_id) {
-        return Some(oauth_id);
-    }
-    let api_key_id = devo_core::legacy_provider_api_key_credential_id(provider_id);
-    if auth.credentials.contains_key(&api_key_id) {
-        return Some(api_key_id);
-    }
-    None
 }
 
 pub(crate) fn normalize_openai_base_url(url: &str) -> String {

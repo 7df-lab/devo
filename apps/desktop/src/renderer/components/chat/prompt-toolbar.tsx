@@ -7,16 +7,14 @@ import {
 } from "@devo/ui/components/select"
 import { Separator } from "@devo/ui/components/separator"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@devo/ui/components/tooltip"
-import { cn } from "@devo/ui/lib/utils"
 import { useAtomValue } from "jotai"
 import {
 	GitBranchIcon,
 	MonitorIcon,
 } from "lucide-react"
-import { useCallback, useMemo } from "react"
-import { itemsFamily } from "../../atoms/messages"
+import { useMemo } from "react"
+import { sessionNativeFamily } from "../../atoms/session-native"
 import type {
-	CompactionConfig,
 	ModelRef,
 	ProvidersData,
 	SdkAgent,
@@ -30,8 +28,6 @@ import {
 import {
 	computeContextUsage,
 	formatPercentage,
-	type ModelLimitInfo,
-	shortModelName,
 } from "../../lib/session-metrics"
 import { ModelSelector } from "./model-selector"
 export { ModelSelector } from "./model-selector"
@@ -66,6 +62,19 @@ export function AgentSelector({
 	onSelectAgent,
 	disabled,
 }: AgentSelectorProps) {
+	const missingDelegate = selectedAgent?.startsWith("delegate-") &&
+		!agents.some(agent => agent.name === selectedAgent)
+	if (missingDelegate) {
+		return (
+			<button type="button" disabled={disabled}
+				className="text-xs text-muted-foreground hover:text-foreground"
+				title={`${selectedAgent} is unavailable`}
+				onClick={() => onSelectAgent("build")}
+			>
+				Agent unavailable · Switch to Build
+			</button>
+		)
+	}
 	if (agents.length === 0) return null
 
 	// Resolve which agent to display. If the preferred name doesn't match any
@@ -273,7 +282,7 @@ export function PromptToolbar({
 		)
 	}, [effectiveModel, providers])
 
-	const hasAgents = agents.length > 0
+	const hasAgents = agents.length > 0 || selectedAgent?.startsWith("delegate-")
 
 	return (
 		<div className="flex min-w-0 flex-wrap items-center gap-0.5">
@@ -324,10 +333,6 @@ interface StatusBarProps {
 	extraSlot?: React.ReactNode
 	/** Session ID for context usage computation */
 	sessionId?: string
-	/** Provider data for context limit lookup */
-	providers?: ProvidersData | null
-	/** Compaction config from Devo for accurate threshold calculation */
-	compaction?: CompactionConfig
 }
 
 export function StatusBar({
@@ -338,8 +343,6 @@ export function StatusBar({
 	branchSlot,
 	extraSlot,
 	sessionId,
-	providers,
-	compaction,
 }: StatusBarProps) {
 	return (
 		<div className="flex min-w-0 items-center gap-3 overflow-hidden px-2 pt-2 text-[11px] text-muted-foreground/60">
@@ -377,13 +380,7 @@ export function StatusBar({
 			{/* Right side — context usage + git branch */}
 			<div className="ml-auto flex min-w-0 items-center gap-3 overflow-hidden">
 				{/* Context window usage */}
-				{sessionId && (
-					<ContextUsageIndicator
-						sessionId={sessionId}
-						providers={providers}
-						compaction={compaction}
-					/>
-				)}
+				{sessionId && <ContextUsageIndicator sessionId={sessionId} />}
 
 				{/* Git branch — interactive picker or read-only display */}
 				{branchSlot
@@ -403,107 +400,29 @@ export function StatusBar({
 // Context window usage indicator (for StatusBar)
 // ============================================================
 
-/**
- * Compact context usage indicator: circular progress + percentage.
- * Reads messages from the Jotai atom and computes context window usage
- * against the model's context limit from provider data.
- *
- * Renders nothing when there are no assistant messages with token data,
- * or when provider data is unavailable for the current model.
- */
-function ContextUsageIndicator({
-	sessionId,
-	providers,
-	compaction,
-}: {
-	sessionId: string
-	providers?: ProvidersData | null
-	compaction?: CompactionConfig
-}) {
-	const messages = useAtomValue(itemsFamily(sessionId))
-
-	const getModelLimit = useCallback(
-		(providerID: string, modelID: string): ModelLimitInfo | undefined => {
-			if (!providers?.providers) return undefined
-			for (const provider of providers.providers) {
-				if (provider.id !== providerID) continue
-				const model = provider.models[modelID]
-				if (model?.limit?.context) return model.limit
-			}
-			return undefined
-		},
-		[providers],
-	)
-
-	const compactionOptions = useMemo(
-		() => (compaction ? { auto: compaction.auto, reserved: compaction.reserved } : undefined),
-		[compaction],
-	)
-
-	const usage = useMemo(
-		() => computeContextUsage(messages, getModelLimit, compactionOptions),
-		[messages, getModelLimit, compactionOptions],
-	)
-
-	if (!usage) return null
-
-	const pct = usage.percentage
-	const color = pct >= 90 ? "text-red-400" : pct >= 70 ? "text-yellow-400" : ""
-
-	const compPct = usage.compactionPercentage
-	const compColor =
-		compPct != null && compPct >= 100
-			? "text-red-400"
-			: compPct != null && compPct >= 80
-				? "text-yellow-400"
-				: "text-background/60"
-
+function ContextUsageIndicator({ sessionId }: { sessionId: string }) {
+	const native = useAtomValue(sessionNativeFamily(sessionId))
+	const { used, window, percent } = computeContextUsage(native)
+	const label = percent === null ? "Context unavailable" : `Context usage ${percent}%`
 	return (
 		<Tooltip>
 			<TooltipTrigger
 				render={
 					<span
-						className={cn(
-							"inline-flex items-center gap-1 tabular-nums transition-colors hover:text-foreground",
-							color,
-						)}
+						tabIndex={0}
+						aria-label={label}
+						className="inline-flex items-center gap-1 tabular-nums hover:text-foreground"
 					/>
 				}
 			>
-				<ContextCircle percentage={pct} size={12} strokeWidth={1.5} />
-				<span>{formatPercentage(pct)}</span>
+				<ContextCircle percentage={percent ?? 0} size={12} strokeWidth={1.5} />
+				<span>{percent === null ? "—" : formatPercentage(percent)}</span>
 			</TooltipTrigger>
-			<TooltipContent side="top" align="end">
-				<div className="space-y-1.5 text-xs">
-					<p className="font-medium">Context Window</p>
-					<div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-background/60">
-						<span>Usage</span>
-						<span className="text-right tabular-nums">{formatPercentage(pct)}</span>
-						<span>Tokens</span>
-						<span className="text-right tabular-nums">
-							{usage.lastMessageTokens.toLocaleString()}
-						</span>
-						<span>Limit</span>
-						<span className="text-right tabular-nums">{usage.contextLimit.toLocaleString()}</span>
-						<span>Model</span>
-						<span className="text-right">{shortModelName(usage.modelID)}</span>
-					</div>
-					{usage.compactionThreshold != null && compPct != null && (
-						<div className="border-t border-background/15 pt-1">
-							<div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-background/60">
-								<span>Compaction</span>
-								<span className={cn("text-right tabular-nums", compColor)}>
-									{compPct >= 100 ? "now" : `at ${usage.compactionThreshold.toLocaleString()}`}
-								</span>
-								<span>Remaining</span>
-								<span className={cn("text-right tabular-nums", compColor)}>
-									{compPct >= 100
-										? "overflowed"
-										: `${(usage.compactionThreshold - usage.lastMessageTokens).toLocaleString()} tokens`}
-								</span>
-							</div>
-						</div>
-					)}
+			<TooltipContent>
+				<div className="space-y-1 text-xs">
+					<p>{label}</p>
+					<p>Tokens used {used?.toLocaleString() ?? "unavailable"}</p>
+					<p>Context limit {window?.toLocaleString() ?? "unavailable"}</p>
 				</div>
 			</TooltipContent>
 		</Tooltip>

@@ -31,11 +31,18 @@ pub(crate) enum PromptOutputFormat {
     Jsonl,
 }
 
+mod cell_watch;
+mod web;
+
+pub(crate) const COMPLETION_REVIEW: &str = include_str!("prompt_command/review.md");
+
 pub(crate) async fn run_prompt(
     input: &str,
     model_override: Option<&str>,
     log_level: Option<&str>,
     output_format: PromptOutputFormat,
+    completion_review: Option<&'static str>,
+    cell_timeout_secs: Option<std::num::NonZeroU32>,
 ) -> Result<()> {
     if let Some(level) = log_level {
         let _ = tracing_subscriber::fmt()
@@ -93,7 +100,11 @@ pub(crate) async fn run_prompt(
     session_state
         .config
         .set_available_skills(skill_catalog.available_skills(Some(&cwd), None)?);
-    let tool_plan = ToolPlanConfig::from_app_config(&app_config);
+    let tool_plan = ToolPlanConfig {
+        web_search: turn_config.web_search.is_local(),
+        web_fetch: turn_config.web_fetch.is_local(),
+        ..ToolPlanConfig::from_app_config(&app_config)
+    };
     let kernel = if app_config.tools.execution_surface == devo_core::ToolExecutionSurface::Rlm {
         let (kernel, _, imports) = handlers::ensure_kernel_with_skills(
             &None,
@@ -109,6 +120,11 @@ pub(crate) async fn run_prompt(
         None
     };
     let registry = Arc::new(handlers::build_registry_from_plan(&tool_plan));
+    let cell_wait_ms = cell_timeout_secs
+        .map(|seconds| u64::from(seconds.get()) * 1000)
+        .or_else(|| completion_review.map(|_| devo_core::tools::PYTHON_CELL_FIRST_WAIT_MS_DEFAULT));
+    let cell_watch =
+        cell_wait_ms.map(|_| Arc::new(cell_watch::InterruptOverdueCell::new(python_skills)));
     let runtime = Arc::new(ToolRuntime::new_with_context(
         std::sync::Arc::clone(&registry),
         crate::prompt_host::permission_checker(),
@@ -141,25 +157,23 @@ pub(crate) async fn run_prompt(
             sandbox_profile: session_state.config.sandbox_profile.clone(),
             sandbox_profile_live: None,
             kernel: kernel.clone(),
-            python_cell_first_wait_ms: None,
+            python_cell_first_wait_ms: cell_wait_ms,
             live_turn_settings: None,
-            python_cell_watch: None,
+            python_cell_watch: cell_watch
+                .as_ref()
+                .map(|watch| watch.clone() as Arc<dyn devo_core::tools::PythonCellWatch>),
             python_cell_completion: None,
             session_dir: None,
         },
     ));
     if let Some(kernel) = &kernel {
-        kernel
-            .set_host_handler(Some(crate::prompt_host::host_request_handler(
-                Arc::clone(&runtime),
-                skill_catalog,
-            )))
-            .await;
-        kernel
-            .set_idle_bash_completion_handler(Some(crate::prompt_host::idle_host_request_handler(
-                session_state.id.to_string(),
-            )))
-            .await;
+        let host = crate::prompt_host::host_request_handler(&runtime, skill_catalog);
+        let idle = crate::prompt_host::idle_host_request_handler(session_state.id.to_string());
+        if let Some(watch) = &cell_watch {
+            watch.bind_handlers(Arc::clone(&host), Arc::clone(&idle));
+        }
+        kernel.set_host_handler(Some(host)).await;
+        kernel.set_idle_bash_completion_handler(Some(idle)).await;
     }
     let provider = Arc::new(RoutedPromptProvider::new(
         Arc::clone(&resolved_provider.provider_router),
@@ -176,19 +190,25 @@ pub(crate) async fn run_prompt(
         registry,
         &runtime,
         jsonl_event_callback(output_format, session_id_for_events),
-        devo_core::QueryOptions::default(),
+        devo_core::QueryOptions {
+            agent_identity: devo_core::AgentPromptIdentity::Headless,
+            completion_review,
+            ..Default::default()
+        },
     )
     .await;
 
     devo_core::tools::host_bash::cancel_session(session_state.id.as_str());
-    if let Some(kernel) = &kernel
-        && let Err(err) = kernel.shutdown().await
-    {
-        eprintln!("devo [prompt] kernel shutdown failed: {err}");
+    if let Some(kernel) = runtime.context().active_kernel() {
+        kernel.set_host_handler(None).await;
+        kernel.set_idle_bash_completion_handler(None).await;
+        if let Err(err) = kernel.shutdown().await {
+            eprintln!("devo [prompt] kernel shutdown failed: {err}");
+        }
     }
 
     match result {
-        Ok(()) => match latest_assistant_text(&session_state.messages) {
+        Ok(()) => match latest_assistant_text(session_state.prompt_source_messages()) {
             Some(text) => match output_format {
                 PromptOutputFormat::Text => println!("{}", text),
                 PromptOutputFormat::Json => write_json(&PromptResult {
@@ -206,7 +226,7 @@ pub(crate) async fn run_prompt(
                     usage: PromptUsage::from_session(&session_state),
                 })?,
             },
-            None => eprintln!("devo [prompt] empty response"),
+            None => anyhow::bail!("prompt completed without a user-visible answer"),
         },
         Err(e) => {
             if output_format == PromptOutputFormat::Jsonl {
@@ -302,9 +322,8 @@ fn prompt_turn_config(
     };
     if let Some(selection) = selection {
         let model_reference = format!("{}/{}", selection.provider_id, selection.model_id);
-        let mut model_config = effective
-            .providers
-            .get(&selection.provider_id)
+        let provider = effective.providers.get(&selection.provider_id);
+        let mut model_config = provider
             .and_then(|provider| provider.models.get(&selection.model_id))
             .cloned();
         if let Some(model) = model_config.as_mut() {
@@ -327,38 +346,58 @@ fn prompt_turn_config(
             &selection.model_id,
             variant_id.as_deref(),
         );
-        let provider_request_models = effective
-            .providers
-            .get(&selection.provider_id)
+        let provider_request_models = provider
             .into_iter()
-            .flat_map(|provider| provider.models.keys())
-            .map(|model_id| {
+            .flat_map(|provider| provider.models.iter())
+            .map(|(model_id, model)| {
                 (
                     format!("{}/{model_id}", selection.provider_id),
-                    model_id.clone(),
+                    model
+                        .request_model
+                        .clone()
+                        .unwrap_or_else(|| model_id.clone()),
                 )
             })
             .collect::<std::collections::HashMap<_, _>>();
         let provider_request_models =
             devo_core::ProviderRequestModelMap::new(provider_request_models)
                 .with_request_config(request_defaults, request_headers);
+        let request_model = provider_request_models
+            .get(&model_reference)
+            .map(str::to_owned)
+            .unwrap_or(selection.model_id);
         let mut turn_config = TurnConfig::with_provider_route(
             catalog_model(&model_reference),
-            selection.model_id,
+            request_model,
             provider_request_models,
             ProviderRoute::connection(selection.provider_id.clone(), selection.wire_api),
             reasoning_effort_selection,
         );
         turn_config.model_binding_id = Some(model_reference);
         turn_config.variant = variant_id;
+        web::configure(
+            &mut turn_config,
+            app_config,
+            provider,
+            model_config.as_ref(),
+            home_dir,
+        );
         return Ok(turn_config);
     }
 
     let selected_model = requested_model.unwrap_or(default_model);
-    Ok(TurnConfig::new(
+    let mut turn_config = TurnConfig::new(
         catalog_model(selected_model),
         provider_config.reasoning_effort.clone(),
-    ))
+    );
+    web::configure(
+        &mut turn_config,
+        app_config,
+        /*provider*/ None,
+        /*model*/ None,
+        home_dir,
+    );
+    Ok(turn_config)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -682,33 +721,21 @@ fn write_jsonl<T: Serialize>(value: &T) -> Result<()> {
 }
 
 fn latest_assistant_text(messages: &[devo_core::Message]) -> Option<&str> {
-    messages.iter().rev().find_map(|message| {
-        if message.role != devo_core::Role::Assistant {
-            return None;
-        }
-        message
-            .content
-            .iter()
-            .find_map(|block| match block {
-                devo_core::ContentBlock::Text { text } => Some(text.as_str()),
-                devo_core::ContentBlock::Reasoning { .. }
-                | devo_core::ContentBlock::ProviderReasoning { .. }
-                | devo_core::ContentBlock::ToolUse { .. }
-                | devo_core::ContentBlock::HostedToolUse { .. }
-                | devo_core::ContentBlock::ToolResult { .. }
-                | devo_core::ContentBlock::Image { .. } => None,
-            })
-            .or_else(|| {
-                message.content.iter().find_map(|block| match block {
-                    devo_core::ContentBlock::Reasoning { text } => Some(text.as_str()),
-                    devo_core::ContentBlock::Text { .. }
-                    | devo_core::ContentBlock::ProviderReasoning { .. }
-                    | devo_core::ContentBlock::ToolUse { .. }
-                    | devo_core::ContentBlock::HostedToolUse { .. }
-                    | devo_core::ContentBlock::ToolResult { .. }
-                    | devo_core::ContentBlock::Image { .. } => None,
-                })
-            })
+    // Only the last model response can be the answer. Never return a previous
+    // draft or private reasoning after an empty or interrupted review.
+    let last = messages.last()?;
+    if last.role != devo_core::Role::Assistant {
+        return None;
+    }
+    last.content.iter().find_map(|block| match block {
+        devo_core::ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+        devo_core::ContentBlock::Text { .. }
+        | devo_core::ContentBlock::Reasoning { .. }
+        | devo_core::ContentBlock::ProviderReasoning { .. }
+        | devo_core::ContentBlock::ToolUse { .. }
+        | devo_core::ContentBlock::HostedToolUse { .. }
+        | devo_core::ContentBlock::ToolResult { .. }
+        | devo_core::ContentBlock::Image { .. } => None,
     })
 }
 
@@ -817,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_assistant_text_skips_assistant_messages_without_text() {
+    fn latest_assistant_text_does_not_return_a_stale_draft() {
         let messages = vec![
             Message::assistant_text("fallback"),
             Message {
@@ -830,7 +857,22 @@ mod tests {
             },
         ];
 
-        assert_eq!(latest_assistant_text(&messages), Some("fallback"));
+        assert_eq!(latest_assistant_text(&messages), None);
+    }
+
+    #[test]
+    fn reasoning_only_review_does_not_expose_private_text() {
+        let messages = vec![
+            Message::assistant_text("draft"),
+            Message::user("review"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Reasoning {
+                    text: "private".into(),
+                }],
+            },
+        ];
+        assert_eq!(latest_assistant_text(&messages), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { Agent, SidebarProject } from "../../lib/types"
-import { buildSidebarItems, groupAgentsByProject, type SidebarPreferences } from "./sidebar-data"
+import { buildSidebarItems, groupAgentsByProject, reorderChats, type SidebarPreferences } from "./sidebar-data"
 
 function project(name: string, directory: string, lastActiveAt: number): SidebarProject {
 	return {
@@ -46,6 +46,23 @@ describe("sidebar data helpers", () => {
 	const alphaOlder = agent("alpha-older", alpha, 10, 30)
 	const alphaNewer = agent("alpha-newer", alpha, 20, 80)
 	const betaOnly = agent("beta-only", beta, 30, 60)
+
+	test("manual chat order and project pins persist through refresh without losing other pages", () => {
+		const saved = ["unloaded", alphaNewer.id, alphaOlder.id]
+		const order = reorderChats(saved, [alphaNewer.id, alphaOlder.id], alphaNewer.id, alphaOlder.id)
+		expect(order).toEqual(["unloaded", alphaOlder.id, alphaNewer.id])
+		expect(reorderChats(order, [alphaOlder.id, alphaNewer.id], betaOnly.id, alphaOlder.id)).toBe(order)
+		const agents = [alphaOlder, alphaNewer, betaOnly, { ...alphaOlder, id: "archived", archived: true }]
+		expect(buildSidebarItems({
+			projects: [alpha, beta], agents,
+			projectSessionsByDirectory: groupAgentsByProject(agents, [alpha, beta]),
+			preferences: { sort: "manual" },
+			organization: { pinned: [beta.directory], order: { [alpha.directory]: order } },
+		})).toEqual([
+			{ type: "project", project: beta, sessions: [betaOnly] },
+			{ type: "project", project: alpha, sessions: [alphaOlder, alphaNewer] },
+		])
+	})
 
 	test("by-project groups preserve project sections and loaded sessions", () => {
 		const preferences: SidebarPreferences = { sort: "updated" }

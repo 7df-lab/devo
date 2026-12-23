@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde_json::json;
 
 use super::ServerRuntime;
-use super::agents::observe_target_matches_for_host;
+use super::agents::family::matching_family_agents;
 use devo_protocol::native::ids::SessionId;
 
 impl ServerRuntime {
@@ -46,7 +46,10 @@ impl ServerRuntime {
             if delivery_mode.is_some() {
                 return json!({"status": "error", "error": "broadcast messages use follow-up delivery"});
             }
-            let family = self.observe_family_summaries(from_sid).await;
+            let family = match self.observe_family_summaries(from_sid).await {
+                Ok(family) => family,
+                Err(error) => return json!({"status": "error", "error": error}),
+            };
             let mut receipts = Vec::new();
             for agent in family {
                 let relationship = agent
@@ -183,14 +186,16 @@ impl ServerRuntime {
                         )
                     });
                 };
-                let family = self.observe_family_summaries(from_sid).await;
-                let matched: Vec<_> = family
-                    .into_iter()
-                    .filter(|a| {
-                        a.get("relationship").and_then(|v| v.as_str()) == Some(role.as_str())
-                            && observe_target_matches_for_host(a, name)
-                    })
-                    .collect();
+                let family = match self.observe_family_summaries(from_sid).await {
+                    Ok(family) => family,
+                    Err(error) => return json!({"status": "error", "error": error}),
+                };
+                let matched = matching_family_agents(
+                    family
+                        .into_iter()
+                        .filter(|agent| agent["relationship"] == role),
+                    name,
+                );
                 if matched.len() != 1 {
                     return json!({
                         "status": "error",
@@ -261,9 +266,8 @@ impl ServerRuntime {
         delivery: devo_protocol::native::host_message::HostMessageDelivery,
     ) -> Result<serde_json::Value, String> {
         let target = if role == "parent" {
-            self.child_parent_and_path(from_session_id)
-                .await
-                .map(|(parent, _)| parent)
+            self.restore_family_parent(from_session_id)
+                .await?
                 .ok_or_else(|| {
                     "agent_message.send to parent: no parent for this session".to_string()
                 })?

@@ -15,6 +15,7 @@ pub use auth::legacy_provider_api_key_credential_id;
 pub use auth::provider_id_from_credential_id;
 pub use auth::read_user_auth_config;
 pub use auth::remove_user_auth_credential;
+pub use auth::resolve_provider_credential_id;
 pub use auth::upsert_user_auth_api_key;
 pub use auth::upsert_user_auth_oauth;
 pub use catalog::{

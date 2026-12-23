@@ -14,6 +14,8 @@ use crate::{ProtocolErrorCode, SuccessResponse};
 
 use super::ServerRuntime;
 
+mod codex;
+
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 type DiscoveryCache = Mutex<BTreeMap<String, (Instant, BTreeMap<String, ProviderModelInfo>)>>;
 static DISCOVERY_CACHE: OnceLock<DiscoveryCache> = OnceLock::new();
@@ -132,8 +134,32 @@ impl ServerRuntime {
             return self.error_response(request_id, ProtocolErrorCode::InvalidParams,
                 "provider has no pinned endpoint; reconnect it with an explicit base URL before discovery");
         }
-        let api_key = match provider_api_key(&mut provider, &user_config_dir).await {
-            Ok(api_key) => api_key,
+        let result = async {
+            if provider.id == "openai-codex"
+                && let Some(directory) = codex::fetch(
+                    &mut provider,
+                    &user_config_dir,
+                    if params.force_refresh {
+                        Duration::ZERO
+                    } else {
+                        codex::PICKER_TTL
+                    },
+                )
+                .await?
+            {
+                if directory.status
+                    == devo_protocol::native::rpc_catalog::CatalogRefreshStatus::Updated
+                {
+                    self.deps.invalidate_workspace_contexts();
+                }
+                return Ok(directory.models);
+            }
+            let api_key = provider_api_key(&mut provider, &user_config_dir).await?;
+            discover_models(&provider, api_key.as_deref(), params.force_refresh).await
+        }
+        .await;
+        let discovered = match result {
+            Ok(models) => models,
             Err(error) => {
                 return self.error_response(
                     request_id,
@@ -142,17 +168,6 @@ impl ServerRuntime {
                 );
             }
         };
-        let discovered =
-            match discover_models(&provider, api_key.as_deref(), params.force_refresh).await {
-                Ok(models) => models,
-                Err(error) => {
-                    return self.error_response(
-                        request_id,
-                        ProtocolErrorCode::InternalError,
-                        error.to_string(),
-                    );
-                }
-            };
         // Keep authored models in the response, but never write discoveries to disk.
         // A caller can explicitly add a returned model through provider/upsert.
         let mut next_models = provider
@@ -163,6 +178,10 @@ impl ServerRuntime {
             .collect::<BTreeMap<_, _>>();
         for (model_id, discovered_model) in discovered {
             if let Some(existing) = next_models.get_mut(&model_id) {
+                if provider_id == "openai-codex" && discovered_model.enabled == Some(false) {
+                    existing.enabled = Some(false);
+                    continue;
+                }
                 // Older Codex selections kept only the route. Return the account's
                 // effort metadata for that exact saved model so it can be repaired
                 // on selection, without replacing authored reasoning or transport.
@@ -176,7 +195,6 @@ impl ServerRuntime {
                     && existing.default_reasoning_effort.is_none()
                     && existing.default_reasoning_selection.is_none()
                     && existing.variants.is_empty()
-                    && discovered_model.enabled != Some(false)
                 {
                     existing.reasoning_capability = discovered_model.reasoning_capability;
                     existing.default_reasoning_effort = discovered_model.default_reasoning_effort;
@@ -250,27 +268,15 @@ async fn provider_api_key(
     };
     let credential_id =
         crate::provider_config::resolve_provider_credential_id(&provider.id, &config, &auth);
-    let auth_kind = credential_id
+    let credential = credential_id
         .as_deref()
-        .and_then(|id| auth.credentials.get(id))
-        .map(|credential| credential.kind);
+        .and_then(|id| auth.credentials.get(id));
     crate::oauth_refresh::apply_oauth_adapter_headers(
         &provider.id,
-        auth_kind,
+        credential.map(|entry| entry.kind),
+        credential.and_then(|entry| entry.account_id.as_deref()),
         &mut provider.headers,
     );
-    if provider.id == "openai-codex"
-        && let Some(account_id) = credential_id
-            .as_deref()
-            .and_then(|id| auth.credentials.get(id))
-            .and_then(|credential| credential.account_id.as_ref())
-            .filter(|value| !value.is_empty())
-    {
-        provider
-            .headers
-            .entry("chatgpt-account-id".to_string())
-            .or_insert_with(|| account_id.clone());
-    }
     crate::provider_config::resolve_provider_api_key(&provider.id, &config, &auth, config_dir).await
 }
 

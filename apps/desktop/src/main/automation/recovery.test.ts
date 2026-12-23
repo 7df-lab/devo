@@ -1,18 +1,14 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
-import os from "node:os"
-import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { createClient } from "@libsql/client"
 import { drizzle } from "drizzle-orm/libsql"
 import { migrate } from "drizzle-orm/libsql/migrator"
+import { createAutomationTestDatabase } from "./database-fixture"
 import { INTERRUPTED_RUN_MESSAGE, recoverInterruptedRuns } from "./recovery"
 import * as schema from "./schema"
 
 describe("automation restart recovery", () => {
 	test("closes interrupted records once, preserves evidence and never replays work", async () => {
-		const dir = mkdtempSync(path.join(os.tmpdir(), "devo-recovery-"))
-		const client = createClient({ url: `file:${path.join(dir, "test.db")}` })
+		const { client, dispose } = await createAutomationTestDatabase()
 		try {
 			const db = drizzle({ client, schema })
 			await migrate(db, {
@@ -81,8 +77,7 @@ describe("automation restart recovery", () => {
 				},
 			])
 		} finally {
-			client.close()
-			rmSync(dir, { recursive: true, force: true })
+			await dispose()
 		}
 	})
 })

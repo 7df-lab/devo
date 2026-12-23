@@ -28,6 +28,7 @@ import { loadMoreProjectSessions, loadProjectSessions } from "../../services/con
 import {
 	buildSidebarItems,
 	groupAgentsByProject,
+	reorderChats,
 	type SidebarDisplayItem,
 } from "./sidebar-data"
 import {
@@ -35,7 +36,9 @@ import {
 	MissingFolderDialog,
 } from "./sidebar-folder-dialogs"
 import { AddProjectMenu, SidebarMainMenu } from "./sidebar-menus"
-import { sidebarPreferencesAtom } from "./sidebar-preferences"
+import { ArchiveDialog, ProjectNameDialog, type OrganizeAction, type SaveSidebarFolder } from "./sidebar-organize-dialogs"
+import type { ProjectRowActionId } from "./sidebar-row-actions"
+import { sidebarOrganizationFamily, sidebarPreferencesAtom } from "./sidebar-preferences"
 import { ProjectRow, SessionRow } from "./sidebar-rows"
 import { TopActionRow, sidebarPrimaryIconClass } from "./sidebar-top-action"
 
@@ -45,6 +48,7 @@ interface AppSidebarContentProps {
 	onOpenCommandPalette: () => void
 	onCreateFolder?: () => void
 	onAddProject?: () => void
+	onSaveFolder: SaveSidebarFolder
 	onRemoveProject?: (project: SidebarProject) => Promise<void>
 	onRenameSession?: (agent: Agent, title: string) => Promise<void>
 	onDeleteSession?: (agent: Agent) => Promise<void>
@@ -60,6 +64,9 @@ function ProjectSection({
 	onRevealInFinder,
 	onRemoveProject,
 	onMissingFolder,
+	onManage,
+	pinned,
+	onReorder,
 	sandboxDirs,
 	onRenameSession,
 	onDeleteSession,
@@ -73,6 +80,9 @@ function ProjectSection({
 	onRevealInFinder?: (directory: string) => void
 	onRemoveProject: (project: SidebarProject) => void
 	onMissingFolder: (project: SidebarProject) => void
+	onManage: (action: ProjectRowActionId) => void
+	pinned: boolean
+	onReorder?: (source: string, target: string) => void
 	sandboxDirs: Set<string> | undefined
 	onRenameSession?: (agent: Agent, title: string) => Promise<void>
 	onDeleteSession?: (agent: Agent) => Promise<void>
@@ -165,6 +175,7 @@ function ProjectSection({
 		onRevealInFinder?.(item.project.directory)
 	}, [item.project.directory, onRevealInFinder])
 
+	const visible = pagination.loaded ? item.sessions.slice(0, pagination.currentLimit) : item.sessions
 	return (
 		<section className="flex flex-col">
 			<ProjectRow
@@ -179,6 +190,8 @@ function ProjectSection({
 				onRevealInFinder={isUnavailable ? undefined : handleRevealInFinder}
 				onRemoveProject={() => onRemoveProject(item.project)}
 				isUnavailable={isUnavailable}
+				pinned={pinned}
+				onManageProject={onManage}
 			/>
 			{canShowSessions && (
 				<div
@@ -197,13 +210,13 @@ function ProjectSection({
 									Loading
 								</div>
 							)}
-							{(pagination.loaded
-								? item.sessions.slice(0, pagination.currentLimit)
-								: item.sessions
-							).map((agent) => (
+							{visible.map((agent, index) => (
 								<SessionRow
 									key={agent.id}
 									agent={agent}
+									onMoveUp={onReorder && index > 0 ? () => onReorder(agent.id, visible[index - 1].id) : undefined}
+									onMoveDown={onReorder && index < visible.length - 1 ? () => onReorder(agent.id, visible[index + 1].id) : undefined}
+									onDropChat={onReorder ? source => onReorder(source, agent.id) : undefined}
 									isSelected={agent.id === selectedSessionId}
 									onRename={onRenameSession}
 									onDelete={onDeleteSession}
@@ -213,8 +226,7 @@ function ProjectSection({
 								/>
 							))}
 							{pagination.loaded &&
-								(pagination.hasMore || item.sessions.length > pagination.currentLimit) &&
-								item.sessions.length > 0 && (
+								(pagination.hasMore || item.sessions.length > pagination.currentLimit) && (
 								<button
 									type="button"
 									onClick={handleLoadMore}
@@ -238,6 +250,7 @@ export function AppSidebarContent({
 	onOpenCommandPalette,
 	onCreateFolder,
 	onAddProject,
+	onSaveFolder,
 	onRemoveProject,
 	onRenameSession,
 	onDeleteSession,
@@ -258,6 +271,9 @@ export function AppSidebarContent({
 	const [customizeOpen, setCustomizeOpen] = useAtom(customizeOpenAtom)
 	const activeServer = useAtomValue(activeServerConfigAtom)
 	const isLocalServer = activeServer.type === "local"
+	const [organization, setOrganization] = useAtom(sidebarOrganizationFamily(activeServer.id))
+	const [action, setAction] = useState<OrganizeAction | null>(null)
+	useEffect(() => { setAction(null) }, [activeServer.id])
 	const canRevealInFinder = typeof window !== "undefined" && "devo" in window
 	const stableProjectOrderRef = useRef<Map<string, number>>(new Map())
 
@@ -283,6 +299,7 @@ export function AppSidebarContent({
 				projectSessionsByDirectory,
 				preferences,
 				projectOrder: stableProjectOrder,
+				organization,
 			}),
 		[
 			projects,
@@ -290,10 +307,37 @@ export function AppSidebarContent({
 			projectSessionsByDirectory,
 			preferences,
 			stableProjectOrder,
+			organization,
 		],
 	)
 
 	const hasContent = sidebarItems.length > 0
+	const showArchive = (type: "archive" | "restore", project?: SidebarProject) => {
+		const directories = (project ? [project] : projects).flatMap(({ directory }) =>
+			[directory, ...(parentToSandboxes.get(directory) ?? [])],
+		)
+		setAction({ type, directories, project })
+	}
+	const manageProject = (command: ProjectRowActionId, project: SidebarProject) => {
+		const { directory } = project
+		if (command === "pin") {
+			setOrganization(previous => {
+				const pinned = new Set(previous.pinned)
+				if (pinned.has(directory)) pinned.delete(directory)
+				else pinned.add(directory)
+				return { ...previous, pinned: [...pinned] }
+			})
+		} else if (command === "archive-chats") showArchive("archive", project)
+		else if (command === "rename" || command === "create-worktree") setAction({ type: command, project })
+	}
+	const moveChat = (item: SidebarDisplayItem, source: string, target: string) => {
+		const key = item.project.directory
+		setOrganization(previous => {
+			const saved = previous.order?.[key] ?? []
+			const order = reorderChats(saved, item.sessions.map(agent => agent.id), source, target)
+			return order === saved ? previous : { ...previous, order: { ...previous.order, [key]: order } }
+		})
+	}
 
 	const lastProjectDirectory = useAtomValue(lastProjectDirectoryAtom)
 	const handleNewChat = useCallback(() => {
@@ -406,6 +450,8 @@ export function AppSidebarContent({
 						<SidebarMainMenu
 							preferences={preferences}
 							onPreferencesChange={setPreferences}
+							onArchive={() => showArchive("archive")}
+							onViewArchive={() => showArchive("restore")}
 							onOpenCommandPalette={onOpenCommandPalette}
 						/>
 						<AddProjectMenu onCreateFolder={onCreateFolder} onAddExistingFolder={onAddProject} />
@@ -447,6 +493,9 @@ export function AppSidebarContent({
 									isCollapsed={collapsedProjectDirs.has(item.project.directory)}
 									onToggleCollapsed={handleToggleProjectCollapsed}
 									onRemoveProject={requestRemoveProject}
+									onManage={command => manageProject(command, item.project)}
+									pinned={organization.pinned?.includes(item.project.directory) ?? false}
+									onReorder={preferences.sort === "manual" ? (from, to) => moveChat(item, from, to) : undefined}
 									onMissingFolder={requestMissingFolderRemove}
 									onRevealInFinder={canRevealInFinder ? handleRevealInFinder : undefined}
 									sandboxDirs={parentToSandboxes.get(item.project.directory)}
@@ -481,6 +530,9 @@ export function AppSidebarContent({
 					<span className="truncate">Settings</span>
 				</button>
 			</SidebarFooter>
+			{action && ("directories" in action
+				? <ArchiveDialog action={action} onClose={() => setAction(null)} />
+				: <ProjectNameDialog action={action} onSave={onSaveFolder} onClose={() => setAction(null)} />)}
 			<FolderRemoveDialog
 				project={removeTarget}
 				open={!!removeTarget}

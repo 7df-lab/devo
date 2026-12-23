@@ -48,6 +48,7 @@ const LOCAL_LOGOS: Record<string, string> = {
 	moonshotai: localLogo("moonshotai.svg"),
 	ollama: localLogo("ollama.svg"),
 	openai: localLogo("openai.svg"),
+	"openai-codex": localLogo("openai.svg"),
 	poolside: localLogo("poolside.svg"),
 	qwen: localLogo("qwen.svg"),
 	tencent: localLogo("tencent.svg"),
@@ -57,7 +58,7 @@ const LOCAL_LOGOS: Record<string, string> = {
 }
 
 /** Provider ids whose official marks are mono (black) and need dark-mode invert. */
-const MONO_LOGO_IDS = new Set(["openai", "ollama"])
+const MONO_LOGO_IDS = new Set(["openai", "openai-codex", "ollama"])
 
 /** Extra remote candidates when a local asset is missing. Prefer color variants. */
 const REMOTE_LOGO_FALLBACKS: Record<string, string[]> = {
@@ -96,12 +97,14 @@ const REMOTE_LOGO_FALLBACKS: Record<string, string[]> = {
 	],
 }
 
-function logoCandidatesFor(id: string): string[] {
+function logoCandidatesFor(id: string, source: "local" | "all"): string[] {
 	const candidates: string[] = []
-	const local = LOCAL_LOGOS[id]
-	if (local) candidates.push(local)
-	for (const url of REMOTE_LOGO_FALLBACKS[id] ?? []) {
-		if (!candidates.includes(url)) candidates.push(url)
+	if (Object.hasOwn(LOCAL_LOGOS, id)) candidates.push(LOCAL_LOGOS[id])
+	if (source === "local") return candidates
+	if (Object.hasOwn(REMOTE_LOGO_FALLBACKS, id)) {
+		for (const url of REMOTE_LOGO_FALLBACKS[id]) {
+			if (!candidates.includes(url)) candidates.push(url)
+		}
 	}
 	const modelsDev = `https://models.dev/logos/${id}.svg`
 	if (!candidates.includes(modelsDev)) candidates.push(modelsDev)
@@ -133,11 +136,19 @@ interface ProviderIconProps {
 	/** Provider display name (used for letter fallback) */
 	name: string
 	size?: "xs" | "sm" | "md" | "lg"
+	/** A model list may include private workspace provider IDs. Keep those on this device. */
+	source?: "local" | "all"
 	className?: string
 }
 
-export function ProviderIcon({ id, name, size = "md", className = "" }: ProviderIconProps) {
-	const candidates = useMemo(() => logoCandidatesFor(id), [id])
+export function ProviderIcon({
+	id,
+	name,
+	size = "md",
+	source = "all",
+	className = "",
+}: ProviderIconProps) {
+	const candidates = useMemo(() => logoCandidatesFor(id, source), [id, source])
 	const [candidateIndex, setCandidateIndex] = useState(0)
 
 	const rounding = size === "xs" ? "rounded-sm" : "rounded-md"
@@ -161,7 +172,9 @@ export function ProviderIcon({ id, name, size = "md", className = "" }: Provider
 	}
 
 	// Fallback: colored letter avatar
-	const colorClass = AVATAR_COLORS[hashString(id) % AVATAR_COLORS.length]
+	const colorClass = source === "local"
+		? "bg-muted text-foreground"
+		: AVATAR_COLORS[hashString(id) % AVATAR_COLORS.length]
 	const letter = name.charAt(0).toUpperCase()
 	const textSize = size === "xs" ? "text-[9px]" : size === "sm" ? "text-xs" : "text-sm"
 

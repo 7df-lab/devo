@@ -5,7 +5,8 @@
  * No OpenCode Message/Part duals.
  */
 
-import type { NativeItemEnvelope } from "@devo-ai/sdk/v2/client"
+import type { SessionNativeState } from "../atoms/session-native"
+import { windowFillPercent } from "./context-occupancy"
 import type { ChatTurn } from "../atoms/derived/session-chat"
 
 // ============================================================
@@ -21,17 +22,14 @@ export interface SessionTokens {
 	total: number | null
 }
 
-/** Distribution of turns across models (modelID -> count) */
-export type ModelDistribution = Record<string, number>
-
 /** Distribution of tool calls across categories */
 export type ToolBreakdown = Record<string, number>
 
 export interface SessionMetrics {
 	/** Total agent work time in milliseconds */
-	workTimeMs: number
+	workTimeMs: number | null
 	/** Work time from completed messages only (excludes in-progress) */
-	completedWorkTimeMs: number
+	completedWorkTimeMs: number | null
 	/** Start time (epoch ms) of the in-progress assistant message, or null if idle */
 	activeStartMs: number | null
 	/** Estimated cost in the provider-reported currency, unknown if absent. */
@@ -42,18 +40,16 @@ export interface SessionMetrics {
 	exchangeCount: number
 	/** Number of user messages in the session */
 	userMessageCount: number
-	/** Number of assistant messages (LLM invocations) in the session */
+	/** Assistant message items in the loaded transcript. */
 	assistantMessageCount: number
-	/** Map of modelID -> number of assistant messages using that model */
-	modelDistribution: ModelDistribution
 	/** Cache hit ratio: cacheRead / input (input already includes cached tokens), as a percentage 0-100 */
 	cacheEfficiency: number | null
-	/** Number of assistant messages that had an error */
+	/** Distinct failed turns in the loaded transcript or provider events. */
 	errorCount: number
 	/** Average estimated cost per exchange in the provider-reported currency. */
 	avgExchangeCost: number | null
 	/** Average work time per exchange (ms) */
-	avgExchangeTimeMs: number
+	avgExchangeTimeMs: number | null
 }
 
 /** Extended metrics including tool occupancy counts */
@@ -63,7 +59,7 @@ export interface SessionMetricsExtended extends SessionMetrics {
 	/** Total number of tool calls */
 	toolCallCount: number
 	/** Number of retry attempts */
-	retryCount: number
+	retryCount: number | null
 }
 
 const MAX_COMPLETED_TURN_WORK_TIME_MS = 24 * 60 * 60 * 1000
@@ -152,6 +148,24 @@ export function computeTurnWorkTime(
 	return elapsed
 }
 
+/** A missing end timestamp is unknown, rather than an instantaneous exchange. */
+export function completedWorkSummary(turns: ChatTurn[]) {
+	let elapsed = 0
+	let measured = 0
+	for (const turn of turns) {
+		const start = envelopeTimeMs(turn.userMessage.info.createdAt)
+		const end = completedTurnStopTime(turn)
+		if (start === undefined || end === undefined || end < start ||
+			end - start > MAX_COMPLETED_TURN_WORK_TIME_MS) continue
+		elapsed += end - start
+		measured++
+	}
+	return {
+		completedWorkTimeMs: measured ? elapsed : null,
+		avgExchangeTimeMs: measured ? elapsed / measured : null,
+	}
+}
+
 /**
  * Compute elapsed time for a single reasoning/thought interval.
  * Active thoughts use `Date.now()`; completed thoughts require both
@@ -236,79 +250,21 @@ export function computeLatestTurnTimerSplit(
 	}
 }
 
-/**
- * Compute the cost for a single turn.
- * Native envelopes do not carry cost yet — returns 0 until usage lands on items.
- */
-export function computeTurnCost(_turn: ChatTurn): number {
-	return 0
-}
-
-// ============================================================
-// Context window usage (stub until Native usage lands)
-// ============================================================
-
-export interface ContextUsage {
-	/** Total tokens from the last assistant message */
-	lastMessageTokens: number
-	/** Model context window limit (from provider data) */
-	contextLimit: number
-	/** Usage percentage 0-100 */
-	percentage: number
-	/** Provider ID of the last assistant message */
-	providerID: string
-	/** Model ID of the last assistant message */
-	modelID: string
-	/** Token count at which compaction will trigger (null if unknown) */
-	compactionThreshold: number | null
-	/** Usage percentage toward compaction threshold 0-100 (null if unknown) */
-	compactionPercentage: number | null
-}
-
-/** Model limit info returned by the lookup callback. */
-export interface ModelLimitInfo {
-	context: number
-	input?: number
-	output: number
-}
-
-/** Compaction config from the Devo server, used to compute accurate thresholds. */
-export interface CompactionOptions {
-	/** Whether auto-compaction is enabled (default: true) */
-	auto?: boolean
-	/** User-configured reserved token buffer (overrides the default 20k) */
-	reserved?: number
-}
-
-/** Default buffer reserved for output tokens before compaction. */
-const COMPACTION_BUFFER = 20_000
-
-/** Maximum output tokens Devo will request (capped at this value). */
-const OUTPUT_TOKEN_MAX = 32_000
-
-/**
- * Compute the compaction threshold for a model, mirroring the logic from
- * devo's `SessionCompaction.isOverflow`.
- */
-export function computeCompactionThreshold(
-	limit: { context: number; input?: number; output: number },
-	configReserved?: number,
-): number {
-	const maxOutput = Math.min(limit.output, OUTPUT_TOKEN_MAX) || OUTPUT_TOKEN_MAX
-	const reserved = configReserved ?? Math.min(COMPACTION_BUFFER, maxOutput)
-	return limit.input ? limit.input - reserved : limit.context - maxOutput
-}
-
-/**
- * Context usage from Native items. Returns null until envelopes carry token
- * usage (live occupancy currently shows counts only).
- */
-export function computeContextUsage(
-	_items: NativeItemEnvelope[],
-	_getModelLimit: (providerID: string, modelID: string) => ModelLimitInfo | undefined,
-	_compaction?: CompactionOptions,
-): ContextUsage | null {
-	return null
+/** Latest Native prompt fill. Cumulative billing totals cannot measure context. */
+export function computeContextUsage(native: Pick<SessionNativeState, "usage" | "occupancy">) {
+	const { occupancy, usage } = native
+	const live = Number(usage?.used)
+	const snapshot = occupancy?.totalTokens
+	// A zero at request start carries no sample. An explicit empty snapshot does.
+	const used = Number.isFinite(live) && live > 0 ? live
+		: snapshot != null && Number.isFinite(snapshot) && snapshot >= 0 ? snapshot : null
+	const window = [occupancy?.contextWindowTokens, Number(usage?.size)]
+		.find((value): value is number => value != null && Number.isFinite(value) && value > 0) ?? null
+	return {
+		used,
+		window,
+		percent: used !== null && window !== null ? windowFillPercent(used, window) : null,
+	}
 }
 
 // ============================================================

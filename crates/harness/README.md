@@ -231,7 +231,7 @@ Canonical before/after undo records live in `harness_state.json` and commit
 atomically with entries. `refinements.jsonl` is a compatibility audit mirror.
 
 This crate does not decide what to refine. The server planner does that, using
-the session model with a heuristic fallback. This crate only accepts a proposal
+the session model with a heuristic fallback for automatic refinements. This crate only accepts a proposal
 and applies it safely.
 
 ## Auto-refine settings
@@ -315,7 +315,7 @@ for the Python API and migration examples.
 - `crates/server/src/runtime/kernel_host_bridge/harness.rs` authorizes Python
   harness requests and executes store operations off the async executor.
 - `crates/server/src/runtime/refine_planner.rs` builds the LLM proposal and
-  falls back to the heuristic planner.
+  falls back to the heuristic planner for automatic refinements.
 - `crates/core/src/history/harness_digest_strip.rs` uses matching digest
   marker constants when preparing compaction input.
 

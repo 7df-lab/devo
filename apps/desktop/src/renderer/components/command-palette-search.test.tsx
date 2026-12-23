@@ -53,6 +53,7 @@ let client: ReturnType<typeof createDevoClient>
 const getClient = mock(() => client)
 mock.module("../services/connection-manager", () => ({
 	getBaseClient: getClient,
+	getProjectClient: getClient,
 	reloadConfig: async () => {},
 }))
 const { CommandPalette } = await import("./command-palette")

@@ -3,6 +3,7 @@
 - Fetches the URL content, converting HTML to markdown when requested
 - Returns the requested representation of the content
 - Use this tool when you need to retrieve and analyze web content
+- For content retrieved by web_fetch, follow its citation and URL rules. If no format is specified and links are allowed, cite the page with a Markdown link. Keep other tools' citation rules separate.
 
 Usage notes:
   - IMPORTANT: If an MCP-provided web fetch tool is available, prefer using that tool instead of this one, as it may have fewer restrictions.

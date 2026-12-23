@@ -25,15 +25,16 @@ mock.module("../chat/model-selector", () => ({ ModelSelector: (props: any) => <d
 	<button onClick={props.onManageProviders}>Manage providers</button>
 </div> }))
 mock.module("./provider-settings", () => ({ ProviderSettings: () => <div>Connection management</div> }))
-mock.module("./model-settings", () => ({ ModelSettings: () => <div>Advanced model management</div> }))
+mock.module("./model-settings", () => ({ ModelSettings: ({ onManageProviders }: { onManageProviders: () => void }) =>
+	<div>Advanced model management<button type="button" onClick={onManageProviders}>Go to Providers</button></div> }))
 const { ModelProviderSettings } = await import("./model-provider-settings")
 const { createRoot } = await import("react-dom/client")
 let root: Root | undefined
 let mount: HTMLElement
 afterEach(async () => { await act(async () => root?.unmount()); mount?.remove(); saved.length = 0; failure = false })
-async function render() {
+async function render(initialSection?: "connections") {
 	mount = document.createElement("div"); document.body.append(mount); root = createRoot(mount)
-	await act(async () => root?.render(<ModelProviderSettings />))
+	await act(async () => root?.render(<ModelProviderSettings initialSection={initialSection} />))
 }
 async function click(text: string) {
 	await act(async () => [...mount.querySelectorAll("button")].find(button => button.textContent === text)!.click())
@@ -53,6 +54,14 @@ test("connection and advanced controls stay in the unified destination", async (
 	expect(mount.textContent).toContain("Connection management")
 	await click("Model configuration")
 	expect(mount.textContent).toContain("Advanced model management")
+	await click("Go to Providers")
+	expect(mount.textContent).toContain("Connection management")
+})
+test("managing providers from a composer starts directly on Connections", async () => {
+	await render("connections")
+	expect(mount.textContent).toContain("Connection management")
+	await click("Models")
+	expect(mount.querySelector('[data-presentation="inline"]')).not.toBeNull()
 })
 test("failed saves are visible and the next successful selection clears the error", async () => {
 	await render(); failure = true; await click("Choose Luna")

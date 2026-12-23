@@ -13,6 +13,7 @@ class FakeNativeTransport implements DevoNativeTransport {
 	readonly responses: Array<{ id: string | number; result: unknown }> = []
 	private listeners: Array<(event: DevoNativeTransportEvent) => void> = []
 	subscriptionCreateHook?: () => void
+	beforePushResponse?: () => void
 	pendingControlRequests: unknown[] = []
 	subscriptionCursors: Array<{ streamId: string; seq: number }> = []
 	subscriptionSnapshots: unknown[] = []
@@ -26,6 +27,8 @@ class FakeNativeTransport implements DevoNativeTransport {
 		switch (method) {
 			case "initialize":
 				return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
+			case "session/archive":
+				return { session: { ...nativeSession, status: "idle", archived: (params as { archived: boolean }).archived } }
 			case "session/new":
 				return { session: nativeSession }
 			case "session/list":
@@ -78,6 +81,7 @@ class FakeNativeTransport implements DevoNativeTransport {
 						},
 					}
 				}
+				this.beforePushResponse?.()
 				return { outcome: "started", turn: nativeTurnInProgress }
 			case "session/queue/list":
 				return { entries: [] }
@@ -390,6 +394,15 @@ describe("Native desktop SDK interactions", () => {
 				directory: "/repo",
 			},
 		])
+	})
+
+	test("explicit skill refresh bypasses the cached catalog for this workspace", async () => {
+		const transport = new FakeNativeTransport()
+		const client = createDevoClient({ directory: "/repo", transport })
+		expect(await client.app.skills({ forceReload: true })).toEqual({ data: [nativeSkill] })
+		expect(transport.requests.at(-1)).toEqual({
+			method: "skill/list", params: { cwd: "/repo", forceReload: true }, directory: "/repo",
+		})
 	})
 
 	test("uses Native skill, MCP, and workspace diff RPCs", async () => {
@@ -1186,6 +1199,134 @@ describe("Native desktop SDK interactions", () => {
 			directory: "/repo",
 		}])
 	})
+
+	test("archive and restore persist through Native and emit updated chat metadata", async () => {
+		const transport = new FakeNativeTransport()
+		const client = createDevoClient({ directory: "/repo", transport })
+		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+		await client.session.create()
+		for (const archived of [true, false]) {
+			const params = { sessionId: nativeSession.id, archived }
+			const result = await client.session.setArchived(params)
+			expect(transport.requests.at(-1)).toEqual({ method: "session/archive", params, directory: "/repo" })
+			expect(result.data).toMatchObject({ id: nativeSession.id, archived, title: nativeSession.title })
+			expect((await nextPayloadOfType(stream, "session.updated")).properties.info).toEqual(result.data)
+		}
+		client.dispose()
+	})
+
+	test("only a live successful completion identifies a turn for a follow-up", async () => {
+		const transport = new FakeNativeTransport()
+		const client = createDevoClient({ directory: "/repo", transport })
+		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+		await client.session.create()
+		for (const status of ["interrupted", "failed", "completed"]) {
+			transport.emit({ type: "notification", method: "turn/started", params: { turn: nativeTurnInProgress } })
+			let active = await nextPayloadOfType(stream, "session.activeTurn")
+			if (!active.properties.turnId) active = await nextPayloadOfType(stream, "session.activeTurn")
+			expect(active.properties.turnId).toBe(nativeTurnInProgress.id)
+			transport.emit({ type: "notification", method: "turn/completed", params: { turn: { ...nativeTurnCompleted, status } } })
+			const terminal = await nextPayloadOfType(stream, "session.activeTurn")
+			expect(terminal.properties).toEqual({
+				sessionId: nativeSession.id,
+				turnId: null,
+				...(status === "completed" ? { completedTurnId: nativeTurnCompleted.id } : {}),
+			})
+		}
+		transport.emit({ type: "notification", method: "turn/completed", params: { turn: nativeTurnCompleted } })
+		const duplicate = await nextPayloadOfType(stream, "session.activeTurn")
+		expect(duplicate.properties).toEqual({ sessionId: nativeSession.id, turnId: null })
+	})
+
+	test("a late completion cannot retire a newer active turn or consume its follow-up", async () => {
+		const transport = new FakeNativeTransport()
+		const client = createDevoClient({ directory: "/repo", transport })
+		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+		await client.session.create()
+		const sessionId = nativeSession.id
+		const previous = { ...nativeTurnInProgress, id: "previous" }
+		transport.emit({ type: "notification", method: "turn/started", params: { turn: previous } })
+		expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({
+			sessionId, turnId: previous.id,
+		})
+		transport.emit({
+			type: "notification", method: "turn/statusChanged",
+			params: { turnId: previous.id, status: "completed" },
+		})
+		expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({ sessionId, turnId: null })
+		transport.emit({ type: "notification", method: "turn/started", params: { turn: nativeTurnInProgress } })
+		expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({
+			sessionId, turnId: nativeTurnInProgress.id,
+		})
+
+		transport.emit({
+			type: "notification", method: "turn/completed",
+			params: { turn: { ...nativeTurnCompleted, id: previous.id } },
+		})
+		expect((await client.session.status()).data[sessionId]).toEqual({ type: "busy" })
+		transport.emit({ type: "notification", method: "turn/completed", params: { turn: nativeTurnCompleted } })
+		expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({
+			sessionId, turnId: null, completedTurnId: nativeTurnCompleted.id,
+		})
+	})
+
+	for (const status of ["completed", "interrupted", "failed"]) {
+		test(`turn/statusChanged ${status} ends steering and only a live success can offer one follow-up`, async () => {
+			const transport = new FakeNativeTransport()
+			const client = createDevoClient({ directory: "/repo", transport })
+			const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+			await client.session.create()
+			const sessionId = nativeSession.id
+			const turnId = nativeTurnInProgress.id
+			await client.session.promptAsync({ sessionId, parts: [{ type: "text", text: "Check this" }] })
+			expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({ sessionId, turnId })
+
+			transport.emit({ type: "notification", method: "turn/statusChanged", params: { turnId, status } })
+			expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({ sessionId, turnId: null })
+			expect((await client.session.status()).data[sessionId]).toEqual({ type: "idle" })
+			await expect(client.session.steer({ sessionId, parts: [{ type: "text", text: "Wait" }] }))
+				.rejects.toThrow("No active turn to steer")
+
+			transport.emit({ type: "notification", method: "turn/completed", params: { turn: nativeTurnCompleted } })
+			expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({
+				sessionId, turnId: null, ...(status === "completed" ? { completedTurnId: turnId } : {}),
+			})
+			transport.emit({ type: "notification", method: "turn/completed", params: { turn: nativeTurnCompleted } })
+			expect((await nextPayloadOfType(stream, "session.activeTurn")).properties).toEqual({ sessionId, turnId: null })
+		})
+	}
+
+	for (const successor of [false, true]) {
+		test(`late queue push reply cannot ${successor ? "replace a newer turn" : "revive a completed turn"}`, async () => {
+			const transport = new FakeNativeTransport()
+			const client = createDevoClient({ directory: "/repo", transport })
+			const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+			await client.session.create()
+			const sessionId = nativeSession.id
+			const prompt = { sessionId, parts: [{ type: "text" as const, text: "Check this" }] }
+			const next = { ...nativeTurnInProgress, id: "turn-2", sequence: 2 }
+			transport.beforePushResponse = () => {
+				transport.emit({ type: "notification", method: "turn/started", params: { turn: nativeTurnInProgress } })
+				transport.emit({ type: "notification", method: "turn/completed", params: { turn: nativeTurnCompleted } })
+				if (successor) transport.emit({ type: "notification", method: "turn/started", params: { turn: next } })
+			}
+
+			expect((await client.session.promptAsync(prompt)).data).toEqual({ outcome: "started", turnId: nativeTurnInProgress.id })
+			const activeTurn = async () => (await nextPayloadOfType(stream, "session.activeTurn")).properties
+			expect(await activeTurn()).toEqual({ sessionId, turnId: nativeTurnInProgress.id })
+			expect(await activeTurn()).toEqual({ sessionId, turnId: null, completedTurnId: nativeTurnCompleted.id })
+			if (successor) {
+				expect(await activeTurn()).toEqual({ sessionId, turnId: next.id })
+				expect((await client.session.status()).data[sessionId]).toEqual({ type: "busy" })
+				await client.session.steer(prompt)
+				expect(transport.requests.at(-1)).toMatchObject({ method: "turn/steer", params: { expectedTurnId: next.id } })
+				transport.emit({ type: "notification", method: "turn/completed", params: { turn: { ...next, status: "completed" } } })
+				expect(await activeTurn()).toEqual({ sessionId, turnId: null, completedTurnId: next.id })
+			}
+			expect((await client.session.status()).data[sessionId]).toEqual({ type: "idle" })
+			await expect(client.session.steer(prompt)).rejects.toThrow("No active turn to steer")
+		})
+	}
 
 	test("keeps the session busy after turn/start until turn/completed", async () => {
 		const transport = new FakeNativeTransport()

@@ -211,6 +211,7 @@ import {
 } from "./components/conversation-components.js";
 import { CountdownTimer } from "./components/countdown-timer.js";
 import { CustomEditor } from "./components/custom-editor.js";
+import { FollowUpSuggestion } from "./follow-up-suggestion.js";
 import { CustomMessageComponent } from "./components/custom-message.js";
 import { DaxnutsComponent } from "./components/daxnuts.js";
 import { DynamicBorder } from "./components/dynamic-border.js";
@@ -828,6 +829,7 @@ export class InteractiveMode {
 	private connectionModelsFetchedAt = 0;
 	// A local snapshot does not mean the public directory has been checked yet.
 	private modelPickerCatalogCheckedAt?: number;
+	private modelPickerRefreshFailed = false;
 	private connectionModelsRefreshVersion = 0;
 	private connectionModelsRefreshInFlight: { version: number; remote: boolean; promise: Promise<AgentConnectionModel[]> } | undefined;
 	private closeConfigurationMenu: (() => void) | undefined;
@@ -1260,6 +1262,7 @@ export class InteractiveMode {
 		const skillCommandList: SlashCommand[] = [];
 		if (this.settingsManager.getEnableSkillCommands()) {
 			for (const skill of connectionCommands.filter((cmd) => cmd.source === "skill")) {
+				if (skill.sourceInfo?.source === "builtin" && !this.settingsManager.getEnableBuiltinSkills()) continue;
 				const commandName = skill.name;
 				skillCommandList.push({
 					name: commandName,
@@ -2773,7 +2776,12 @@ export class InteractiveMode {
 	}
 
 	private getScopedModelState(): AgentConnectionState["scopedModels"] {
-		return this.connectionState?.scopedModels ?? [];
+		const models = this.connectionState?.scopedModels ?? [];
+		if (models.length || this.connectionState?.scopedModelsOverridden !== false || !this.connectionModelCatalog.length) {
+			return models;
+		}
+		const patterns = this.settingsManager.getEnabledModels();
+		return patterns?.length ? resolveModelScopeFromModels(patterns, this.connectionModelCatalog) : models;
 	}
 
 	private async rebindCurrentSession(): Promise<void> {
@@ -2877,6 +2885,7 @@ export class InteractiveMode {
 	}
 
 	private resetCurrentSessionRenderState(options?: { clearPromptStash?: boolean }): void {
+		this.defaultEditor.followUp?.reset();
 		this.clipboardPasteGeneration++;
 		this.chatContainer.clear();
 		this.shortcutGuideContainer.clear();
@@ -2959,6 +2968,7 @@ export class InteractiveMode {
 	}
 
 	private async renderResyncedSession(snapshot: AgentConnectionSnapshot): Promise<void> {
+		this.defaultEditor?.followUp?.reset();
 		this.completedTranscriptItems = snapshot.completedItemRevisions ?? {};
 		this.transcriptTurns = snapshot.transcriptTurns ?? {};
 		this.restoredStreamingItems = new Set(snapshot.streamingItemIds ?? []);
@@ -4147,6 +4157,11 @@ export class InteractiveMode {
 
 	private setupKeyHandlers(): void {
 		this.defaultEditor.getHeaderLine = () => this.getQueueSelectionHeader();
+		this.defaultEditor.followUp = new FollowUpSuggestion(() =>
+			this.editor === this.defaultEditor && !this.hasInterruptibleWork() && !this.sideQuestionEvent &&
+			this.connectionState?.goal?.status !== "active" &&
+			!this.queueSelection.isBrowsing && !this.getQueuedActionCount() && !this.connectionState?.turnRecovery,
+		);
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
@@ -4190,6 +4205,7 @@ export class InteractiveMode {
 		this.defaultEditor.onMoveBelowPrompt = () => this.focusSubagentSummary();
 
 		this.defaultEditor.onChange = (text: string) => {
+			this.defaultEditor.followUp?.dismiss();
 			if (text.length > 0 && !this.isApplyingQueueSelectionText) {
 				this.latestEditorPromptStash = this.snapshotPromptStashFrom(this.editor, text);
 			}
@@ -5145,6 +5161,9 @@ export class InteractiveMode {
 						queueIfBusy: true,
 						images,
 					});
+					if (slashCommand?.name.toLowerCase() === "skills" && submissionSessionId === this.promptStashSessionId) {
+						await this.refreshCommandCatalogForCurrentSession();
+					}
 				} catch (error) {
 					// Generation guards editor ownership, not draft durability: a stale
 					// rejection must be retained rather than overwrite newer input or vanish.
@@ -5236,10 +5255,11 @@ export class InteractiveMode {
 					// Replacement advances the generation before entering this queue, which
 					// prevents already-queued source events from mutating the target UI.
 					const generation = this.sessionEventGeneration;
-					const run = this.sessionEventQueue.then(() =>
-						generation === this.sessionEventGeneration && !this.isReplayedItemEvent(event)
-							? this.handleEvent(hydrateQueuedTextEvent(event, this.streamingBirthPrefixes ?? {})) : undefined,
-					);
+					const run = this.sessionEventQueue.then(() => {
+						if (generation !== this.sessionEventGeneration || this.isReplayedItemEvent(event)) return;
+						this.defaultEditor?.followUp?.observe(event);
+						return this.handleEvent(hydrateQueuedTextEvent(event, this.streamingBirthPrefixes ?? {}));
+					});
 					this.sessionEventQueue = run.catch(() => {});
 					await run;
 				} else if (event.type === "session_replaced") {
@@ -7864,6 +7884,7 @@ export class InteractiveMode {
 		this.showSelector((done) => {
 			const selector = new SettingsSelectorComponent(
 				{
+					serverManagedSettings: this.agentConnection.serverManagedSettings,
 					autoCompact: state.autoCompactionEnabled,
 					idleEvictionMinutes: this.settingsManager.getIdleEvictionMinutes(),
 					showImages: this.settingsManager.getShowImages(),
@@ -7920,7 +7941,7 @@ export class InteractiveMode {
 					},
 					onEnableBuiltinSkillsChange: (enabled) => {
 						this.settingsManager.setEnableBuiltinSkills(enabled);
-						void this.handleReloadCommand();
+						this.setupAutocompleteProvider();
 					},
 					onSteeringModeChange: (mode) => {
 						this.patchConnectionState({ steeringMode: mode });
@@ -8073,6 +8094,7 @@ export class InteractiveMode {
 		this.patchConnectionState({
 			model: state.model ?? model,
 			serviceTier: state.serviceTier,
+			thinkingLevel: state.thinkingLevel,
 			availableThinkingLevels: state.availableThinkingLevels,
 			contextUsage: state.contextUsage,
 		});
@@ -8153,7 +8175,10 @@ export class InteractiveMode {
 			}
 			this.applyConnectionModelCatalog(catalog);
 			this.connectionModelsFetchedAt = Date.now();
-			if (options.refreshRemote) this.modelPickerCatalogCheckedAt = this.connectionModelsFetchedAt;
+			if (options.refreshRemote) {
+				this.modelPickerCatalogCheckedAt = this.connectionModelsFetchedAt;
+				this.modelPickerRefreshFailed = catalog.refreshFailed === true;
+			}
 			return this.getAvailableConnectionModels();
 		});
 		this.connectionModelsRefreshInFlight = { version, remote: options.refreshRemote === true, promise };
@@ -8202,6 +8227,7 @@ export class InteractiveMode {
 		this.connectionModelsRefreshVersion++;
 		this.connectionModelsRefreshInFlight = undefined;
 		this.modelPickerCatalogCheckedAt = undefined;
+		this.modelPickerRefreshFailed = false;
 	}
 
 	private invalidateConnectionModels(): void {
@@ -8675,6 +8701,7 @@ export class InteractiveMode {
 				configuredProviders: this.connectionConfiguredProviders,
 				recentModels: this.settingsManager.getRecentModels(),
 				initialModelSearch,
+				getModelRefreshFailed: () => this.modelPickerRefreshFailed,
 				thinkingLevel: this.getCurrentModel()?.reasoning
 					? this.connectionState?.thinkingLevel
 					: (this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL),
@@ -8763,8 +8790,8 @@ export class InteractiveMode {
 		if (hasSessionScope) {
 			// Use current session's scoped models
 			currentEnabledIds = sessionScopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`);
-		} else {
-			// Fall back to settings
+		} else if (this.connectionState?.scopedModelsOverridden === undefined) {
+			// Connections without explicit scope state rely on the selector to read settings.
 			const patterns = this.settingsManager.getEnabledModels();
 			if (patterns !== undefined && patterns.length > 0) {
 				const scopedModels = resolveModelScopeFromModels(patterns, allModels);
@@ -8778,11 +8805,11 @@ export class InteractiveMode {
 			if (enabledIds && enabledIds.length > 0 && enabledIds.length < allModels.length) {
 				const scopedModels = this.getScopedModelsFromModelIds(enabledIds, allModels);
 				await this.agentConnection.setScopedModels(scopedModels);
-				this.patchConnectionState({ scopedModels });
+				this.patchConnectionState({ scopedModels, scopedModelsOverridden: true });
 			} else {
 				// All enabled or none enabled = no filter
 				await this.agentConnection.setScopedModels([]);
-				this.patchConnectionState({ scopedModels: [] });
+				this.patchConnectionState({ scopedModels: [], scopedModelsOverridden: true });
 			}
 			await this.updateAvailableProviderCount();
 			this.ui.requestRender();

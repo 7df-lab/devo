@@ -23,18 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 // ── Agent Registry ──────────────────────────────────────────────────
 
-/// Per-root-session registry of all spawned subagents.
-///
-/// The registry models a parent/child tree: any registered agent may in principle
-/// spawn further children, and [`parent_to_children`](Self::parent_to_children) /
-/// [`child_to_parent`](Self::child_to_parent) track that hierarchy for arbitrary depth.
-///
-/// In current product usage, only the root session agent is expected to coordinate
-/// subagents; child sessions do not receive agent coordination tools and must not
-/// spawn nested subagents. That restriction is enforced at runtime (tool policy and
-/// prompts), not by flattening this data structure. The tree-shaped registry is kept
-/// intentionally so deeper nesting can be enabled later without redesigning storage
-/// or lookup.
+/// Direct children of one parent session. A child that delegates work owns a
+/// separate registry for its own children, with a separate namespace.
 #[derive(Debug, Clone, Default)]
 pub struct AgentRegistry {
     pub agents: HashMap<SessionId, SubagentMetadata>,
@@ -97,19 +87,37 @@ impl AgentRegistry {
         }
     }
 
+    /// A session ID always names its owner. A nickname can also be another
+    /// worker's path, so a name/path match must be unique even for close.
     pub fn find_child(&self, parent_id: &SessionId, target: &str) -> Option<SessionId> {
+        self.resolve_child_id(parent_id, target).ok()
+    }
+
+    /// Preserve a specific diagnostic for callers that can report lookup errors.
+    pub(crate) fn resolve_child_id(
+        &self,
+        parent_id: &SessionId,
+        target: &str,
+    ) -> Result<SessionId, String> {
         let target = target.trim();
         let as_id = SessionId::from_string(target.to_owned());
-        if self.agents.contains_key(&as_id) {
-            return Some(as_id);
+        if self.child_to_parent.get(&as_id) == Some(parent_id) {
+            return Ok(as_id);
         }
-        self.children_of(parent_id).into_iter().find(|child_id| {
-            self.agents.get(child_id).is_some_and(|meta| {
-                meta.agent_path == target
-                    || meta.nickname == target
-                    || meta.session_id.as_str() == target
-            })
-        })
+        let mut matches = self.children_of(parent_id).into_iter().filter(|child_id| {
+            self.agents
+                .get(child_id)
+                .is_some_and(|meta| meta.agent_path == target || meta.nickname == target)
+        });
+        let first = matches
+            .next()
+            .ok_or_else(|| format!("agent not found: {target}"))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "ambiguous agent target '{target}', use a session ID"
+            ));
+        }
+        Ok(first)
     }
 
     pub fn list_children(
@@ -672,6 +680,20 @@ mod tests {
         registry.register(parent, child, meta.clone());
         assert_eq!(registry.get(&child), Some(&meta));
         assert_eq!(registry.children_of(&parent), vec![child]);
+        assert_eq!(registry.find_child(&parent, &meta.nickname), Some(child));
+        let alias = SessionId::new();
+        registry.register(
+            parent,
+            alias,
+            SubagentMetadata {
+                session_id: alias,
+                nickname: meta.agent_path.clone(),
+                agent_path: "root/root/code-reviewer".into(),
+                ..meta
+            },
+        );
+        assert_eq!(registry.find_child(&parent, "root/code-reviewer"), None);
+        assert_eq!(registry.find_child(&parent, child.as_str()), Some(child));
     }
 
     #[test]

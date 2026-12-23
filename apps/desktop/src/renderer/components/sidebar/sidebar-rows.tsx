@@ -21,6 +21,8 @@ import { cn } from "@devo/ui/lib/utils"
 import { useNavigate } from "@tanstack/react-router"
 import {
 	ArchiveIcon,
+	ArrowUpIcon,
+	ArrowDownIcon,
 	ArrowUpRightIcon,
 	ChevronDownIcon,
 	ChevronRightIcon,
@@ -141,6 +143,8 @@ const projectInlineRowActionIconClass = "size-3.5 stroke-[1.5]"
 
 function sessionActionIcon(actionId: SessionRowActionId) {
 	if (actionId === "rename") return <PencilIcon className={rowMenuIconClass} />
+	if (actionId === "move-up") return <ArrowUpIcon className={rowMenuIconClass} />
+	if (actionId === "move-down") return <ArrowDownIcon className={rowMenuIconClass} />
 	if (actionId === "fork") return <SplitIcon className={rowMenuIconClass} />
 	return <TrashIcon className={rowMenuIconClass} />
 }
@@ -276,6 +280,8 @@ export const ProjectRow = memo(function ProjectRow({
 	onNewChat,
 	onRevealInFinder,
 	onRemoveProject,
+	onManageProject,
+	pinned,
 	isUnavailable,
 }: {
 	project: SidebarProject
@@ -288,10 +294,14 @@ export const ProjectRow = memo(function ProjectRow({
 	onNewChat?: () => void
 	onRevealInFinder?: () => void
 	onRemoveProject?: () => void
+	onManageProject?: (action: ProjectRowActionId) => void
+	pinned?: boolean
 	isUnavailable?: boolean
 }) {
 	const actions = buildProjectRowActions({
 		canRevealInFinder: !!onRevealInFinder,
+		pinned,
+		unavailable: isUnavailable,
 		platform: typeof window !== "undefined" && "devo" in window ? window.devo.platform : undefined,
 	})
 	const handleAction = useCallback(
@@ -304,9 +314,9 @@ export const ProjectRow = memo(function ProjectRow({
 				onRemoveProject?.()
 				return
 			}
-			onSelect()
+			onManageProject?.(actionId)
 		},
-		[onRemoveProject, onRevealInFinder, onSelect],
+		[onRemoveProject, onRevealInFinder, onManageProject],
 	)
 	const handleNewChat = useCallback(
 		(event: MouseEvent<HTMLButtonElement>) => {
@@ -324,7 +334,7 @@ export const ProjectRow = memo(function ProjectRow({
 		[onToggleCollapsed],
 	)
 	const CollapseIcon = isCollapsed ? ChevronRightIcon : ChevronDownIcon
-	const ProjectFolderIcon = canToggleSessions && !isCollapsed ? FolderOpenIcon : FolderClosedIcon
+	const ProjectFolderIcon = pinned ? PinIcon : canToggleSessions && !isCollapsed ? FolderOpenIcon : FolderClosedIcon
 
 	return (
 		<div
@@ -405,6 +415,9 @@ export const SessionRow = memo(function SessionRow({
 	onRename,
 	onDelete,
 	onFork,
+	onMoveUp,
+	onMoveDown,
+	onDropChat,
 	showProject,
 	projectUnavailable,
 	onUnavailableProject,
@@ -414,6 +427,9 @@ export const SessionRow = memo(function SessionRow({
 	onRename?: (agent: Agent, title: string) => Promise<void>
 	onDelete?: (agent: Agent) => Promise<void>
 	onFork?: (agent: Agent) => Promise<void>
+	onMoveUp?: () => void
+	onMoveDown?: () => void
+	onDropChat?: (sourceId: string) => void
 	showProject?: boolean
 	projectUnavailable?: boolean
 	onUnavailableProject?: () => void
@@ -463,6 +479,8 @@ export const SessionRow = memo(function SessionRow({
 		canRename: !!onRename,
 		canFork: !!onFork,
 		canDelete: !!onDelete,
+		canMoveUp: !!onMoveUp,
+		canMoveDown: !!onMoveDown,
 	})
 	const hasSessionActions = sessionActions.length > 0
 	const handleSessionAction = useCallback(
@@ -475,9 +493,11 @@ export const SessionRow = memo(function SessionRow({
 				onFork?.(agent)
 				return
 			}
-			onDelete?.(agent)
+			if (actionId === "move-up") return onMoveUp?.()
+			if (actionId === "move-down") return onMoveDown?.()
+			if (actionId === "delete") onDelete?.(agent)
 		},
-		[agent, onDelete, onFork, startEditing],
+		[agent, onDelete, onFork, onMoveUp, onMoveDown, startEditing],
 	)
 
 	useEffect(() => {
@@ -489,10 +509,32 @@ export const SessionRow = memo(function SessionRow({
 
 	const row = (
 		<div
+			draggable={!!onDropChat && !isEditing}
+			onDragStart={event => {
+				if (!onDropChat || isEditing) return
+				event.dataTransfer.setData("application/x-devo-session", agent.id)
+				event.dataTransfer.effectAllowed = "move"
+			}}
+			onDragOver={event => {
+				if (onDropChat && event.dataTransfer.types.includes("application/x-devo-session")) {
+					event.preventDefault()
+					event.dataTransfer.dropEffect = "move"
+					event.currentTarget.dataset.dropTarget = "true"
+				}
+			}}
+			onDragLeave={event => { delete event.currentTarget.dataset.dropTarget }}
+			onDrop={event => {
+				delete event.currentTarget.dataset.dropTarget
+				const id = event.dataTransfer.getData("application/x-devo-session")
+				if (!id || !onDropChat) return
+				event.preventDefault()
+				onDropChat(id)
+			}}
 			aria-disabled={projectUnavailable || undefined}
 			data-folder-unavailable={projectUnavailable || undefined}
 			className={cn(
 				"group/sidebar-row relative flex min-h-8 w-full items-center rounded-lg text-sidebar-foreground transition-colors",
+				"data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-inset data-[drop-target=true]:ring-primary",
 				!isSelected && "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]",
 				isSelected && "bg-black/[0.07] dark:bg-white/[0.08]",
 				projectUnavailable && "text-muted-foreground opacity-55",
@@ -509,6 +551,17 @@ export const SessionRow = memo(function SessionRow({
 			<button
 				type="button"
 				onClick={isEditing ? undefined : onSelect}
+				aria-keyshortcuts={onDropChat ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
+				title={onDropChat ? "Drag or press Alt+Up or Alt+Down to reorder" : undefined}
+				onKeyDown={event => {
+					if (!onDropChat || isEditing || !event.altKey) return
+					if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+						event.preventDefault()
+						event.stopPropagation()
+						if (event.key === "ArrowUp") onMoveUp?.()
+						else onMoveDown?.()
+					}
+				}}
 				className={cn(
 					"flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-lg py-1 pl-[34px] text-left",
 					sessionTitleTextClass,

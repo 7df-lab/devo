@@ -527,6 +527,25 @@ impl Model {
             ReasoningImplementation::RequestParameter => {
                 let (request_thinking, request_reasoning_effort, effective_reasoning_effort) =
                     match self.effective_reasoning_capability() {
+                        ReasoningCapability::Unsupported
+                            if matches!(
+                                self.provider,
+                                ProviderWireApi::OpenAIChatCompletions
+                                    | ProviderWireApi::OpenAIResponses
+                            ) =>
+                        {
+                            // A provider can opt into request parameters using only the
+                            // modern thinking fields. Never synthesize an effort from an
+                            // unknown provider-specific string or an absent selection.
+                            let effort = normalized_selection.as_deref().and_then(|selection| {
+                                self.authored_thinking_wire_value(selection)
+                                    .as_deref()
+                                    .unwrap_or(selection)
+                                    .parse::<ReasoningEffort>()
+                                    .ok()
+                            });
+                            (effort.map(|value| value.to_string()), effort, effort)
+                        }
                         ReasoningCapability::Unsupported => (None, None, None),
                         ReasoningCapability::Toggle => {
                             let logical = normalized_selection

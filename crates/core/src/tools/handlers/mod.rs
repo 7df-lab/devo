@@ -70,9 +70,11 @@ fn register_plan_specs(
     config: &ToolPlanConfig,
 ) {
     for spec in specs {
-        if config.execution_surface == devo_kernel::ExecutionSurface::Rlm && spec.name == "bash" {
-            // Keep the permission-controlled handler registered for compatibility, but expose the
-            // Python kernel as the only execution tool in the RLM model schema and ToolSearch.
+        if config.execution_surface == devo_kernel::ExecutionSurface::Rlm
+            && matches!(spec.name.as_str(), "bash" | "web_search" | "webfetch")
+        {
+            // The kernel dispatches these handlers internally. Only ipython belongs in the
+            // model schema and ToolSearch.
             builder.push_spec_with_exposure(spec, ToolExposure::Hidden);
         } else {
             builder.push_spec(spec);
@@ -416,6 +418,39 @@ mod tests {
             assemble_deferred_tool_prompt(&registry.tool_definitions(), &BTreeSet::new(), &loading);
         assert!(prompt.exposed.is_empty());
         assert!(prompt.deferred.is_empty());
+    }
+
+    #[test]
+    fn rlm_web_handlers_follow_route_flags_and_stay_hidden() {
+        for (web_search, web_fetch) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let registry = build_registry_from_plan(&ToolPlanConfig {
+                execution_surface: devo_kernel::ExecutionSurface::Rlm,
+                web_search,
+                web_fetch,
+                ..ToolPlanConfig::default()
+            });
+            assert_eq!(
+                (
+                    registry.get("web_search").is_some(),
+                    registry.get("webfetch").is_some()
+                ),
+                (web_search, web_fetch)
+            );
+            let definitions = registry.tool_definitions();
+            let loading =
+                registry.effective_deferred_loading_config(&DeferredLoadingConfig::default());
+            let prompt = assemble_deferred_tool_prompt(&definitions, &BTreeSet::new(), &loading);
+            assert_eq!(
+                prompt
+                    .exposed
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ipython"]
+            );
+            assert!(prompt.deferred.is_empty());
+        }
     }
 
     #[tokio::test]

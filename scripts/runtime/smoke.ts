@@ -69,6 +69,22 @@ export function smokeBundle(bundle: string): void {
       { type: "execute", id: "change", code: "bundle_answer = 0" },
       { type: "restore", id: "restore", path: snapshot },
       { type: "execute", id: "verify", code: "assert bundle_answer == 42\nprint('PRIVATE_RESTORE_OK')" },
+      { type: "execute", id: "office", code: `
+from rlm import _office
+from docx import Document
+from pptx import Presentation
+from openpyxl import Workbook, load_workbook
+import defusedxml
+letter = Document()
+letter.add_paragraph("Offline document")
+assert Document(_office.save("test.docx", "docx", letter)).paragraphs[0].text == "Offline document"
+deck = Presentation()
+deck.slides.add_slide(deck.slide_layouts[0])
+assert len(Presentation(_office.save("test.pptx", "pptx", deck)).slides) == 1
+book = Workbook()
+book.active["A1"] = 42
+assert load_workbook(_office.save("test.xlsx", "xlsx", book)).active["A1"].value == 42
+` },
       { type: "shutdown", id: "shutdown" },
     ];
     const kernel = Bun.spawnSync([python, "-u", "-m", "rlm.repl"], {

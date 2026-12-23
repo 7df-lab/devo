@@ -1,6 +1,7 @@
 //! Unit tests for the query loop and its submodules.
 
 mod compaction_prefix;
+mod completion_review;
 mod rolling_compaction;
 
 use devo_protocol::Usage;
@@ -1891,10 +1892,11 @@ async fn provider_hosted_tools_emit_events_without_local_execution() {
                 .collect::<Vec<_>>(),
             vec!["ipython"]
         );
+        let system = request.system.as_deref().expect("system prompt");
+        assert_eq!(system.matches("Source attribution:").count(), 1);
+        assert!(system.contains("citation format and URL rules of the tool that supplied it"));
         if matches!(kind, HostedToolKind::WebSearch) {
-            let system = request.system.as_deref().expect("system prompt");
             assert!(system.contains("base system"));
-            assert!(system.contains("Source attribution:"));
             assert!(system.contains("If your answer does not use retrieved information"));
             assert!(!system.contains("Sources:"));
             assert!(system.contains("The current month is "));
@@ -2256,6 +2258,10 @@ fn subagent_reminder_insertion_preserves_tool_result_adjacency() {
         },
     ];
 
+    // On a fork the catalog may refresh after the task and its tool results.
+    messages.push(super::request_text_message(
+        "<extension_updates>new catalog</extension_updates>".to_string(),
+    ));
     insert_subagent_request_reminders(&mut messages);
 
     assert!(message_contains(

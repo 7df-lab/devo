@@ -162,13 +162,14 @@ async fn ensure_kernel_reuses_arc_across_two_executes() {
     );
 }
 
-/// Verifies: cancel token during a long cell interrupts the kernel and returns Cancelled.
+/// Cancellation must return even while Python ignores the interrupt.
 #[tokio::test]
 async fn ipython_handler_cancel_interrupts_long_cell() {
+    let workspace = tempfile::tempdir().expect("workspace");
     let kernel = match ensure_kernel(
         &None,
-        &std::env::temp_dir(),
-        None,
+        workspace.path(),
+        /*session_dir*/ None,
         devo_protocol::CollaborationMode::Build,
     )
     .await
@@ -183,25 +184,38 @@ async fn ipython_handler_cancel_interrupts_long_cell() {
     let mut ctx = ctx_with_kernel(std::sync::Arc::clone(&kernel));
     ctx.cancel_token = cancel.clone();
     let handler = IpythonHandler::new();
-    let code = concat!(
-        "import time\n",
-        "for _ in range(200):\n",
-        "    time.sleep(0.05)\n",
-    );
-    let run = handler.handle(ctx, json!({ "code": code }), None);
+    let code = r#"from pathlib import Path
+import time
+try:
+    Path('started').touch()
+    time.sleep(10)
+except BaseException:
+    time.sleep(10)"#;
+    let run = handler.handle(ctx, json!({ "code": code }), /*progress*/ None);
     tokio::pin!(run);
     tokio::select! {
         biased;
         result = &mut run => {
             panic!("expected cancel before cell finished: {result:?}");
         }
-        () = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
+        started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !workspace.path().join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }) => {
+            started.expect("cell should start before cancellation");
             cancel.cancel();
         }
     }
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), run)
         .await
         .expect("cancel should finish promptly");
+    let busy = kernel.try_execute("pass").await.expect("probe kernel");
+    assert!(kernel.terminate().await);
+    assert!(
+        busy.is_none(),
+        "the collector must retain the execution gate"
+    );
     assert!(
         matches!(result, Err(crate::contracts::ToolCallError::Cancelled)),
         "expected Cancelled, got {result:?}"
@@ -301,7 +315,7 @@ async fn ipython_wait_budget_cancel_interrupts() {
         std::time::Duration::from_secs(15),
         handler.handle(
             ctx,
-            json!({ "code": "import time\nwhile True:\n    time.sleep(0.05)\n" }),
+            json!({ "code": "import asyncio\nawait asyncio.sleep(60)" }),
             None,
         ),
     )
@@ -311,9 +325,27 @@ async fn ipython_wait_budget_cancel_interrupts() {
     match result.content {
         ToolResultContent::Json(value) => {
             assert_eq!(value["details"]["status"], "cancelled by wait policy");
+            let notice = value["content"][0]["text"]
+                .as_str()
+                .expect("visible output");
+            assert!(notice.contains("cancelled by wait policy"));
+            assert!(notice.contains("partial changes"));
         }
         other => panic!("unexpected {other:?}"),
     }
+    // Async waits can be interrupted on both Windows and Unix. A provisional
+    // cancellation alone does not prove that the next cell can acquire the gate.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        kernel.execute("print('recovered')"),
+    )
+    .await
+    .expect("execution gate still held after cancellation")
+    .expect("execute another cell");
+    assert_eq!(
+        (next.status.as_str(), next.stdout.trim()),
+        ("ok", "recovered")
+    );
 }
 
 /// Verifies: background parks the cell and returns provisional status.

@@ -58,12 +58,23 @@ async fn fixture() -> Result<(String, mpsc::Receiver<Value>, tokio::task::JoinHa
                     let candidate = request
                         .to_string()
                         .contains("Session memory candidates (JSON data)");
-                    let content = if candidate {
-                        json!({"summary":"Distill a reusable workflow","edits":[{"op":"create","kind":"memory","id":"model_chosen_id","after":{"title":"Narrow regression workflow","content":"Run a narrow regression before the complete suite.","source_id":"workflow","applicability":"When changing Devo code"}}]}).to_string()
+                    let correction = request
+                        .to_string()
+                        .contains("previous reply was incomplete or malformed");
+                    let (finish, content) = if !correction && candidate {
+                        // A missing edits field must trigger format recovery, not an empty commit.
+                        ("stop", r#"{"summary":"unfinished"}"#.to_string())
+                    } else if !correction {
+                        ("length", r#"{"summary":"truncated"#.to_string())
+                    } else if candidate {
+                        ("stop", json!({"summary":"Distill a reusable workflow","edits":[{"op":"create","kind":"memory","id":"model_chosen_id","after":{"title":"Narrow regression workflow","content":"Run a narrow regression before the complete suite.","source_id":"workflow","applicability":"When changing Devo code"}}]}).to_string())
                     } else {
-                        json!({"summary":"No edits justified","edits":[]}).to_string()
+                        (
+                            "stop",
+                            json!({"summary":"No edits justified","edits":[]}).to_string(),
+                        )
                     };
-                    ("application/json", json!({"id":"fixture","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":content}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string())
+                    ("application/json", json!({"id":"fixture","object":"chat.completion","choices":[{"index":0,"finish_reason":finish,"message":{"role":"assistant","content":content}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string())
                 };
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             });
@@ -194,30 +205,32 @@ async fn explicit_global_refine_distills_session_memory_and_next_session_consume
     assert_eq!(stored.entries["memory"]["existing"], keep);
     assert_eq!(std::fs::read(&source_path)?, original);
     let plan_request = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut isolated_global_pass = false;
+        let mut attempts = Vec::new();
         loop {
             let value = captures.recv().await.context("provider capture closed")?;
-            if value
-                .to_string()
-                .contains("Session memory candidates (JSON data)")
-            {
-                assert!(
-                    isolated_global_pass,
-                    "global consolidation must run independently first"
-                );
-                break Ok::<_, anyhow::Error>(value);
+            let text = value.to_string();
+            if !text.contains("You plan Continual Harness refinements") {
+                continue;
             }
-            if value
-                .to_string()
-                .contains("You plan Continual Harness refinements")
-            {
+            let promotion = text.contains("Session memory candidates (JSON data)");
+            let budget = value
+                .get("max_tokens")
+                .or_else(|| value.get("max_completion_tokens"))
+                .and_then(Value::as_u64)
+                .context("planner output budget")?;
+            attempts.push((promotion, budget));
+            if !promotion {
                 assert!(
-                    !value
-                        .to_string()
-                        .contains("A narrow regression exposed the failure"),
+                    !text.contains("A narrow regression exposed the failure"),
                     "global editor received local evidence"
                 );
-                isolated_global_pass = true;
+            }
+            if attempts.len() == 4 {
+                assert_eq!(
+                    attempts,
+                    [(false, 2048), (false, 4096), (true, 2048), (true, 2048)]
+                );
+                break Ok::<_, anyhow::Error>(value);
             }
         }
     })

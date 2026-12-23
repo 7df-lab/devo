@@ -78,9 +78,10 @@ describe("Desktop slash command composer", () => {
 				chipSource.includes("group-hover:opacity-100"),
 			hoverBackground: chipSource.includes("hover:bg-muted"),
 			shiftTabToggle: chatViewSource.includes('e.key === "Tab" && e.shiftKey'),
-			triggeredPrompt:
-				chatViewSource.includes("goalPromptText(text)") &&
-				chatViewSource.includes("`/${trigger} ${text.trim()}`"),
+			nativeGoal:
+				chatViewSource.includes("await submitGoal(finalText)") &&
+				chatViewSource.includes("await client.goal.set(") &&
+				chatViewSource.includes("await client.goal.update("),
 			iconStrokeMatchesSidebar:
 				popoverSource.includes("composerPopoverIconClass") &&
 				composerPopoverSource.includes("stroke-[1.5]") &&
@@ -104,7 +105,7 @@ describe("Desktop slash command composer", () => {
 			closeReplacesIconInPlace: true,
 			hoverBackground: true,
 			shiftTabToggle: true,
-			triggeredPrompt: true,
+			nativeGoal: true,
 			iconStrokeMatchesSidebar: true,
 		})
 	})

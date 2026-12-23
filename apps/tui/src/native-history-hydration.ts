@@ -14,14 +14,15 @@ export function completedItemRevisions(items: unknown[]): Record<string, number>
   return revisions;
 }
 
-export function notificationItemIdentity(method: string, params: unknown): { id: string; revision?: number } | undefined {
+export function notificationItemIdentity(method: string, params: unknown): { id: string; revision?: number; turnId?: string } | undefined {
   if (!method.startsWith("item/") || !params || typeof params !== "object") return undefined;
   const payload = params as Record<string, unknown>;
   const item = payload.item as Record<string, unknown> | undefined;
   const id = item?.id ?? payload.itemId ?? payload.item_id;
   if (typeof id !== "string" || !id) return undefined;
   const revision = item?.revision;
-  return { id, ...(typeof revision === "number" ? { revision } : {}) };
+  const turnId = item?.turnId ?? payload.turnId;
+  return { id, ...(typeof revision === "number" ? { revision } : {}), ...(typeof turnId === "string" ? { turnId } : {}) };
 }
 
 /** Keep the active text/thinking item out of finalized history so it owns one streaming row. */

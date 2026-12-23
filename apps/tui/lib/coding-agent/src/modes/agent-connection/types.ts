@@ -56,6 +56,8 @@ export type AgentConnectionModel = Model<Api>;
 export interface AgentConnectionModelCatalog {
 	models: AgentConnectionModel[];
 	configuredProviders: string[];
+	/** Other catalog sources may still have supplied usable models. */
+	refreshFailed?: boolean;
 }
 export type AgentConnectionSavedSessionScope = "current" | "all";
 
@@ -374,6 +376,8 @@ export interface AgentConnectionState {
 	/** Legacy state snapshot wire field; retain for daemon/client compatibility. */
 	heartbeat?: AgentCronJob | null;
 	scopedModels: AgentConnectionScopedModel[];
+	/** False if this session should inherit the saved model selection, including after restart. */
+	scopedModelsOverridden?: boolean;
 	activeToolNames: string[];
 	contextUsage: SessionStats["contextUsage"];
 	cumulativeUsage?: CumulativeUsage;
@@ -708,7 +712,7 @@ export type AgentConnectionSessionEvent =
 	  };
 
 export type AgentConnectionEvent =
-	| { type: "session_event"; event: AgentConnectionSessionEvent; sourceTurn?: { id: string; phase: "started" | "terminal" }; sourceItem?: { id: string; revision?: number; missingTextBaseIds?: string[] } }
+	| { type: "session_event"; event: AgentConnectionSessionEvent; sourceTurn?: { id: string; phase: "started" | "terminal"; finalStatus?: string }; sourceItem?: { id: string; turnId?: string; revision?: number; missingTextBaseIds?: string[] } }
 	| { type: "side_question_event"; event: AgentConnectionSideQuestionEvent }
 	| { type: "session_replaced"; state: AgentConnectionState; messages: AgentMessage[] }
 	| { type: "session_resynced"; snapshot: AgentConnectionSnapshot }
@@ -734,6 +738,8 @@ export interface AgentConnectionSessionInputPause {
 }
 
 export interface AgentConnection {
+	/** Runtime owns queue delivery, compaction, idle eviction and transport policy. */
+	readonly serverManagedSettings?: boolean;
 	subscribe(listener: AgentConnectionEventListener): () => void;
 	onBeforeSessionInvalidate(listener: AgentConnectionBeforeSessionInvalidateListener): () => void;
 

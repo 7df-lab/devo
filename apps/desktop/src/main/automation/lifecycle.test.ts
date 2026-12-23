@@ -1,16 +1,12 @@
 import { expect, mock, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
-import os from "node:os"
-import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { createClient } from "@libsql/client"
 import { drizzle } from "drizzle-orm/libsql"
 import { migrate } from "drizzle-orm/libsql/migrator"
+import { createAutomationTestDatabase } from "./database-fixture"
 import * as schema from "./schema"
 
 test("startup is single-flight, API reads wait for recovery, and quit rejects new work", async () => {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "devo-lifecycle-"))
-	const client = createClient({ url: `file:${path.join(dir, "test.db")}` })
+	const { client, dispose } = await createAutomationTestDatabase()
 	try {
 		const db = drizzle({ client, schema })
 		await migrate(db, {
@@ -75,7 +71,6 @@ test("startup is single-flight, API reads wait for recovery, and quit rejects ne
 		await expect(runNow("a")).rejects.toThrow("shutting down")
 		await expect(listRuns()).rejects.toThrow("shutting down")
 	} finally {
-		client.close()
-		rmSync(dir, { recursive: true, force: true })
+		await dispose()
 	}
 })

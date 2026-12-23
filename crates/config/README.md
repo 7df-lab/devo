@@ -441,8 +441,9 @@ Native `provider/discover` refreshes a connected Connection from its
 `/models` or compatible `/v1/models` endpoint. It reads the credential from
 the user-scoped `auth.json`, accepts OpenAI-style `data` arrays and provider
 `models` arrays, normalizes common model metadata, and stores the raw entry in
-the model's `metadata`. Discovery only updates the user Connection overlay;
-the git-tracked `crates/core/providers.json` directory remains unchanged.
+the model's `metadata`. Discovery is read-only. For OAuth Codex, the Native
+model picker and direct discovery share the same in-memory account directory.
+Only an explicit selection can add a route to the saved Connection.
 
 The old provider TOML shape remains readable only as a one-time startup
 migration input; it is not the canonical write format and is never used to

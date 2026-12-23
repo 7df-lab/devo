@@ -24,7 +24,7 @@ test("background checks coalesce, respect cooldown and retry when due", async ()
   assert.equal(calls.length, 2);
 });
 
-test("refresh only updates models.dev and never discovers provider models", async () => {
+test("a catalog check delegates source discovery to the server in one request", async () => {
   const calls: unknown[] = [];
   const refresh = new ModelCatalogRefresh({ request: async (method, params) => {
     calls.push({ method, params });
@@ -50,6 +50,29 @@ test("failed requests are silent, back off and can recover", async () => {
   now += 60_000;
   await refresh.refresh();
   assert.equal(attempts, 2);
+});
+
+test("a failed catalog refresh cannot immediately retry Codex discovery or leak its error", async () => {
+  const attempts: string[] = [];
+  let connection: NativeAgentConnection;
+  connection = NativeAgentConnection.create({ writeLine: (line) => {
+    const { id, method } = JSON.parse(line);
+    const respond = (result: unknown) => connection.pushChunk(JSON.stringify({ id, result }) + "\n");
+    if (method === "model/catalog/refresh" || method === "provider/discover") {
+      attempts.push(method);
+      respond({ status: "failed", message: "Sensitive upstream URL" });
+    } else if (method === "provider/list") {
+      respond({ providers: [{ id: "openai-codex", baseUrl: "https://pinned.example" }], connectedProviderIds: ["openai-codex"] });
+    } else if (method === "credential/list") {
+      respond({ credentials: [{ id: "openai-codex", kind: "oauth" }] });
+    } else respond({ models: [] });
+  } });
+  const first = await connection.refreshModelCatalog();
+  const second = await connection.refreshModelCatalog();
+  assert.deepEqual(attempts, ["model/catalog/refresh"]);
+  assert.deepEqual(first, { models: [], configuredProviders: ["openai-codex"], refreshFailed: true });
+  assert.deepEqual(second, first);
+  await connection.dispose();
 });
 
 test("Native cached reads stay immediate while a remote update is pending", async () => {

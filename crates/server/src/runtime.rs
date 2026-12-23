@@ -226,8 +226,10 @@ pub struct ServerRuntime {
     /// Per-session goal stores for goal lifecycle management.
     goal_stores: Mutex<HashMap<SessionId, GoalStore>>,
     background_work: std::sync::Mutex<goal_background::BackgroundWork>,
-    /// Per-root-session agent registries for subagent coordination.
+    /// Each parent, including a nested agent, owns its direct-child registry.
     agent_registries: Mutex<HashMap<SessionId, AgentRegistry>>,
+    /// Sibling addresses claimed by spawns that have not published a child yet.
+    pending_agent_names: std::sync::Mutex<HashSet<(SessionId, String)>>,
     rlm_lazy_children: Mutex<HashSet<SessionId>>,
     rlm_progress_notes: Mutex<HashMap<SessionId, (std::time::Instant, String)>>,
     rlm_child_changed: tokio::sync::Notify,
@@ -496,6 +498,7 @@ impl ServerRuntime {
             goal_stores: Mutex::new(HashMap::new()),
             background_work: std::sync::Mutex::new(Default::default()),
             agent_registries: Mutex::new(HashMap::new()),
+            pending_agent_names: std::sync::Mutex::default(),
             rlm_lazy_children: Mutex::new(HashSet::new()),
             rlm_progress_notes: Mutex::new(HashMap::new()),
             rlm_child_changed: tokio::sync::Notify::new(),

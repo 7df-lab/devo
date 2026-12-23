@@ -16,7 +16,7 @@ export type QueueWireEntry = {
   position: number;
   preview: string;
   enqueuedAt?: string;
-  input?: Array<{ type: string; text?: string }>;
+  input?: Array<{ type: string; text?: string; name?: string }>;
 };
 
 /** Server revisions order snapshots independently of async response arrival. */
@@ -47,6 +47,7 @@ export function parseQueueWireEntries(value: unknown): QueueWireEntry[] {
             const record = part && typeof part === "object" ? (part as Record<string, unknown>) : {};
             return {
               type: String(record.type ?? "text"),
+              ...(record.type === "skill" && typeof record.name === "string" ? { name: record.name } : {}),
               text: typeof record.text === "string" ? record.text : undefined,
             };
           })
@@ -108,6 +109,14 @@ export function queuePreviewText(entry: QueueWireEntry): string {
 /** Full text is editable only when every payload part can be represented losslessly. */
 export function queueEditableText(entry: QueueWireEntry): string | undefined {
   if (entry.origin || !Array.isArray(entry.input) || entry.input.length === 0) return undefined;
+  const [first, task] = entry.input;
+  if (first?.type === "skill" && first.name && !/\s/u.test(first.name)) {
+    if (entry.input.length === 1) return `/skill:${first.name}`;
+    if (entry.input.length === 2 && task?.type === "text" && typeof task.text === "string" && /^\S/u.test(task.text)) {
+      return `/skill:${first.name} ${task.text}`;
+    }
+    return undefined;
+  }
   if (entry.input.some((part) => part.type !== "text" || typeof part.text !== "string")) return undefined;
   return entry.input.map((part) => part.text).join("\n");
 }

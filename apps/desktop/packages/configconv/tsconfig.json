@@ -12,7 +12,10 @@
 		"forceConsistentCasingInFileNames": true,
 		"resolveJsonModule": true,
 		"declaration": false,
-		"types": ["bun"]
+		"types": ["bun"],
+		"paths": {
+			"@devo-ai/sdk/v2/client": ["../devo-ai-sdk/src/v2/client.ts"]
+		}
 	},
 	"include": ["src/**/*.ts", "test/**/*.ts"]
 }

@@ -1189,6 +1189,15 @@ impl ServerRuntime {
                     .config_store
                     .lock()
                     .expect("app config store mutex should not be poisoned");
+                // The account directory is transient. Mirror a user-selected
+                // Codex route with the same capabilities as Native preferences.
+                if let Some(model) = overlay_model.as_deref()
+                    && model.starts_with("openai-codex/")
+                    && let Err(error) =
+                        crate::runtime::model_api::pin_selected_model(&mut store, model)
+                {
+                    tracing::warn!(%error, %model, "failed to pin selected Codex model");
+                }
                 if let Some(model) = overlay_model.as_ref()
                     && let Err(error) = store.set_model_config_option("model", model)
                 {

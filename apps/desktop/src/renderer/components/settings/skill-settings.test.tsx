@@ -131,7 +131,10 @@ test("failed write preserves saved state and retry intent through search filteri
 		[{ path: "/skills/review", enabled: false }],
 	])
 	expect(document.querySelector('[role="alert"]')).toBeNull()
-	expect(query.invalidateQueries).toHaveBeenCalledTimes(2)
+	expect(query.invalidateQueries).toHaveBeenCalledTimes(4)
+	for (const key of ["skills", "skills-settings", "agents", "commands"]) {
+		expect(query.invalidateQueries).toHaveBeenCalledWith({ queryKey: [key] })
+	}
 	await render()
 	expect(control().getAttribute("aria-checked")).toBe("false")
 })

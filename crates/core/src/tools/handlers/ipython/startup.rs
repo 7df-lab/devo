@@ -372,7 +372,10 @@ pub(super) async fn persist_kernel_namespace_snapshot(
 }
 
 fn kernel_environment(session_dir: Option<&std::path::Path>) -> Vec<(String, String)> {
-    let mut env = Vec::new();
+    // Checking a user's code should not populate the workspace with bytecode
+    // or leave a timestamp-based cache for a subsequent check of edited code.
+    // The packaged interpreter clears inherited PYTHON* settings at launch.
+    let mut env = vec![("PYTHONDONTWRITEBYTECODE".into(), "1".into())];
     if let Some(dir) = session_dir {
         env.push(("RLM_SESSION_DIR".into(), dir.display().to_string()));
     }

@@ -174,10 +174,23 @@ async fn run_cli() -> Result<()> {
     let log_level = cli.log_level.map(|level| level.to_string());
 
     match &cli.command {
-        Some(Command::Prompt { input, format }) => {
+        Some(Command::Prompt {
+            input,
+            format,
+            verify,
+            cell_timeout_secs,
+        }) => {
             maybe_print_startup_update(&cli).await;
             let _logging = install_logging(&cli)?;
-            run_prompt(input, cli.model.as_deref(), log_level.as_deref(), *format).await
+            run_prompt(
+                input,
+                cli.model.as_deref(),
+                log_level.as_deref(),
+                *format,
+                verify.then_some(prompt_command::COMPLETION_REVIEW),
+                *cell_timeout_secs,
+            )
+            .await
         }
         Some(Command::Doctor) => {
             let _logging = install_logging(&cli)?;
@@ -330,6 +343,13 @@ enum Command {
         /// Output format for non-interactive prompt execution.
         #[arg(long, value_enum, default_value_t = PromptOutputFormat::Text)]
         format: PromptOutputFormat,
+        /// Review tool work once before returning. May incur extra model and tool calls.
+        #[arg(long)]
+        verify: bool,
+        /// Request interruption of each Python cell after this many seconds.
+        /// Defaults to 180 with --verify, otherwise unlimited.
+        #[arg(long)]
+        cell_timeout_secs: Option<std::num::NonZeroU32>,
         /// The prompt text to send to the model.
         input: String,
     },
@@ -556,6 +576,8 @@ mod tests {
                 command: Some(Command::Prompt {
                     input: "hello".to_string(),
                     format: PromptOutputFormat::Text,
+                    verify: false,
+                    cell_timeout_secs: None,
                 }),
                 model: None,
                 log_level: None,
@@ -612,12 +634,43 @@ mod tests {
     }
 
     #[test]
+    fn cli_review_requires_an_explicit_flag() {
+        let cli = Cli::try_parse_from(["devo", "prompt", "--verify", "check"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Prompt { verify: true, .. })
+        ));
+    }
+
+    #[test]
+    fn prompt_cell_timeout_requires_positive_seconds() {
+        let args = ["devo", "prompt", "--cell-timeout-secs", "0", "check"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(["devo", "prompt", "--cell-timeout-secs", "45", "check"])
+            .expect("valid timeout");
+        let Some(Command::Prompt {
+            cell_timeout_secs, ..
+        }) = cli.command
+        else {
+            panic!("expected prompt");
+        };
+        assert_eq!(cell_timeout_secs, std::num::NonZeroU32::new(45));
+    }
+
+    #[test]
     fn cli_parses_prompt_jsonl_output_format() {
         let cli =
             Cli::try_parse_from(["devo", "prompt", "--format", "jsonl", "hello"]).expect("parse");
 
         match cli.command {
-            Some(Command::Prompt { input, format }) => {
+            Some(Command::Prompt {
+                input,
+                format,
+                verify,
+                cell_timeout_secs,
+            }) => {
+                assert_eq!(cell_timeout_secs, None);
+                assert!(!verify);
                 assert_eq!(input, "hello");
                 assert_eq!(format, PromptOutputFormat::Jsonl);
             }

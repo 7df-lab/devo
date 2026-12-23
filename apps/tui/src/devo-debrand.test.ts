@@ -65,7 +65,7 @@ test("upstream update manifests are not consulted", async () => {
 });
 
 test("host hides /update builtin and strips /changelog and /logs", () => {
-  assert.deepEqual([...DEVO_EXCLUDED_BUILTIN_COMMANDS], ["traces", "update"]);
+  assert.deepEqual([...DEVO_EXCLUDED_BUILTIN_COMMANDS], ["traces", "update", "autonomous", "rlm-max-depth", "fast"]);
   assert.equal(STRIP_VENDOR_COMMANDS.has("/update"), true);
   assert.equal(STRIP_VENDOR_COMMANDS.has("/changelog"), true);
   assert.equal(STRIP_VENDOR_COMMANDS.has("/logs"), true);

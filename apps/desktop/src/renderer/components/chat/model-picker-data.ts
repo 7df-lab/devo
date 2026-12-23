@@ -9,6 +9,8 @@ export interface PickerModel {
 	modelID: string
 	displayName: string
 	ready: boolean
+	/** Saved connections and routes without a setup template belong in Connections. */
+	setup?: "manage"
 }
 
 /** Native preference values are authoritative, including connection and variant paths. */
@@ -18,12 +20,13 @@ export function buildPickerModels(
 	directory: ModelDirectoryData | null = null,
 ): PickerModel[] {
 	const models = new Map<string, PickerModel>()
+	const providers = new Map(catalog?.providers.map((provider) => [provider.id, provider]))
 	for (const provider of available?.providers ?? []) {
 		for (const [modelID, model] of Object.entries(provider.models)) {
 			const canonical = provider.id === "session" ? modelID : `${provider.id}/${modelID}`
 			const providerID =
 				provider.id === "session" && modelID.includes("/") ? modelID.split("/")[0] : provider.id
-			const providerInfo = catalog?.providers.find((entry) => entry.id === providerID)
+			const providerInfo = providers.get(providerID)
 			const localID =
 				provider.id === "session" && modelID.includes("/")
 					? modelID.slice(providerID.length + 1)
@@ -32,7 +35,7 @@ export function buildPickerModels(
 				value: canonical,
 				selection: { providerID: provider.id, modelID },
 				providerID,
-				providerName: providerInfo?.name ?? provider.name,
+				providerName: providerInfo?.name ?? (providerID === provider.id ? provider.name : providerID),
 				modelID: localID,
 				displayName:
 					(model as { name?: string }).name === modelID
@@ -45,7 +48,7 @@ export function buildPickerModels(
 	for (const model of directory?.models ?? []) {
 		const providerID =
 			model.providerId ?? (model.slug.includes("/") ? model.slug.split("/")[0] : "session")
-		const provider = catalog?.providers.find((entry) => entry.id === providerID)
+		const provider = providers.get(providerID)
 		if (model.enabled === false || provider?.enabled === false || models.has(model.slug)) continue
 		models.set(model.slug, {
 			value: model.slug,
@@ -74,6 +77,15 @@ export function buildPickerModels(
 			})
 		}
 	}
+	// Native can omit a route from availability even if its connection is saved.
+	// Only a known, unconfigured template may launch the initial credential form.
+	for (const model of models.values()) {
+		if (model.ready) continue
+		const id = model.providerID
+		if (!providers.has(id) || !catalog?.templateIds.has(id) || catalog.connectedIds.has(id)) {
+			model.setup = "manage"
+		}
+	}
 	return [...models.values()].sort(
 		(left, right) =>
 			Number(right.ready) - Number(left.ready) ||
@@ -88,14 +100,21 @@ export function filterPickerModels(
 	search: string,
 	scope: "ready" | "all",
 ): PickerModel[] {
-	const terms = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
-	return models.filter(
-		(model) =>
-			(scope === "all" || model.ready) &&
-			terms.every((term) =>
-				`${model.displayName} ${model.modelID} ${model.providerName} ${model.providerID}`
-					.toLowerCase()
-					.includes(term),
-			),
-	)
+	const route = search.trim()
+	const query = route.toLowerCase()
+	const terms = query.split(/\s+/).filter(Boolean)
+	const matches = models.filter((model) => {
+		if (scope === "ready" && !model.ready) return false
+		if (!query) return true
+		const text = `${model.value} ${model.displayName} ${model.modelID} ${model.providerName} ${model.providerID}`
+			.toLowerCase()
+		return terms.every((term) => text.includes(term))
+	})
+	// Enter selects the first row, even when a longer variant sorts ahead of the pasted route.
+	if (query) {
+		let exact = matches.findIndex((model) => model.value === route)
+		if (exact < 0) exact = matches.findIndex((model) => model.value.toLowerCase() === query)
+		if (exact > 0) matches.unshift(...matches.splice(exact, 1))
+	}
+	return matches
 }

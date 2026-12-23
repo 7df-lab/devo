@@ -12,6 +12,7 @@ import { revertSession, unrevertSession } from "../services/devo"
 const dom = new Window({ url: "http://localhost" })
 Object.assign(globalThis, {
 	window: dom,
+	localStorage: dom.localStorage,
 	document: dom.document,
 	navigator: dom.navigator,
 	Node: dom.Node,

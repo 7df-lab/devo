@@ -52,10 +52,11 @@ impl ServerRuntime {
         }
     }
 
-    pub(super) async fn run_subagent_start_hook(&self, child_session_id: SessionId) {
-        let Some(context) = self.hook_context_for_session(child_session_id).await else {
-            return;
-        };
+    pub(super) async fn run_subagent_start_hook(
+        &self,
+        child_session_id: SessionId,
+    ) -> Option<String> {
+        let context = self.hook_context_for_session(child_session_id).await?;
         context
             .runner
             .run(devo_core::HookInput::new(
@@ -63,7 +64,9 @@ impl ServerRuntime {
                 devo_core::HookEvent::SubagentStart,
                 subagent_hook_extra(&context.base, /*stop_hook_active*/ None),
             ))
-            .await;
+            .await
+            .first_blocking_reason()
+            .map(str::to_owned)
     }
 
     pub(in crate::runtime) async fn run_subagent_stop_hook(&self, child_session_id: SessionId) {
@@ -108,6 +111,24 @@ impl ServerRuntime {
         child_session_id: SessionId,
         error_message: String,
     ) {
+        // A close/interrupt owns its own terminal notification. Otherwise
+        // fence late sends before releasing tickets for queued follow-ups.
+        {
+            let mut registries = self.agent_registries.lock().await;
+            let Some(child) = registries
+                .get_mut(&parent_session_id)
+                .and_then(|registry| registry.agents.get_mut(&child_session_id))
+            else {
+                return;
+            };
+            if child.close_requested {
+                return;
+            }
+            child.close_requested = true;
+        }
+        tracing::warn!(%parent_session_id, %child_session_id, %error_message, "failed to start child agent turn");
+        self.discard_child_queued_work(parent_session_id, child_session_id)
+            .await;
         self.set_agent_status(parent_session_id, child_session_id, SubagentStatus::Failed)
             .await;
         let session_handle = self.sessions.lock().await.get(&child_session_id).cloned();

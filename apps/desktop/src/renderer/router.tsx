@@ -118,7 +118,7 @@ const settingsSetupRoute = createRoute({
 const settingsProvidersRoute = createRoute({
 	getParentRoute: () => settingsRoute,
 	path: "providers",
-	component: ModelProviderSettings,
+	component: () => <ModelProviderSettings initialSection="connections" />,
 })
 
 const settingsModelsRoute = createRoute({

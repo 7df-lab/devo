@@ -8,6 +8,11 @@ from ci_scope import COMPONENTS, classify
 
 
 class CiScopeTests(unittest.TestCase):
+    def test_shared_prompt_policy_checks_both_clients(self):
+        self.assertEqual(classify(["apps/tui/lib/coding-agent/src/core/next-prompt.ts"]), {
+            "rust": False, "desktop": True, "tui": True, "kernel_python": False,
+        })
+
     def test_tui_change_does_not_select_rust_or_desktop(self):
         self.assertEqual(classify(["apps/tui/src/host.ts"]), {
             "rust": False, "desktop": False, "tui": True, "kernel_python": False,
@@ -20,7 +25,9 @@ class CiScopeTests(unittest.TestCase):
 
     def test_rust_contracts_and_embedded_assets_select_all(self):
         for path in ["crates/protocol/src/lib.rs", "crates/skills/assets/bundled/goal/SKILL.md",
-                     "crates/kernel/rlm-runtime/src/rlm/repl.py"]:
+                     "crates/kernel/rlm-runtime/src/rlm/repl.py",
+                     "crates/skills/assets/bundled/word/src/word/__init__.py",
+                     "scripts/runtime/requirements.lock"]:
             with self.subTest(path=path):
                 self.assertEqual(classify([path]), dict.fromkeys(COMPONENTS, True))
 

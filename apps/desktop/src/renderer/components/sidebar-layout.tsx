@@ -466,6 +466,25 @@ export function SidebarLayout() {
 		setCustomizeOpen,
 	])
 
+	const handleSaveFolder = useCallback(async (directory: string, name: string, renamed?: SidebarProject) => {
+		const folder = buildDesktopFolder(directory, name)
+		const old = desktopFolders.find(candidate => candidate.directory === folder.directory)
+		const next = old ? { ...old, name } : folder
+		await persistDesktopFolders(upsertDesktopFolder(desktopFolders, next))
+		const slug = desktopFolderProjectSlug(next)
+		if (renamed) {
+			if (renamed.slug !== projectSlug) return
+			if (sessionId) {
+				await navigate({ to: "/project/$projectSlug/session/$sessionId", params: { projectSlug: slug, sessionId }, replace: true })
+				return
+			}
+		} else {
+			setFolderStatuses(previous => ({ ...previous, [folder.directory]: "available" }))
+			await loadProjectSessions(folder.directory)
+		}
+		await navigate({ to: "/project/$projectSlug", params: { projectSlug: slug }, replace: !!renamed })
+	}, [desktopFolders, navigate, persistDesktopFolders, projectSlug, sessionId, setFolderStatuses])
+
 	const handleOpenCreateFolder = useCallback(() => {
 		setCreateFolderError(null)
 		setCreateFolderOpen(true)
@@ -628,6 +647,7 @@ export function SidebarLayout() {
 									onCreateFolder={handleOpenCreateFolder}
 									onAddProject={handleAddProject}
 									onRemoveProject={handleRemoveFolder}
+									onSaveFolder={handleSaveFolder}
 									onRenameSession={handleRenameSession}
 									onDeleteSession={handleDeleteSession}
 									onForkSession={handleForkSession}

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ResponseItem;
 
+mod snapshot;
+pub use snapshot::ExecutionReplaySnapshot;
+
 /// Local accounting/journal failure after a model call. Retrying the remote
 /// provider cannot repair local storage and may duplicate a successful call.
 #[derive(Debug, thiserror::Error)]
@@ -368,15 +371,12 @@ fn is_balanced_json_line(line: &str) -> bool {
 }
 
 fn last_prompt_checkpoint_line(
-    path: &std::path::Path,
+    source: impl std::io::Read,
     turn_id: &devo_protocol::native::ids::TurnId,
 ) -> anyhow::Result<Option<usize>> {
     use std::io::BufRead;
     let mut last = None;
-    for (line_index, line) in std::io::BufReader::new(std::fs::File::open(path)?)
-        .lines()
-        .enumerate()
-    {
+    for (line_index, line) in std::io::BufReader::new(source).lines().enumerate() {
         let line = line?;
         if execution_record_variant_for_turn(&line, turn_id) == Some("promptCheckpoint")
             && is_balanced_json_line(&line)
@@ -396,7 +396,11 @@ pub fn read_execution_replay(
     path: &std::path::Path,
     turn_id: &devo_protocol::native::ids::TurnId,
 ) -> anyhow::Result<ExecutionReplay> {
-    read_execution_replay_scoped(path, turn_id, /*session_id*/ None)
+    read_execution_replay_scoped(
+        ExecutionReplaySnapshot::open(path)?,
+        turn_id,
+        /*session_id*/ None,
+    )
 }
 
 /// Loads acknowledged facts for one turn owned by one logical session.
@@ -409,19 +413,21 @@ pub fn read_execution_replay_for_session(
     turn_id: &devo_protocol::native::ids::TurnId,
     session_id: &devo_protocol::native::ids::SessionId,
 ) -> anyhow::Result<ExecutionReplay> {
-    read_execution_replay_scoped(path, turn_id, Some(*session_id))
+    ExecutionReplaySnapshot::open(path)?.read_for_session(turn_id, session_id)
 }
 
 fn read_execution_replay_scoped(
-    path: &std::path::Path,
+    mut snapshot: ExecutionReplaySnapshot,
     turn_id: &devo_protocol::native::ids::TurnId,
     session_id: Option<devo_protocol::native::ids::SessionId>,
 ) -> anyhow::Result<ExecutionReplay> {
     use crate::{InternalRecord, RolloutLine, RolloutLineReadError, parse_rollout_line};
-    use std::io::BufRead;
-    let last_prompt_checkpoint_line = last_prompt_checkpoint_line(path, turn_id)?;
+    use std::io::{BufRead, Read, Seek};
+    let last_prompt_checkpoint_line =
+        last_prompt_checkpoint_line(snapshot.file.by_ref().take(snapshot.len), turn_id)?;
+    snapshot.file.rewind()?;
     let mut replay = ExecutionReplay::default();
-    let mut lines = std::io::BufReader::new(std::fs::File::open(path)?)
+    let mut lines = std::io::BufReader::new(snapshot.file.take(snapshot.len))
         .lines()
         .enumerate()
         .peekable();
@@ -793,7 +799,8 @@ mod tests {
         text.push('\n');
         std::fs::write(&path, &text).expect("write rollout");
 
-        let last_checkpoint = last_prompt_checkpoint_line(&path, &turn).expect("scan lines");
+        let last_checkpoint =
+            last_prompt_checkpoint_line(text.as_bytes(), &turn).expect("scan lines");
         assert_eq!(last_checkpoint, Some(3));
         assert!(is_superseded_checkpoint_line(
             &serialized[1],

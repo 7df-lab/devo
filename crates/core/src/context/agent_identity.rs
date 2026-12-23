@@ -4,6 +4,8 @@
 pub enum AgentPromptIdentity {
     #[default]
     Root,
+    /// One-shot CLI execution has no session actor or follow-up inbox.
+    Headless,
     Child {
         depth: u32,
         parent: String,

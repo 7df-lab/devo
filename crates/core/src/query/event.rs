@@ -138,6 +138,9 @@ pub type InboxBoundary = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> 
 
 #[derive(Clone, Default)]
 pub struct QueryOptions {
+    /// Optional, single review pass after tool work in a one-shot request.
+    /// The host supplies the review instructions. Normal interactive turns omit this.
+    pub completion_review: Option<&'static str>,
     /// Claim the FIFO steer prefix at a safe model boundary; never waits for tools.
     pub inbox_boundary: Option<InboxBoundary>,
     /// Human-authored prompt parts for the running turn, as resolved by the host.

@@ -554,6 +554,7 @@ export interface DevoAPI {
 
 	// Directory picker
 	pickDirectory: () => Promise<string | null>
+	customize: import("../shared/customizations").CustomizationAPI
 	rules: {
 		list: (directories: string[]) => Promise<RuleFileInfo[]>
 		open: (filePath: string) => Promise<void>

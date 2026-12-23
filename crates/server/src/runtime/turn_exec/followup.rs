@@ -16,6 +16,8 @@ pub(in crate::runtime) enum QueueDrainPolicy {
     /// Pop only when no turn is active, so a race-recovery kick can never
     /// double-admit a turn.
     OnlyWhenIdle,
+    /// Only the successful SubagentStart hook may launch the initial assignment.
+    InitialAssignment(devo_protocol::QueueItemId),
 }
 
 impl ServerRuntime {
@@ -62,7 +64,7 @@ impl ServerRuntime {
         self.drain_queue_if_idle(session_id).await;
     }
 
-    async fn spawn_next_turn_from_queue_with_policy(
+    pub(in crate::runtime) async fn spawn_next_turn_from_queue_with_policy(
         self: &Arc<Self>,
         session_id: SessionId,
         policy: QueueDrainPolicy,
@@ -87,14 +89,7 @@ impl ServerRuntime {
                 Ok(None) => {}
                 Err(()) => return false,
             }
-            let Some(queued) = self
-                .pop_next_queued_turn_input(
-                    session_id,
-                    /*require_idle_session*/
-                    matches!(policy, QueueDrainPolicy::OnlyWhenIdle),
-                )
-                .await
-            else {
+            let Some(queued) = self.pop_next_queued_turn_input(session_id, policy).await else {
                 return false;
             };
             if let Some((turn, config)) = self.prepare_queued_turn_start(session_id, &queued).await
@@ -102,6 +97,9 @@ impl ServerRuntime {
                 break (queued, turn, config);
             }
             // A known invalid binding is rejected before any execution; continue.
+            if matches!(policy, QueueDrainPolicy::InitialAssignment(_)) {
+                return false;
+            }
         };
         if let Some((parent_session_id, parent_turn_id)) = queued.subagent_usage_owner {
             self.register_subagent_usage_owner(parent_session_id, session_id, parent_turn_id)
@@ -208,7 +206,7 @@ impl ServerRuntime {
                 Err(()) => return false,
             }
             let Some(queued) = self
-                .pop_next_queued_turn_input(session_id, /*require_idle_session*/ false)
+                .pop_next_queued_turn_input(session_id, QueueDrainPolicy::Always)
                 .await
             else {
                 if queue_len_before > 0 {
@@ -312,11 +310,25 @@ impl ServerRuntime {
     async fn pop_next_queued_turn_input(
         self: &Arc<Self>,
         session_id: SessionId,
-        require_idle_session: bool,
+        policy: QueueDrainPolicy,
     ) -> Option<QueuedTurnInput> {
         let session_handle = self.sessions.lock().await.get(&session_id).cloned()?;
         let reservation = session_handle.turn_reservation_snapshot().await?;
+        let require_idle_session = !matches!(policy, QueueDrainPolicy::Always);
         if require_idle_session && reservation.active_turn.is_some() {
+            return None;
+        }
+        if let Some(parent) = reservation.parent_session_id
+            && let Some(agent) = self
+                .agent_registries
+                .lock()
+                .await
+                .get(&parent)
+                .and_then(|registry| registry.get(&session_id))
+            && (agent.close_requested
+                || (agent.status == SubagentStatus::Spawning)
+                    != matches!(policy, QueueDrainPolicy::InitialAssignment(_)))
+        {
             return None;
         }
         let claimed_turn_id = TurnId::new();
@@ -326,6 +338,11 @@ impl ServerRuntime {
                 .lock()
                 .expect("pending queue mutex poisoned");
             let item = queue[inbox_head_index(&queue)?].clone();
+            if let QueueDrainPolicy::InitialAssignment(id) = policy
+                && item.id != id
+            {
+                return None;
+            }
             if requires_queue_review(&item) {
                 return None;
             }

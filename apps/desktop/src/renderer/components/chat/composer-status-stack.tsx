@@ -14,11 +14,13 @@ import {
 import { useEffect, useState, type DragEvent, type ReactNode } from "react"
 import { formatWorkDuration } from "../../lib/session-metrics"
 import { queueRenderPreview } from "../../lib/queue-helpers"
+import type { GoalTransition } from "./composer-slash"
 
 export type ComposerGoalStatus = "active" | "paused" | "budgetLimited" | "complete"
 export type ComposerQueueItemStatus = "submitting" | "queued" | "steering" | "removing" | "error"
 
 export interface ComposerGoal {
+	id?: string
 	objective: string
 	status: ComposerGoalStatus
 	timeUsedSeconds?: number | string | bigint | null
@@ -41,7 +43,7 @@ export interface ComposerQueueItem {
 
 interface ComposerStatusStackProps {
 	goal?: ComposerGoal | null
-	goalAction?: "edit" | "pause" | "resume" | "clear" | null
+	goalAction?: "edit" | GoalTransition | null
 	queueItems?: ComposerQueueItem[]
 	draggingQueueItemId?: string | null
 	onEditGoal?: () => void

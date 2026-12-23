@@ -127,6 +127,7 @@ test("the model picker searches unsigned public models by default even with a sa
   t.after(() => setKeybindings(previous));
   const connected = { provider: "openai", id: "gpt-4o", name: "GPT-4o", reasoning: false } as never;
   const publicModel = { provider: "deepseek", id: "deepseek-flash", name: "DeepSeek Flash", reasoning: false } as never;
+  let refreshFailed = false;
   const menu = new ConfigurationMenuComponent({
     initialTab: "models",
     tui: { requestRender: () => {} } as never,
@@ -138,6 +139,7 @@ test("the model picker searches unsigned public models by default even with a sa
     scopedModels: [{ model: connected }],
     configuredProviders: new Set(["openai"]),
     initialModelSearch: "deepseek-flash",
+    getModelRefreshFailed: () => refreshFailed,
     requestRender: () => {},
     onSelectProvider: () => assert.fail("Expected model selection"),
     onSelectMcpConnection: () => assert.fail("Expected model selection"),
@@ -146,10 +148,16 @@ test("the model picker searches unsigned public models by default even with a sa
   });
   const render = () => menu.render(100).join("\n");
   assert.match(render(), /No matching models/);
+  refreshFailed = true;
+  menu.updateModels(connected, [connected]);
+  assert.match(render(), /retry \/model/i);
+  assert.equal(menu.getSearchValue(), "deepseek-flash");
   menu.updateModels(connected, [connected, publicModel]);
   assert.match(render(), /DeepSeek Flash/);
+  assert.doesNotMatch(render(), /retry \/model/i);
   assert.match(render(), /require sign in/);
   assert.equal(menu.getSearchValue(), "deepseek-flash");
+  refreshFailed = false;
   menu.handleInput("\x1bs"); // Alt+S: opt into the scoped list.
   assert.match(render(), /No matching models/);
   menu.handleInput("\x1bs");

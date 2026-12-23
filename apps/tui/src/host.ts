@@ -28,7 +28,7 @@ import { createNativeAgentsViewBackend } from "./native-agents-view-backend.js";
  * Builtins Devo serves itself (or disables) instead of the vendored handler.
  * `/traces` is local-only; `/update` is removed.
  */
-export const DEVO_EXCLUDED_BUILTIN_COMMANDS: ReadonlyArray<string> = ["traces", "update"];
+export const DEVO_EXCLUDED_BUILTIN_COMMANDS: ReadonlyArray<string> = ["traces", "update", "autonomous", "rlm-max-depth", "fast"];
 
 export function resolveDevoHome(): string {
   return process.env.DEVO_HOME || path.join(os.homedir(), ".devo");

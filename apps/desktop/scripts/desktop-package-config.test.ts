@@ -5,6 +5,19 @@ import { join } from "node:path"
 const desktopDir = join(import.meta.dir, "..")
 
 describe("desktop package runtime resources", () => {
+	test("the app owns local packages without nested file links that require Windows symlink privileges", () => {
+		const manifest = JSON.parse(readFileSync(join(desktopDir, "package.json"), "utf8"))
+		const lock = Bun.JSONC.parse(readFileSync(join(desktopDir, "bun.lock"), "utf8"))
+		const localPackages = Object.keys(manifest.dependencies).filter((name) =>
+			manifest.dependencies[name].startsWith("file:"),
+		)
+		const nested = localPackages.flatMap((parent) =>
+			localPackages.map((name) => `${parent}/${name}`).filter((key) => Object.hasOwn(lock.packages, key)),
+		)
+
+		expect(nested).toEqual([])
+	})
+
 	test("packages private runtime resources instead of public CLI launcher scripts", () => {
 		const config = readFileSync(join(desktopDir, "electron-builder.yml"), "utf8")
 

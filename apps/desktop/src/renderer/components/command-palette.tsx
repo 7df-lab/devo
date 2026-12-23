@@ -8,7 +8,8 @@ import {
 	CommandSeparator,
 	CommandShortcut,
 } from "@devo/ui/components/command"
-import { SESSION_HISTORY_UNAVAILABLE } from "@devo-ai/sdk/v2/client"
+import { toast } from "sonner"
+import { useSessionRevert } from "../hooks/use-commands"
 import { useNavigate, useParams } from "@tanstack/react-router"
 import { useAtom, useAtomValue, useSetAtom } from "jotai"
 import {
@@ -53,7 +54,7 @@ import { navigateToNewChat } from "../lib/project-selection"
 import { formatShortcut } from "../lib/shortcut-display"
 import type { ColorScheme } from "../lib/themes"
 import type { Agent } from "../lib/types"
-import { reloadConfig } from "../services/connection-manager"
+import { getProjectClient, reloadConfig } from "../services/connection-manager"
 import { shouldToggleCommandPalette } from "./root-layout-keyboard"
 
 interface CommandPaletteProps {
@@ -123,9 +124,10 @@ export function CommandPalette({ open, onOpenChange, agents, onForkSession }: Co
 		onOpenChange(false)
 		try {
 			await reloadConfig()
-			log.info("Config reloaded successfully")
+			toast.success("Models and skills reloaded")
 		} catch (err) {
 			log.error("Failed to reload config", {}, err)
+			toast.error("Could not reload models and skills", { description: String(err) })
 		} finally {
 			setReloading(false)
 		}
@@ -153,6 +155,13 @@ export function CommandPalette({ open, onOpenChange, agents, onForkSession }: Co
 
 	// Whether session-level commands should be shown
 	const hasSession = !!activeAgent
+	const directory = activeAgent?.directory ?? null
+	const history = useSessionRevert(open ? directory : null, open ? sessionId : null,
+		projectSlug ? id => navigate({
+			to: "/project/$projectSlug/session/$sessionId",
+			params: { projectSlug, sessionId: id },
+		}) : undefined,
+	)
 
 	return (
 		<CommandDialog
@@ -212,29 +221,42 @@ export function CommandPalette({ open, onOpenChange, agents, onForkSession }: Co
 					</CommandItem>
 					{hasSession && (
 						<>
-							<CommandItem disabled title={SESSION_HISTORY_UNAVAILABLE}>
+							<CommandItem disabled={!history.canUndo} onSelect={() => {
+								onOpenChange(false)
+								void history.undo()
+							}}>
 								<Undo2Icon />
 								<span>Undo Last Turn</span>
-								<span className="ml-auto text-xs text-muted-foreground">Not supported</span>
+								<span className="ml-auto text-xs text-muted-foreground">New branch · files unchanged</span>
 							</CommandItem>
-							<CommandItem disabled title={SESSION_HISTORY_UNAVAILABLE}>
-								<Redo2Icon />
-								<span>Redo</span>
-								<span className="ml-auto text-xs text-muted-foreground">Not supported</span>
+							{history.isReverted && (
+								<CommandItem disabled={!history.canRedo} onSelect={() => {
+									onOpenChange(false)
+									void history.redo()
+								}}>
+									<Redo2Icon />
+									<span>Redo</span>
+									<span className="ml-auto text-xs text-muted-foreground">Return to original conversation</span>
+								</CommandItem>
+							)}
+							<CommandItem
+								disabled={!directory || !sessionId || activeAgent.status !== "idle"}
+								onSelect={async () => {
+									if (!directory || !sessionId) return
+									onOpenChange(false)
+									try {
+										const client = getProjectClient(directory)
+										if (!client) throw new Error("Runtime disconnected")
+										await client.session.summarize({ sessionId })
+									} catch (error) {
+										toast.error("Could not compact the conversation", { description: String(error) })
+									}
+								}}
+							>
+								<SparklesIcon />
+								<span>Compact Conversation</span>
 							</CommandItem>
 						</>
-					)}
-					{hasSession && (
-						<CommandItem
-							onSelect={() => {
-								// Compact is handled via slash command — just close and navigate
-								onOpenChange(false)
-							}}
-							disabled
-						>
-							<SparklesIcon />
-							<span>Compact Conversation</span>
-						</CommandItem>
 					)}
 					{hasSession && onForkSession && (
 						<CommandItem
@@ -247,9 +269,9 @@ export function CommandPalette({ open, onOpenChange, agents, onForkSession }: Co
 							<span>Fork Session</span>
 						</CommandItem>
 					)}
-					<CommandItem onSelect={handleReloadConfig} disabled={reloading}>
+					<CommandItem keywords={["reload config"]} onSelect={handleReloadConfig} disabled={reloading}>
 						<RefreshCwIcon />
-						<span>{reloading ? "Reloading..." : "Reload Config"}</span>
+						<span>{reloading ? "Reloading..." : "Reload Models and Skills"}</span>
 					</CommandItem>
 				</CommandGroup>
 

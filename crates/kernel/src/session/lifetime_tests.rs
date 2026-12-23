@@ -6,8 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
+// On Windows, python3.exe may be only an App Installer alias.
+#[cfg(windows)]
+const PYTHON: &str = "python";
+#[cfg(not(windows))]
+const PYTHON: &str = "python3";
+
 async fn fake_kernel() -> Arc<KernelSession> {
-    let mut command = Command::new("python3");
+    let mut command = Command::new(PYTHON);
     command.arg("-u").arg("-c").arg(
         r#"
 import json, sys
@@ -84,7 +90,7 @@ async fn eof_cancels_lifetime_while_host_handler_is_pending() {
             std::future::pending().await
         })
     });
-    let mut command = Command::new("python3");
+    let mut command = Command::new(PYTHON);
     command.arg("-u").arg("-c").arg(
         r#"
 import json, sys

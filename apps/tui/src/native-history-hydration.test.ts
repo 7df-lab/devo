@@ -141,6 +141,36 @@ test("snapshot fences turn lifecycle notifications by identity without suppressi
   } finally { await connection.dispose(); }
 });
 
+test("late starts and terminal events cannot steal steering from a live successor", async t => {
+  const targets: string[] = [];
+  const notify = (method: string, id: string) => conn.pushChunk(JSON.stringify({
+    jsonrpc: "2.0", method,
+    params: { turn: { id, sessionId: "child", status: method === "turn/started" ? "inProgress" : "completed" } },
+  }) + "\n");
+  const conn = NativeAgentConnection.create({ writeLine(line) {
+    const { id, method, params } = JSON.parse(line);
+    if (id == null) return;
+    if (method === "turn/start") {
+      notify("turn/started", "previous");
+      notify("turn/completed", "previous");
+      notify("turn/started", "current");
+    }
+    if (method === "turn/steer") targets.push(params.expectedTurnId);
+    const result = method === "turn/start" ? { turn: { id: "previous" } }
+      : method === "session/queue/list" ? { entries: [] } : {};
+    conn.pushChunk(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  } });
+  t.after(() => conn.dispose());
+  Object.assign(conn, { sessionId: "child", activeSessionId: "child" });
+  await conn.prompt("First job");
+  await conn.prompt("Follow the new request", { streamingBehavior: "steer" });
+  assert.deepEqual(targets, ["current"]);
+  notify("turn/completed", "previous");
+  assert.equal((await conn.getState()).isStreaming, true);
+  notify("turn/completed", "current");
+  assert.equal((await conn.getState()).isStreaming, false);
+});
+
 test("active turn clock survives reattachment after intermediate responses and steering", async () => {
   let connection: NativeAgentConnection;
   let turns: unknown[] = [{ id: "current", sessionId: "child", status: "inProgress", startedAt: "2026-11-13T10:00:00Z" }];

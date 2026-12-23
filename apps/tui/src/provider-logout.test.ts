@@ -54,7 +54,7 @@ test("legacy credential bindings match Native migration without cross-provider f
   assert.equal(state.unavailable("other"), true);
 });
 
-test("logout smoke reselects the exact provider among same-name catalog models", async () => {
+test("an exact provider/model route wins over another provider's matching model ID", async () => {
   const {ModelSelectorComponent} = await import("../lib/coding-agent/src/modes/interactive/components/model-selector.js");
   const {ModelRegistry} = await import("../lib/coding-agent/src/core/model-registry.js");
   const {normalizeAgentModel} = await import("./native-agent-connection.js");
@@ -70,19 +70,50 @@ test("logout smoke reselects the exact provider among same-name catalog models",
     {availableModels:models as never,configuredProviders:new Set(),inline:true,getRows:()=>30},
   );
   assert.match(selector.render(100).join("\n"),/require sign in/);
-  // Mirror the smoke's visible-row identity check rather than assuming rank.
-  let navigations = 0;
-  while (true) {
-    const viewport = selector.render(140).join("\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-    const row = viewport.split("\n").find(line => /^\s*›.*require sign in · /.test(line));
-    assert.ok(row, "selected provider row is visible");
-    if (/require sign in · deepseek\s*$/.test(row)) break;
-    assert.ok(++navigations < models.length, "exact provider must be reachable");
-    selector.handleInput("\x1b[B");
-  }
-  assert.equal(navigations, 2);
+  const viewport = selector.render(140).join("\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  assert.match(viewport, /^\s*›.*require sign in · deepseek\s*$/m);
   selector.handleInput("\r");
   assert.equal(selected,"deepseek");
+});
+
+test("explicit nested routes override sign-in priority while short names keep it", async () => {
+  const { ModelSelectorComponent } = await import("../lib/coding-agent/src/modes/interactive/components/model-selector.js");
+  const { ModelRegistry } = await import("../lib/coding-agent/src/core/model-registry.js");
+  const { normalizeAgentModel } = await import("./native-agent-connection.js");
+  const models = ["north-east", "northeast"].map(provider => ({
+    ...normalizeAgentModel({ provider, id: "org/model-v1", name: "Model V1" })!,
+    id: "org/model-v1",
+  }));
+  const selected: string[] = [];
+  for (const query of ["north-east/org/model-v1", "NORTH-EAST/org/model-v1", "model-v1", "org/model-v1"]) {
+    const selector = new ModelSelectorComponent(
+      { requestRender() {} } as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()), [],
+      model => { selected.push(model.provider); }, () => {}, query,
+      { availableModels: models as never, configuredProviders: new Set(["northeast"]), inline: true, getRows: () => 30 },
+    );
+    selector.handleInput("\r");
+  }
+  assert.deepEqual(selected, ["north-east", "north-east", "northeast", "northeast"]);
+});
+
+test("a catalog refresh prefers a newly available route unless the user navigated", async () => {
+  const { ModelSelectorComponent } = await import("../lib/coding-agent/src/modes/interactive/components/model-selector.js");
+  const { ModelRegistry } = await import("../lib/coding-agent/src/core/model-registry.js");
+  const { normalizeAgentModel } = await import("./native-agent-connection.js");
+  const models = ["alpha", "beta", "vendor"].map(provider =>
+    normalizeAgentModel({ provider, id: provider === "vendor" ? "model" : "vendor/model", name: "Model" })!);
+  const selected: string[] = [];
+  for (const navigate of [false, true]) {
+    const selector = new ModelSelectorComponent(
+      { requestRender() {} } as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()), [],
+      model => { selected.push(model.provider); }, () => {}, "vendor/model",
+      { availableModels: models.slice(0, 2) as never, configuredProviders: new Set(["alpha", "beta"]), inline: true },
+    );
+    if (navigate) selector.handleInput("\x1b[B");
+    selector.updateAvailableModels(models as never);
+    selector.handleInput("\r");
+  }
+  assert.deepEqual(selected, ["vendor", "beta"]);
 });
 
 test("Native-only logged-out model opens the actual API key dialog and cancellation stays unauthenticated", async () => {

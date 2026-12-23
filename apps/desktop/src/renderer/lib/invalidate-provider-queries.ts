@@ -8,14 +8,19 @@ import { queryClient } from "./query-client"
  *
  * Query key prefixes match `queryKeys` in use-devo-data.ts.
  */
-export function invalidateProviderDependentQueries(): void {
+export async function invalidateProviderDependentQueries(): Promise<void> {
 	invalidateConfigOptionCaches()
-	void queryClient.invalidateQueries({ queryKey: ["providerCatalog"] })
+	// The picker can still be awaiting its first reads when refresh finishes.
+	// Invalidation alone would reuse those pre-refresh requests.
+	const pickerReads = ["providerCatalog", "modelDirectory", "providers"].map((key) => {
+		const queryKey = [key]
+		void queryClient.cancelQueries({ queryKey })
+		return queryClient.invalidateQueries({ queryKey })
+	})
 	void queryClient.invalidateQueries({ queryKey: ["allProviders"] })
 	void queryClient.invalidateQueries({ queryKey: ["connectedProviders"] })
-	void queryClient.invalidateQueries({ queryKey: ["modelDirectory"] })
 	void queryClient.invalidateQueries({ queryKey: ["modelDefaults"] })
-	// Prefix match: ["providers", directory] and ["config", directory]
-	void queryClient.invalidateQueries({ queryKey: ["providers"] })
 	void queryClient.invalidateQueries({ queryKey: ["config"] })
+	// Keep the refresh pending until every active picker source has reloaded.
+	await Promise.all(pickerReads)
 }

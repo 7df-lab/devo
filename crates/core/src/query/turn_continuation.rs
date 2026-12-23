@@ -5,6 +5,7 @@
 //! Provider-specific quirks (DeepSeek thinking-only, residual DSML text) live here
 //! so the main loop stays free of model-name branches.
 
+use super::completion_review::ReviewSeed;
 use crate::AgentError;
 use crate::ContentBlock;
 use crate::Message;
@@ -43,6 +44,8 @@ pub(crate) enum TurnContinuation {
     Continue,
     /// Inject a user/system message, then continue the query loop.
     ContinueWithMessage(Message),
+    /// Begin a separate verification view without losing the execution transcript.
+    StartReview(ReviewSeed),
     /// No further model calls; optionally emit turn-complete.
     Complete { stop_reason: Option<StopReason> },
     /// Unrecoverable model/provider quirk.
@@ -51,14 +54,27 @@ pub(crate) enum TurnContinuation {
 
 /// Stateful policy that owns per-turn counters for model quirks.
 pub(crate) struct TurnContinuationPolicy {
+    pub(crate) completion_review: Option<ReviewSeed>,
+    used_local_tools: bool,
+    review: ReviewProgress,
     thinking_only_enabled: bool,
     thinking_only_used: bool,
     dsml_text_continuations: usize,
 }
 
+enum ReviewProgress {
+    Inactive,
+    AwaitingCheck,
+    Reminded,
+    Checked,
+}
+
 impl TurnContinuationPolicy {
     pub(crate) fn for_models(model_slug: &str, request_model: &str) -> Self {
         Self {
+            completion_review: None,
+            used_local_tools: false,
+            review: ReviewProgress::Inactive,
             thinking_only_enabled: model_enables_thinking_only_continuation(model_slug)
                 || model_enables_thinking_only_continuation(request_model),
             thinking_only_used: false,
@@ -68,6 +84,10 @@ impl TurnContinuationPolicy {
 
     pub(crate) fn decide(&mut self, snap: ModelTurnSnapshot<'_>) -> TurnContinuation {
         if snap.has_local_tool_calls {
+            self.used_local_tools = true;
+            if !matches!(self.review, ReviewProgress::Inactive) {
+                self.review = ReviewProgress::Checked;
+            }
             return TurnContinuation::RunTools;
         }
 
@@ -120,6 +140,34 @@ impl TurnContinuationPolicy {
             return TurnContinuation::ContinueWithMessage(Message::user(
                 MAX_TOKENS_CONTINUATION_PROMPT,
             ));
+        }
+
+        // Only a normal answer following tool work can trigger a review.
+        // Consume it before the next request so repairs cannot re-arm it.
+        if self.used_local_tools
+            && snap.has_visible_assistant_text
+            && snap.stop_reason == Some(StopReason::EndTurn)
+            && let Some(seed) = self.completion_review.take()
+        {
+            self.review = ReviewProgress::AwaitingCheck;
+            return TurnContinuation::StartReview(seed);
+        }
+
+        if snap.stop_reason == Some(StopReason::EndTurn) {
+            match self.review {
+                ReviewProgress::AwaitingCheck => {
+                    self.review = ReviewProgress::Reminded;
+                    return TurnContinuation::ContinueWithMessage(Message::user(
+                        "No independent check ran during this review. Use a safe read-only tool to inspect the current result, then compare it with the original request. Do not repeat an earlier action or override a denial. If a check is impossible, state what remains unverified.",
+                    ));
+                }
+                ReviewProgress::Reminded => {
+                    return TurnContinuation::Fail(AgentError::Provider(anyhow::anyhow!(
+                        "verification incomplete: the reviewer performed no local check"
+                    )));
+                }
+                ReviewProgress::Inactive | ReviewProgress::Checked => {}
+            }
         }
 
         TurnContinuation::Complete {
@@ -199,6 +247,48 @@ fn hosted_tool_name_for_reminder(tool: &HostedToolDefinition) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_review_only_follows_local_work_and_does_not_rearm() {
+        let mut policy = TurnContinuationPolicy::for_models("model", "model");
+        let session = crate::SessionState::new(Default::default(), std::env::temp_dir());
+        policy.completion_review = Some(ReviewSeed::capture(&session, "Check the result"));
+        let answer = || ModelTurnSnapshot {
+            stop_reason: Some(StopReason::EndTurn),
+            assistant_content: &[],
+            has_visible_assistant_text: true,
+            has_local_tool_calls: false,
+            has_hosted_tool_uses: false,
+            has_provider_reasoning: false,
+            request_tools: &[],
+            hosted_tools: &[],
+        };
+        assert!(matches!(
+            policy.decide(answer()),
+            TurnContinuation::Complete { .. }
+        ));
+        let work = || ModelTurnSnapshot {
+            has_local_tool_calls: true,
+            stop_reason: Some(StopReason::ToolUse),
+            ..answer()
+        };
+        assert!(matches!(policy.decide(work()), TurnContinuation::RunTools));
+        assert!(matches!(
+            policy.decide(answer()),
+            TurnContinuation::StartReview(_)
+        ));
+        assert!(matches!(policy.decide(work()), TurnContinuation::RunTools));
+        assert!(matches!(
+            policy.decide(answer()),
+            TurnContinuation::Complete { .. }
+        ));
+        let mut normal = TurnContinuationPolicy::for_models("model", "model");
+        assert!(matches!(normal.decide(work()), TurnContinuation::RunTools));
+        assert!(matches!(
+            normal.decide(answer()),
+            TurnContinuation::Complete { .. }
+        ));
+    }
 
     #[test]
     fn paused_server_turn_resumes_without_injecting_a_user_message() {

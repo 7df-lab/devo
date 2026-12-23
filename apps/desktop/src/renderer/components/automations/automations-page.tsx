@@ -23,6 +23,7 @@ import { deleteAutomation, runAutomationNow, updateAutomation } from "../../serv
 import { CreateAutomationDialog } from "./create-automation-dialog"
 import { InboxRunList } from "./inbox-run-list"
 import { InboxToolbar } from "./inbox-toolbar"
+import type { InboxFilter } from "./inbox-filter"
 
 // ============================================================
 // Main page component
@@ -34,6 +35,7 @@ export function AutomationsPage() {
 	useAutomationData(runId)
 
 	const [dialogOpen, setDialogOpen] = useState(false)
+	const [filter, setFilter] = useState<InboxFilter>("all")
 	const [editingAutomation, setEditingAutomation] = useState<Automation | null>(null)
 
 	const handleNewClick = useCallback(() => {
@@ -116,8 +118,9 @@ export function AutomationsPage() {
 				{/* Left panel: list */}
 				<ResizablePanel id="automations-list" defaultSize="35%" minSize="25%" maxSize="50%">
 					<div className="flex h-full flex-col">
-						<InboxToolbar onNewClick={handleNewClick} />
+						<InboxToolbar onNewClick={handleNewClick} filter={filter} onFilter={setFilter} />
 						<InboxRunList
+							filter={filter}
 							onEditAutomation={handleEditAutomation}
 							onRunNow={handleRunNow}
 							onTogglePause={handleTogglePause}
