@@ -155,6 +155,20 @@ Polling a handle does not count as activity. There is no implicit “kill after
 30 minutes without stdin” policy for this API. A per-operation read timeout is
 independent of these task limits.
 
+## Cancelling Python in an interactive session
+
+When you cancel a turn in the desktop app or TUI, Devo requests a Python
+interrupt and returns control without waiting for the cell to finish. Python
+can defer the interrupt while native code runs. On Windows, synchronous code
+can also keep running until it returns. The session keeps its Python
+namespace, and later cells wait for the previous cell to finish so that their
+output stays separate.
+
+Check files and running commands before retrying an interrupted action. Use a
+subprocess with a timeout for work that might block inside a native library.
+The [one-shot prompt timeout](prompt-verification.md) has a separate recovery
+policy for its temporary kernel.
+
 ## Permissions and notifications
 
 An interactive process can execute additional instructions after launch. Its

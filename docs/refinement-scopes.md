@@ -4,6 +4,16 @@
 They do not automatically read the full conversation or make local notes global.
 Automatic interval refinement remains local.
 
+A manual refinement uses the session's selected provider, model and reasoning
+settings. An explicit empty `edits` array completes successfully. If the model
+returns an empty or malformed reply, the planner asks once more for a concise
+JSON proposal. A truncated reply can be retried with up to twice the original
+output budget, within the model limit. Both attempts share the planning pass's
+45-second deadline. A provider error or a rejected edit ends the pass. The
+warning identifies the failure, and the harness is only updated after the
+entire proposal passes validation. Automatic interval refinement retains its
+heuristic fallback.
+
 Use `/refine --global [instructions]` or
 `await refine.run(instructions, global_=True)` to explicitly request global
 refinement. The existing global editor retains its previous input and edit contract. A

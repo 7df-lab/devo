@@ -9,7 +9,6 @@ import {
 	type Component,
 	Container,
 	type Focusable,
-	fuzzyMatch,
 	getKeybindings,
 	Spacer,
 	Text,
@@ -30,93 +29,18 @@ import {
 	MenuSearchInput,
 	type MenuViewportProvider,
 } from "./menu-panel.js";
+import { type ModelItem, scoreModelSearch } from "./model-search.js";
 import { shouldTreatAsBack } from "./modal-back.js";
-
-interface ModelItem {
-	provider: string;
-	id: string;
-	model: Model<any>;
-}
 
 interface ScopedModelItem {
 	model: Model<any>;
 	thinkingLevel?: string;
 }
 
-enum ModelSearchMatchQuality {
-	ExactShortId,
-	ExactFullId,
-	PrefixOrToken,
-	Fuzzy,
-}
-
-interface ModelSearchMatch {
-	quality: ModelSearchMatchQuality;
-	score: number;
-}
-
-function normalizeModelSearchText(value: string): string {
-	return value.toLowerCase().replace(/[\s\-_.:/]+/g, "");
-}
-
-function getModelSearchFields(item: ModelItem): { shortId: string; fullIds: string[]; all: string[] } {
-	const shortId = item.id.slice(item.id.lastIndexOf("/") + 1);
-	const fullIds = [item.id, `${item.provider}/${item.id}`];
-	return {
-		shortId,
-		fullIds,
-		all: [shortId, ...fullIds, item.model.name, item.provider],
-	};
-}
-
-function getBestFuzzyScore(queryTokens: string[], fields: string[]): number | null {
-	let total = 0;
-	for (const token of queryTokens) {
-		let best = Number.POSITIVE_INFINITY;
-		for (const field of fields) {
-			const match = fuzzyMatch(token, field);
-			if (match.matches) best = Math.min(best, match.score);
-		}
-		if (!Number.isFinite(best)) return null;
-		total += best;
-	}
-	return total;
-}
-
-function scoreModelSearch(item: ModelItem, query: string): ModelSearchMatch | null {
-	const queryTokens = query.trim().split(/\s+/);
-	const normalizedQuery = normalizeModelSearchText(query);
-	const normalizedTokens = queryTokens.map(normalizeModelSearchText).filter(Boolean);
-	if (!normalizedQuery || normalizedTokens.length === 0) return null;
-
-	const fields = getModelSearchFields(item);
-	if (normalizeModelSearchText(fields.shortId) === normalizedQuery) {
-		return { quality: ModelSearchMatchQuality.ExactShortId, score: 0 };
-	}
-	if (fields.fullIds.some((field) => normalizeModelSearchText(field) === normalizedQuery)) {
-		return { quality: ModelSearchMatchQuality.ExactFullId, score: 0 };
-	}
-
-	const normalizedFields = fields.all.map(normalizeModelSearchText);
-	const fieldTokens = fields.all
-		.flatMap((field) => field.split(/[\s/_-]+/))
-		.map(normalizeModelSearchText)
-		.filter(Boolean);
-	const fuzzyScore = getBestFuzzyScore(normalizedTokens, normalizedFields);
-	const isPrefixOrToken = normalizedTokens.every(
-		(token) =>
-			normalizedFields.some((field) => field.startsWith(token)) ||
-			fieldTokens.some((field) => field.startsWith(token)),
-	);
-	if (isPrefixOrToken && fuzzyScore !== null) {
-		return { quality: ModelSearchMatchQuality.PrefixOrToken, score: fuzzyScore };
-	}
-	return fuzzyScore === null ? null : { quality: ModelSearchMatchQuality.Fuzzy, score: fuzzyScore };
-}
-
 export interface ModelSelectorOptions {
 	availableModels?: ReadonlyArray<Model<any>>;
 	configuredProviders?: ReadonlySet<string>;
+	getModelRefreshFailed?: () => boolean;
 	header?: Component;
 	getHeaderRows?: () => number;
 	subtitle?: string;
@@ -173,11 +97,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private filteredModels: ModelItem[] = [];
 	private selectedIndex: number = 0;
 	private searchQuery = "";
+	private navigated = false;
 	private currentModel?: Model<any>;
 	private modelRegistry: ModelRegistry;
 	private onSelectCallback: (model: Model<any>, thinkingLevel?: ModelThinkingLevel) => void;
 	private onCancelCallback: () => void;
 	private availableModels?: ReadonlyArray<Model<any>>;
+	private readonly getModelRefreshFailed?: () => boolean;
 	private configuredProviders?: ReadonlySet<string>;
 	private recentRank: Map<string, number>;
 	private errorMessage?: string;
@@ -226,6 +152,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.onCancelCallback = onCancel;
 		this.availableModels = options.availableModels;
 		this.configuredProviders = options.configuredProviders;
+		this.getModelRefreshFailed = options.getModelRefreshFailed;
 		this.initialThinkingLevel = options.thinkingLevel;
 		this.recentRank = new Map((options.recentModels ?? []).map((key, i) => [key, i]));
 		this.viewport = { getRows: options.getRows };
@@ -247,14 +174,14 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			this.scopeText = new Text(this.getScopeText(), 0, 0);
 			this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
 		} else {
-			const hintText = "Signed-in providers first. Other models prompt sign-in.";
+			const hintText = "Search by name or paste provider/model. Sign in when prompted.";
 			this.warningText = new Text(theme.fg("muted", hintText), 0, 0);
 		}
 		this.headerHelpContainer = new Container();
 		this.panel.addChild(this.headerHelpContainer);
 
 		// Create search input
-		this.searchInput = new MenuSearchInput("Search models", this.inline);
+		this.searchInput = new MenuSearchInput("Search models or provider/model", this.inline);
 		if (initialSearchInput) {
 			this.searchInput.setValue(initialSearchInput);
 		}
@@ -292,7 +219,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.availableModels = availableModels;
 		this.configuredProviders = configuredProviders;
 		const query = this.searchInput.getValue();
-		const selectedKey = this.getSelectedModelKey();
+		const selectedKey = !query.trim() || this.navigated ? this.getSelectedModelKey() : undefined;
 
 		this.loadModels();
 		this.filterModels(query);
@@ -565,13 +492,21 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private filterModels(query: string): void {
 		const queryChanged = query !== this.searchQuery;
 		this.searchQuery = query;
+		if (queryChanged) this.navigated = false;
 		if (query.trim()) {
+			const route = query.trim();
+			const foldedRoute = route.toLowerCase();
 			const matches = this.activeModels.flatMap((item) => {
 				const match = scoreModelSearch(item, query);
-				return match ? [{ item, ...match }] : [];
+				if (!match) return [];
+				// An explicit route takes precedence over a reseller's namespaced model ID.
+				const key = this.getModelKey(item);
+				const routeRank = key === route ? 0 : key.toLowerCase() === foldedRoute ? 1 : 2;
+				return [{ item, routeRank, ...match }];
 			});
 			matches.sort(
 				(a, b) =>
+					a.routeRank - b.routeRank ||
 					Number(this.isProviderConfigured(b.item)) - Number(this.isProviderConfigured(a.item)) ||
 					Number(this.isPinnedProvider(b.item)) - Number(this.isPinnedProvider(a.item)) ||
 					a.quality - b.quality ||
@@ -585,7 +520,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		} else {
 			this.filteredModels = this.activeModels;
 		}
-		this.selectedIndex = queryChanged ? 0 : Math.min(this.selectedIndex, Math.max(0, this.getSelectableCount() - 1));
+		this.selectedIndex = queryChanged || (query.trim() && !this.navigated)
+			? 0 : Math.min(this.selectedIndex, Math.max(0, this.getSelectableCount() - 1));
 		this.updateList();
 	}
 
@@ -676,7 +612,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				this.listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
 			}
 		} else if (this.filteredModels.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", "No matching models"), 0, 0));
+			const hint = this.getModelRefreshFailed?.()
+				? "Could not refresh all models. Retry /model in a minute."
+				: "No matching models";
+			this.listContainer.addChild(new Text(theme.fg("muted", hint), 0, 0));
 		} else {
 			const selected = this.filteredModels[this.selectedIndex];
 			if (selected && this.inline && this.getInlineDetailRows() > 0) {
@@ -720,6 +659,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		if (kb.matches(keyData, "tui.select.up")) {
 			const selectableCount = this.getSelectableCount();
 			if (selectableCount === 0) return;
+			this.navigated = true;
 			this.selectedIndex = this.selectedIndex === 0 ? selectableCount - 1 : this.selectedIndex - 1;
 			this.updateList();
 		}
@@ -727,9 +667,11 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		else if (kb.matches(keyData, "tui.select.down")) {
 			const selectableCount = this.getSelectableCount();
 			if (selectableCount === 0) return;
+			this.navigated = true;
 			this.selectedIndex = this.selectedIndex === selectableCount - 1 ? 0 : this.selectedIndex + 1;
 			this.updateList();
 		} else if (kb.matches(keyData, "tui.select.pageUp") || kb.matches(keyData, "tui.select.pageDown")) {
+			this.navigated = true;
 			const direction = kb.matches(keyData, "tui.select.pageUp") ? -1 : 1;
 			this.selectedIndex = Math.max(
 				0,

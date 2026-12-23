@@ -480,6 +480,32 @@ The host calls snapshot after a successful cell and restores when it rebuilds a
 kernel. The full behavior, including the `done` fields, is in
 [`src/rlm/repl.md`](src/rlm/repl.md).
 
+## Discover extensions from the kernel
+
+The release runtime includes the MCP Python SDK and the Devo host helpers.
+Use the host helpers for servers configured in Devo so tool calls use the
+session workspace and Devo permissions.
+
+```python
+await mcp.list_servers()
+await mcp.list_tools("notes")
+await mcp.call_tool("notes", "list_notes", {})
+```
+
+The skill catalog is available in both interactive sessions and the one-shot
+`devo prompt` command.
+
+```python
+import rlm.skill
+
+skills = await rlm.skill.list_skills()
+instructions = await rlm.skill.read_skill("extension-setup")
+```
+
+Listing returns metadata and enablement. Reading returns the discovered
+entrypoint's name, path, and Markdown body. Supply `path=` from the catalog
+when multiple skills have the same name.
+
 ## Windows support
 
 Windows behavior is isolated in small modules:

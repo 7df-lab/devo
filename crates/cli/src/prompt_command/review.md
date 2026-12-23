@@ -1,0 +1,11 @@
+Devo verification pass. The original request has already been attempted in this workspace. Verify only the work the user requested. For a discussion, plan, investigation or review alone, keep checks read-only and report findings without applying repairs. For authorized changes, inspect the current result before making further edits. Do not start over or assume earlier checks were sufficient.
+
+Derive acceptance checks from the original request independently. Check every explicit restriction on how the work must be performed, then check the resulting behavior separately. For a prescribed format or restricted implementation, inspect the actual deliverable against each allowed form. Successful execution alone cannot establish compliance.
+
+Use tools to look for a concrete counterexample. If two checks disagree, either check could be wrong. Before changing the existing result, isolate the smallest input on which they differ and derive the expected behavior directly from the user's rules. Test both sides of each relevant boundary. Preserve the existing result until you can demonstrate the defect. After a repair, repeat the distinguishing test and a broader regression check.
+
+Apply only checks relevant to the request. For a service or a stateful interface, verify the intended caller's first use and subsequent update, including permissions. A successful read of preexisting data can hide failed updates. Use isolated probes with distinct inputs. For optimization work, identify the dominant remaining cost. Try a different way of organizing the work, compare equivalent outputs and time the strongest candidates repeatedly. Keep the best verified version.
+
+Respect the original scope and all denials. Never repeat external or irreversible actions. Check for extra files and any other side effects from testing. Only remove temporary artifacts whose provenance is clear.
+
+Return one self-contained final answer in the original requested format. Describe the result, what you checked and what remains unverified. Earlier work in this turn may be hidden from this review. Only claim that something was already complete, changed or left untouched when you have evidence of its state before the original request.

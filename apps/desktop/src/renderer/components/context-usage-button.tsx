@@ -21,10 +21,9 @@ import { sessionNativeFamily } from "../atoms/session-native"
 import { contextUsageOpenAtom, reviewPanelOpenAtom } from "../atoms/ui"
 import {
 	occupancyCategoryRows,
-	windowFillPercent,
 	type ContextCategoryId,
 } from "../lib/context-occupancy"
-import { formatTokens } from "../lib/session-metrics"
+import { computeContextUsage, formatTokens } from "../lib/session-metrics"
 
 const CATEGORY_COLORS: Record<ContextCategoryId, string> = {
 	base: "bg-muted-foreground/45",
@@ -45,20 +44,7 @@ export function ContextUsageButton({ sessionId }: ContextUsageButtonProps) {
 	const [open, setOpen] = useAtom(contextUsageOpenAtom)
 	const native = useAtomValue(sessionNativeFamily(sessionId))
 	const occupancy = native.occupancy
-	const usageUsed = Number(native.usage?.used ?? 0)
-	const usageWindow = Number(native.usage?.size ?? 0)
-	// TUI: last_query_total_tokens > 0 wins over occupancy.total_tokens.
-	const used = usageUsed > 0 ? usageUsed : (occupancy?.totalTokens ?? 0)
-	// Prefer occupancy's effective window (same basis as finalize / TUI). Fall
-	// back to usage.size only when occupancy has not arrived yet. Both stay in
-	// sync via context.usage.updated / context.tokens.updated.
-	const windowTokens =
-		occupancy?.contextWindowTokens && occupancy.contextWindowTokens > 0
-			? occupancy.contextWindowTokens
-			: usageWindow > 0
-				? usageWindow
-				: 0
-	const percent = windowFillPercent(used, windowTokens)
+	const { used, window: windowTokens, percent } = computeContextUsage(native)
 	const rows = useMemo(() => occupancyCategoryRows(occupancy), [occupancy])
 
 	useEffect(() => {
@@ -69,7 +55,7 @@ export function ContextUsageButton({ sessionId }: ContextUsageButtonProps) {
 	const strokeWidth = 2.5
 	const radius = (size - strokeWidth) / 2
 	const circumference = 2 * Math.PI * radius
-	const offset = circumference - (Math.min(percent, 100) / 100) * circumference
+	const offset = circumference - (Math.min(percent ?? 0, 100) / 100) * circumference
 
 	return (
 		<>
@@ -77,7 +63,7 @@ export function ContextUsageButton({ sessionId }: ContextUsageButtonProps) {
 				type="button"
 				data-context-usage-trigger=""
 				aria-expanded={open}
-				aria-label={`Context usage ${percent}%`}
+				aria-label={percent === null ? "Context usage unavailable" : `Context usage ${percent}%`}
 				onClick={() => setOpen((current) => !current)}
 				className={cn(
 					"inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
@@ -134,15 +120,16 @@ function ContextUsageOverlay({
 	rows,
 }: {
 	sessionId: string
-	used: number
-	windowTokens: number
-	percent: number
+	used: number | null
+	windowTokens: number | null
+	percent: number | null
 	rows: ReturnType<typeof occupancyCategoryRows>
 }) {
 	const setOpen = useSetAtom(contextUsageOpenAtom)
 	const reviewPanelOpen = useAtomValue(reviewPanelOpenAtom)
 	const [container, setContainer] = useState<HTMLElement | null>(null)
 	const filledRows = rows.filter((row) => row.tokens > 0)
+	const snapshotMatchesUsage = filledRows.reduce((sum, row) => sum + row.tokens, 0) === used
 	const widthClass = reviewPanelOpen
 		? "mx-auto w-full min-w-0"
 		: "mx-auto w-full min-w-0 max-w-3xl"
@@ -208,22 +195,22 @@ function ContextUsageOverlay({
 						</div>
 						<div className="flex items-center justify-between tabular-nums text-muted-foreground">
 							<span>
-								{formatTokens(used)} / {formatTokens(windowTokens)}
+								{used === null ? "Usage unavailable" : formatTokens(used)} / {windowTokens === null ? "Limit unavailable" : formatTokens(windowTokens)}
 							</span>
-							<span>{percent}%</span>
+							<span>{percent === null ? "—" : `${percent}%`}</span>
 						</div>
 						<div className="flex h-1.5 overflow-hidden rounded-full bg-muted">
-							{filledRows.length > 0
+							{snapshotMatchesUsage && filledRows.length > 0 && windowTokens !== null
 								? filledRows.map((row) => (
 										<div
 											key={row.id}
 											className={cn("h-full", CATEGORY_COLORS[row.id])}
 											style={{
-												width: `${windowTokens > 0 ? (row.tokens / windowTokens) * 100 : 0}%`,
+												width: `${(row.tokens / windowTokens) * 100}%`,
 											}}
 										/>
 									))
-								: percent > 0 && (
+								: percent !== null && percent > 0 && (
 										<div
 											className="h-full rounded-full bg-foreground/70"
 											style={{ width: `${percent}%` }}
@@ -233,9 +220,14 @@ function ContextUsageOverlay({
 					</div>
 
 					<div>
-						<p className="mb-1.5 font-medium text-foreground/80">Prompt breakdown</p>
+						<p className="mb-1.5 font-medium text-foreground/80">
+							Prompt breakdown
+							{filledRows.length > 0 && !snapshotMatchesUsage && (
+								<span className="ml-2 font-normal text-muted-foreground">Last snapshot</span>
+							)}
+						</p>
 						<div className="space-y-1 text-muted-foreground">
-							{rows.map((row) => (
+							{filledRows.length === 0 ? <p>Breakdown unavailable</p> : rows.map((row) => (
 								<div key={row.id} className="flex items-center justify-between gap-3">
 									<span className="inline-flex min-w-0 items-center gap-1.5">
 										<span

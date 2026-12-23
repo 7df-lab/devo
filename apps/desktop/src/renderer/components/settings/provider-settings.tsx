@@ -113,25 +113,31 @@ export function ProviderSettings() {
 	if (loading) {
 		return (
 			<div className={settingsPageClass}>
-				<ProviderSettingsPageHeader onAddCustom={() => setCustomDialogOpen(true)} />
+				<ProviderSettingsPageHeader />
 				<DesktopOAuthActions onConnected={handleConnected} />
 				<ProviderSettingsLoading />
 			</div>
 		)
 	}
 
-	if (error) {
+	if (error || !catalog) {
 		return (
 			<div className={settingsPageClass}>
-				<ProviderSettingsPageHeader onAddCustom={() => setCustomDialogOpen(true)} />
+				<ProviderSettingsPageHeader />
 				<DesktopOAuthActions onConnected={handleConnected} />
-				<div className={settingsBannerClass}>
+				<div role="alert" className={settingsBannerClass}>
 					<AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
-					<span>Failed to load providers: {error}</span>
-					<Button variant="outline" size="sm" className="ml-auto" onClick={reload}>
-						<RefreshCwIcon data-icon="inline-start" />
-						Retry
-					</Button>
+					<span>
+						{error
+							? "Could not load saved providers. Retry to add a custom provider."
+							: "Connect to the server to manage providers."}
+					</span>
+					{error && (
+						<Button variant="outline" size="sm" className="ml-auto" onClick={reload}>
+							<RefreshCwIcon data-icon="inline-start" />
+							Retry
+						</Button>
+					)}
 				</div>
 			</div>
 		)
@@ -290,17 +296,17 @@ export function ProviderSettings() {
 // Page header
 // ============================================================
 
-function ProviderSettingsPageHeader({ onAddCustom }: { onAddCustom: () => void }) {
+function ProviderSettingsPageHeader({ onAddCustom }: { onAddCustom?: () => void }) {
 	return (
 		<SettingsHeader
 			title="Connections"
 			description="Connect AI providers and manage their credentials."
-			action={
+			action={onAddCustom && (
 				<Button variant="secondary" size="sm" onClick={onAddCustom}>
 					<PlusIcon data-icon="inline-start" />
 					Custom
 				</Button>
-			}
+			)}
 		/>
 	)
 }

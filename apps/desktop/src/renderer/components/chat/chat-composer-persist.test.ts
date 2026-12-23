@@ -95,11 +95,14 @@ describe("composer persist-on-selection", () => {
 
 	/** Sends carry only the explicit composer selection, flushed first. */
 	test("chat-view sends the explicit selection after flushing pending persists", () => {
-		expect(
-			chatViewSource.includes(
-				"? { providerID: selectedModel.providerID, modelID: selectedModel.modelID }",
-			),
-		).toBe(true)
+		const goal = chatViewSource.slice(
+			chatViewSource.indexOf("const submitGoal = useCallback("),
+			chatViewSource.indexOf("const handleEditQueueItem = useCallback("),
+		)
+		const flush = goal.indexOf("await flushSelectionPersist()")
+		expect(flush).toBeGreaterThanOrEqual(0)
+		expect(goal.indexOf("client.goal.set(")).toBeGreaterThan(flush)
+		expect(goal.indexOf("client.goal.update(")).toBeGreaterThan(flush)
 		expect(chatViewSource.includes("model: selectedModel ?? undefined")).toBe(true)
 		expect(chatViewSource.includes("model: effectiveModel ?? undefined")).toBe(false)
 		expect(chatViewSource.includes("await flushSelectionPersist()")).toBe(true)

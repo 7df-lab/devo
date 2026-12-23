@@ -1,5 +1,7 @@
+import { ComposerFollowUp } from "./composer-follow-up"
 import { ComposerGoalRequests } from "./composer-goal-requests"
 import { latestEditableUserTurnIndex as findLatestEditableUserTurnIndex } from "../../atoms/derived/session-chat"
+import { toast } from "sonner"
 import { useSessionHistoryShortcuts } from "../../hooks/use-session-history-shortcuts"
 import { useTurnRecovery } from "../../hooks/use-turn-recovery"
 import { TurnRecoveryPanel } from "./turn-recovery-panel"
@@ -153,14 +155,14 @@ import {
 	PERMISSION_PICKER_ENABLED,
 	takeComposerPermissionForSession,
 } from "./composer-permission"
-import { goalPromptText, parseComposerSlash } from "./composer-slash"
+import { type GoalTransition, parseComposerSlash, resolveComposerSubmission } from "./composer-slash"
 import { PromptToolbar } from "./prompt-toolbar"
 import { SessionTaskList } from "./session-task-list"
 import { SkillPickerDialog } from "./skill-picker-dialog"
 import { SlashCommandPopover, type SlashCommandPopoverHandle } from "./slash-command-popover"
 
-type ComposerTrigger = "goal" | "plan"
-type ComposerGoalAction = "edit" | "pause" | "resume" | "clear"
+type ComposerTrigger = { kind: "goal"; expectedGoalId?: string }
+type ComposerGoalAction = "edit" | GoalTransition
 
 function objectRecord(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === "object" ? (value as Record<string, unknown>) : null
@@ -179,6 +181,7 @@ function normalizeComposerGoal(value: unknown): ComposerGoal | null {
 	const status = normalizeGoalStatus(record.status)
 	if (!objective || !status || status === "complete") return null
 	return {
+		id: typeof record.id === "string" ? record.id : undefined,
 		objective,
 		status,
 		timeUsedSeconds: (record.timeUsedSeconds ?? record.time_used_seconds) as ComposerGoal["timeUsedSeconds"],
@@ -524,7 +527,7 @@ function VirtualizedTurnList({ turns, renderTurn, sessionId }: VirtualizedTurnLi
  * to the persisted draft store (debounced). Must be rendered inside
  * both a <PromptInputProvider> and receive draft actions for the session.
  */
-function DraftSync({ setDraft }: { setDraft: (text: string) => void }) {
+function DraftSync({ setDraft, clearDraft }: ReturnType<typeof useDraftActions>) {
 	const controller = usePromptInputController()
 	const value = controller.textInput.value
 	const isFirstRender = useRef(true)
@@ -535,8 +538,9 @@ function DraftSync({ setDraft }: { setDraft: (text: string) => void }) {
 			isFirstRender.current = false
 			return
 		}
-		setDraft(value)
-	}, [value, setDraft])
+		if (value) setDraft(value)
+		else clearDraft()
+	}, [value, setDraft, clearDraft])
 
 	return null
 }
@@ -1771,65 +1775,39 @@ export function ChatInputSection({
 	}, [])
 
 	const handleEditGoal = useCallback(() => {
-		if (!activeGoal) return
-		setActiveTrigger("goal")
+		if (!activeGoal?.id) {
+			toast.error("Refresh this conversation before editing its goal")
+			return
+		}
+		setActiveTrigger({ kind: "goal", expectedGoalId: activeGoal.id })
 		slashCommandRef.current?.setText(activeGoal.objective)
 		focusComposer()
 	}, [activeGoal, focusComposer])
 
-	const handlePauseGoal = useCallback(async () => {
-		if (!agent.directory || goalAction !== null) return
-		const client = getProjectClient(agent.directory)
-		if (!client?.goal?.pause) return
+	const transitionGoal = useCallback(async (action: GoalTransition) => {
+		const client = agent.directory && getProjectClient(agent.directory)
+		if (!client || !activeGoal?.id) {
+			toast.error("No current goal is available. Refresh the conversation and try again.")
+			return false
+		}
 		const request = goalRequests.mutate()
-		if (!request) return
-		setGoalAction("pause")
+		if (!request) {
+			toast.error("Another goal change is in progress")
+			return false
+		}
+		setGoalAction(action)
 		try {
-			const result = await client.goal.pause({ sessionId: agent.sessionId })
-			if (request.isCurrent()) setActiveGoal(normalizeComposerGoal(result.data))
+			const result = await client.goal[action]({ sessionId: agent.sessionId, expectedGoalId: activeGoal.id })
+			if (request.isCurrent()) setActiveGoal(action === "clear" ? null : normalizeComposerGoal(result.data))
+			return true
 		} catch (err) {
-			log.error("goal.pause failed", { sessionId: agent.sessionId }, err)
+			if (request.isCurrent()) toast.error("Could not change the goal", { description: String(err) })
+			return false
 		} finally {
 			if (request.isCurrent()) setGoalAction(null)
 			request.finish()
 		}
-	}, [agent.directory, agent.sessionId, goalAction, goalRequests])
-
-	const handleResumeGoal = useCallback(async () => {
-		if (!agent.directory || goalAction !== null) return
-		const client = getProjectClient(agent.directory)
-		if (!client?.goal?.resume) return
-		const request = goalRequests.mutate()
-		if (!request) return
-		setGoalAction("resume")
-		try {
-			const result = await client.goal.resume({ sessionId: agent.sessionId })
-			if (request.isCurrent()) setActiveGoal(normalizeComposerGoal(result.data))
-		} catch (err) {
-			log.error("goal.resume failed", { sessionId: agent.sessionId }, err)
-		} finally {
-			if (request.isCurrent()) setGoalAction(null)
-			request.finish()
-		}
-	}, [agent.directory, agent.sessionId, goalAction, goalRequests])
-
-	const handleClearGoal = useCallback(async () => {
-		if (!agent.directory || goalAction !== null) return
-		const client = getProjectClient(agent.directory)
-		if (!client?.goal?.clear) return
-		const request = goalRequests.mutate()
-		if (!request) return
-		setGoalAction("clear")
-		try {
-			await client.goal.clear({ sessionId: agent.sessionId })
-			if (request.isCurrent()) setActiveGoal(null)
-		} catch (err) {
-			log.error("goal.clear failed", { sessionId: agent.sessionId }, err)
-		} finally {
-			if (request.isCurrent()) setGoalAction(null)
-			request.finish()
-		}
-	}, [agent.directory, agent.sessionId, goalAction, goalRequests])
+	}, [agent.directory, agent.sessionId, activeGoal, goalRequests])
 
 	const handleSlashCommand = useCallback(
 		async (text: string): Promise<boolean> => {
@@ -1843,19 +1821,15 @@ export function ChatInputSection({
 			// chip; /plan switches collaboration mode; Research stays as slash text.
 			switch (name) {
 				case "compact":
-					if (agent.directory) {
-						const client = getProjectClient(agent.directory)
-						if (client) {
-							try {
-								await client.session.summarize({
-									sessionId: agent.sessionId,
-								})
-							} catch (err) {
-								log.error("session.summarize failed", { sessionId: agent.sessionId }, err)
-							}
-						}
+					try {
+						const client = agent.directory && getProjectClient(agent.directory)
+						if (!client) throw new Error("Runtime disconnected")
+						await client.session.summarize({ sessionId: agent.sessionId })
+						return true
+					} catch (error) {
+						toast.error("Could not compact the conversation", { description: String(error) })
+						throw error
 					}
-					return true
 				case "fork":
 					if (onForkFromTurn) {
 						try {
@@ -1874,7 +1848,7 @@ export function ChatInputSection({
 					return true
 				}
 				case "goal":
-					setActiveTrigger("goal")
+					setActiveTrigger({ kind: "goal" })
 					return true
 				case "plan":
 					changeCollaborationMode("plan")
@@ -1898,50 +1872,25 @@ export function ChatInputSection({
 		],
 	)
 
-	const submitTriggeredPrompt = useCallback(
-		async (trigger: ComposerTrigger, text: string, files?: FileAttachment[]) => {
-			if (!agent.directory) throw new Error("No project directory for slash trigger")
-			const client = getProjectClient(agent.directory)
-			if (!client) throw new Error("Not connected to Devo server")
-			const parts: Array<
-				{ type: "text"; text: string } | {
-					type: "file"
-					mime: string
-					filename?: string
-					url: string
-				}
-			> = [{ type: "text", text: trigger === "goal" ? goalPromptText(text) : `/${trigger} ${text.trim()}` }]
-			for (const file of files ?? []) {
-				parts.push({
-					type: "file",
-					mime: file.mediaType ?? "application/octet-stream",
-					filename: file.filename,
-					url: file.url,
-				})
+	const submitGoal = useCallback(
+		async (objective: string) => {
+			const client = agent.directory && getProjectClient(agent.directory)
+			if (!client) throw new Error("Runtime disconnected")
+			const request = goalRequests.mutate()
+			if (!request) throw new Error("Another goal change is in progress")
+			try {
+				await flushSelectionPersist()
+				const sessionId = agent.sessionId
+				const expectedGoalId = activeTrigger?.expectedGoalId
+				const result = expectedGoalId
+					? await client.goal.update({ sessionId, objective, expectedGoalId })
+					: await client.goal.set({ sessionId, objective })
+				if (request.isCurrent()) setActiveGoal(normalizeComposerGoal(result.data))
+			} finally {
+				request.finish()
 			}
-			// Flush any still-debounced composer selection so the turn starts
-			// from exactly what the UI shows, then send only the explicit
-			// selection — never a fallback-resolved model, which would
-			// overwrite the persisted per-session choice.
-			await flushSelectionPersist()
-			await client.session.promptAsync({
-				sessionId: agent.sessionId,
-				parts,
-				model: selectedModel
-					? { providerID: selectedModel.providerID, modelID: selectedModel.modelID }
-					: undefined,
-				agent: selectedAgent || undefined,
-				variant: selectedVariant,
-			})
 		},
-		[
-			agent.directory,
-			agent.sessionId,
-			flushSelectionPersist,
-			selectedModel,
-			selectedAgent,
-			selectedVariant,
-		],
+		[agent.directory, agent.sessionId, activeTrigger, flushSelectionPersist, goalRequests],
 	)
 
 	const handleEditQueueItem = useCallback(
@@ -1964,24 +1913,35 @@ export function ChatInputSection({
 				sending,
 				sessionId: agent.sessionId,
 			})
-			if (recoveryState?.recovery || recoveryState?.pending || !text.trim() || (!onSendMessage && !activeTrigger) || sending) {
+			if (recoveryState?.pending || !text.trim() || (!recoveryState?.recovery && !onSendMessage && !activeTrigger) || sending) {
 				log.warn("handleSend bailed", {
 					emptyText: !text.trim(),
 					noOnSendMessage: !onSendMessage,
 					sending,
 				})
-				return
+				throw new Error("Composer is not ready")
 			}
 
-			if (!activeTrigger && text.trim().startsWith("/")) {
-				const handled = await handleSlashCommand(text)
-				if (handled) {
-					slashCommandRef.current?.setText("")
-					clearDraft()
-					setMentions([])
-					return
-				}
+			// Recovery text is forwarded verbatim to the interrupted turn.
+			let submission
+			try {
+				submission = recoveryState?.recovery
+					? { kind: "prompt", text } as const
+					: resolveComposerSubmission(text, {
+						session: "existing",
+						goal: activeTrigger?.kind === "goal",
+						hasAttachments: !!files?.length,
+					})
+			} catch (err) {
+				toast.error(err instanceof Error ? err.message : "Cannot submit command")
+				throw err
 			}
+			if (submission.kind === "transition") {
+				if (!await transitionGoal(submission.action)) throw new Error("Could not change the goal")
+				return
+			}
+			if (submission.kind === "command" && await handleSlashCommand(submission.text)) return
+			if (submission.kind === "plan") changeCollaborationMode("plan")
 
 			setSending(true)
 			try {
@@ -2011,19 +1971,20 @@ export function ChatInputSection({
 
 				// Prepend diff comments as structured context if any exist
 				const commentPrefix = serializeCommentsForChat(diffComments)
-				const finalText = commentPrefix ? `${commentPrefix}${text.trim()}` : text.trim()
+				const finalText = commentPrefix + submission.text.trim()
 
-				if (activeTrigger) {
-					const trigger = activeTrigger
-					await submitTriggeredPrompt(trigger, finalText, files)
-					log.debug("handleSend triggered prompt completed", {
-						sessionId: agent.sessionId,
-						trigger,
-					})
-					if (trigger === "goal") {
-						setTimeout(() => void refreshGoalStatus(), 400)
-						setTimeout(() => void refreshGoalStatus(), 1_200)
-					}
+				if (recoveryState?.recovery) {
+					await recoveryState.resolve("continue", [
+						{ type: "text", text: finalText },
+						...(files ?? []).map(file => ({
+							type: "file" as const,
+							mime: file.mediaType ?? "application/octet-stream",
+							filename: file.filename,
+							url: file.url,
+						})),
+					])
+				} else if (submission.kind === "goal") {
+					await submitGoal(finalText)
 				} else {
 					// Land any still-debounced selection before the turn, and
 					// send only the explicit selection — the server keeps the
@@ -2034,21 +1995,22 @@ export function ChatInputSection({
 						agentName: selectedAgent || undefined,
 						variant: selectedVariant,
 						files,
-						collaborationMode,
+						collaborationMode: submission.kind === "plan" ? "plan" : collaborationMode,
 					})
 					log.debug("handleSend onSendMessage completed", { sessionId: agent.sessionId })
 				}
-				clearDraft()
-				setMentions([])
-				setActiveTrigger(null)
-				// Clear diff comments after successful send
+				// DraftSync and MentionReconciler follow the actual editor value.
+				// Never clear a subsequent draft or comments added during a slow send.
+				setActiveTrigger(current => current === activeTrigger ? null : current)
 				if (diffComments.length > 0) {
-					setDiffComments([])
+					const submitted = new Set(diffComments.map(comment => comment.id))
+					setDiffComments(current => current.filter(comment => !submitted.has(comment.id)))
 				}
 				requestAnimationFrame(() => {
 					scrollRef.current?.scrollToBottom("smooth")
 				})
 			} catch (err) {
+				if (submission.kind === "goal") toast.error("Could not save the goal", { description: String(err) })
 				log.error("handleSend failed", { sessionId: agent.sessionId }, err)
 				throw err // PromptInput retains the text and attachments when submission rejects.
 			} finally {
@@ -2064,10 +2026,10 @@ export function ChatInputSection({
 			flushSelectionPersist,
 			selectedAgent,
 			selectedVariant,
-			clearDraft,
 			activeTrigger,
-			submitTriggeredPrompt,
-			refreshGoalStatus,
+			submitGoal,
+			transitionGoal,
+			changeCollaborationMode,
 			handleSlashCommand,
 			scrollRef,
 			diffComments,
@@ -2076,13 +2038,15 @@ export function ChatInputSection({
 		],
 	)
 
-	const queuePlaceholder = isWorking
+	const queuePlaceholder = recoveryState?.recovery
+		? "Add instructions to the paused turn…"
+		: isWorking
 		? queueItems.length > 0
 			? "Add to queue…"
 			: "Queue a follow-up…"
 		: "What would you like to do?"
 
-	const canSend = isConnected && !sending && !recoveryState?.recovery && !recoveryState?.pending
+	const canSend = isConnected && !sending && !recoveryState?.pending
 
 	const handleStop = useCallback(() => {
 		if (onStop && isWorking) {
@@ -2145,20 +2109,23 @@ export function ChatInputSection({
 			// which races with React's asynchronous state batching and sometimes reads
 			// stale text (e.g. "/un" instead of "/undo").
 			if (command.startsWith("/")) {
+				const input = ctrl?.getText()
 				handleSlashCommand(command).then((handled) => {
+					if (ctrl !== slashCommandRef.current || ctrl?.getText() !== input) return
 					if (handled) {
-						if (ctrl) ctrl.setText("")
-						clearDraft()
+						if (command.trim() !== "/side") ctrl?.setText("")
 					} else if (ctrl) {
 						// Not a recognized command — leave it in the input for the user
 						ctrl.setText(command)
 					}
+				}).catch(() => {
+					// The command reported its failure. Keep the draft available for retry.
 				})
 			} else if (ctrl) {
 				ctrl.setText(command)
 			}
 		},
-		[handleSlashClose, handleSlashCommand, clearDraft],
+		[handleSlashClose, handleSlashCommand],
 	)
 
 	const handleMentionSelect = useCallback(
@@ -2253,7 +2220,7 @@ export function ChatInputSection({
 						<div className="mb-2 flex items-center gap-2 rounded-lg border border-amber-400/30 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-400">
 							<Undo2Icon className="size-3.5 shrink-0" />
 							<span className="flex-1">
-								Session reverted — type to continue from here, or redo to restore
+								Conversation forked before the last turn. Files are unchanged. Redo returns to the original.
 							</span>
 							{canRedo && onRedo && (
 								<button
@@ -2268,153 +2235,165 @@ export function ChatInputSection({
 						</div>
 					)}
 
-					{effectiveQuestion ? (
-						<ChatQuestionFlow
-							questions={[effectiveQuestion.request]}
-							isFromSubAgent={effectiveQuestion.sessionId !== agent.sessionId}
-							onReply={handleReplyQuestion}
-							onReject={handleRejectQuestion}
-							disabled={!isConnected}
-						/>
-					) : effectivePermission ? (
-						<ChatPermissionFlow
-							agent={agent}
-							permission={effectivePermission.request}
-							onApprove={handleApprovePermission}
-							onDeny={handleDenyPermission}
-							disabled={!isConnected}
-							isFromSubAgent={effectivePermission.sessionId !== agent.sessionId}
-						/>
-					) : (
-						/* Input card — PromptInputProvider wraps everything,
-					   popovers positioned relative to the card wrapper,
-					   textarea as a direct child of InputGroup inside PromptInput */
-						<PromptInputProvider key={agent.sessionId} initialInput={draft}>
-							<DraftSync setDraft={setDraft} />
-							<SlashCommandBridge controllerRef={slashCommandRef} />
-							<TriggerDetector
-								onSlashChange={handleSlashTriggerChange}
-								onMentionChange={handleMentionTriggerChange}
+					{/* Keep the draft and attachments mounted during questions and approvals. */}
+					<PromptInputProvider key={agent.sessionId} initialInput={draft}>
+						<DraftSync setDraft={setDraft} clearDraft={clearDraft} />
+						{effectiveQuestion ? (
+							<ChatQuestionFlow
+								questions={[effectiveQuestion.request]}
+								isFromSubAgent={effectiveQuestion.sessionId !== agent.sessionId}
+								onReply={handleReplyQuestion}
+								onReject={handleRejectQuestion}
+								disabled={!isConnected}
 							/>
-							<MentionReconciler mentions={mentions} onReconcile={setMentions} />
-							{/* Relative wrapper for absolutely-positioned popovers */}
-							<div className="relative">
-								{/* Popovers render above the card via bottom-full */}
-							<SlashCommandPopover
-								ref={slashPopoverRef}
-								query={slashQuery}
-								open={slashOpen}
-								enabled={isConnected}
-								onSelect={handleSlashSelect}
-								onClose={handleSlashClose}
+						) : effectivePermission ? (
+							<ChatPermissionFlow
+								agent={agent}
+								permission={effectivePermission.request}
+								onApprove={handleApprovePermission}
+								onDeny={handleDenyPermission}
+								disabled={!isConnected}
+								isFromSubAgent={effectivePermission.sessionId !== agent.sessionId}
 							/>
-								<MentionPopover
-									ref={mentionPopoverRef}
-									query={mentionQuery}
-									open={mentionOpen}
-									directory={agent.directory}
-									agents={devoAgents ?? []}
-									onSelect={handleMentionSelect}
-									onClose={handleMentionClose}
+						) : (
+							<>
+								<SlashCommandBridge controllerRef={slashCommandRef} />
+								<TriggerDetector
+									onSlashChange={handleSlashTriggerChange}
+									onMentionChange={handleMentionTriggerChange}
 								/>
-								<PromptInput
-									className="devo-composer bg-background/95 shadow-[0_8px_32px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.28)]"
-									accept="image/png,image/jpeg,image/gif,image/webp,application/pdf"
-									multiple
-									maxFileSize={10 * 1024 * 1024}
-									onSubmit={(message) => {
-										if (message.text.trim() && canSend)
-											handleSend(message.text, message.files.length > 0 ? message.files : undefined)
-									}}
-								>
-									{recoveryState && <TurnRecoveryPanel state={recoveryState} />}
-                                    <ComposerStatusStack
-										goal={activeGoal}
-										goalAction={goalAction}
-										queueItems={queueItems}
-										draggingQueueItemId={draggingQueueItemId}
-										onEditGoal={handleEditGoal}
-										onPauseGoal={handlePauseGoal}
-										onResumeGoal={handleResumeGoal}
-										onClearGoal={handleClearGoal}
-										onRetryQueueItem={retryQueueItem}
-										onSteerQueueItem={steerQueueItem}
-										onEditQueueItem={handleEditQueueItem}
-										onRemoveQueueItem={removeQueueItem}
-										onReorderQueueItem={reorderQueueItem}
-										onQueueDragStart={setDraggingQueueItemId}
-										onQueueDragEnd={() => setDraggingQueueItemId(null)}
+								<MentionReconciler mentions={mentions} onReconcile={setMentions} />
+								{/* Relative wrapper for absolutely-positioned popovers */}
+								<div className="relative">
+									{/* Popovers render above the card via bottom-full */}
+									<SlashCommandPopover
+										session="existing"
+										ref={slashPopoverRef}
+										query={slashQuery}
+										open={slashOpen}
+										enabled={isConnected}
+										onSelect={handleSlashSelect}
+										onClose={handleSlashClose}
 									/>
-									{/* Mention chips above the textarea */}
-									<ContextItems mentions={mentions} onRemove={handleMentionRemove} />
-									{/* Diff comment chips above the textarea */}
-									{diffComments.length > 0 && (
-										<DiffCommentChips
-											comments={diffComments}
-											onRemove={(id) => setDiffComments((prev) => prev.filter((c) => c.id !== id))}
-										/>
-									)}
-									<PromptAttachmentPreview
-										supportsImages={modelCapabilities?.image}
-										supportsPdf={modelCapabilities?.pdf}
+									<MentionPopover
+										ref={mentionPopoverRef}
+										query={mentionQuery}
+										open={mentionOpen}
+										directory={agent.directory}
+										agents={devoAgents ?? []}
+										onSelect={handleMentionSelect}
+										onClose={handleMentionClose}
 									/>
-									<PromptInputTextarea
-										data-prompt-input
-										onKeyDown={handleTextareaKeyDown}
-										disabled={!isConnected}
-										placeholder={queuePlaceholder}
-									/>
-
-									{/* Toolbar inside the card — agent + model + variant selectors + submit */}
-									<PromptInputFooter className="flex-wrap">
-										<PromptInputTools>
-											<AttachButton disabled={!isConnected} />
-											{PERMISSION_PICKER_ENABLED && (
-												<ComposerPermissionPicker
-													value={permissionProfile}
-													onChange={handlePermissionProfileChange}
-													disabled={!isConnected}
-												/>
-											)}
-											{collaborationMode === "plan" && (
-												<ComposerModeChip
-													variant="plan"
-													disabled={!isConnected}
-													onRemove={() => changeCollaborationMode("build")}
-												/>
-											)}
-											{activeTrigger === "goal" && (
-												<ComposerModeChip
-													variant="goal"
-													disabled={!isConnected}
-													onRemove={() => setActiveTrigger(null)}
-												/>
-											)}
-										</PromptInputTools>
-										<div className="ml-auto flex min-w-0 items-center gap-0.5">
-											<PromptToolbar
-												directory={agent.directory}
-												agents={devoAgents ?? []}
-												selectedAgent={selectedAgent}
-												defaultAgent={config?.defaultAgent}
-												onSelectAgent={setSelectedAgent}
-												providers={providers ?? null}
-												effectiveModel={effectiveModel}
-												hasModelOverride={!!selectedModel}
-												onSelectModel={handleModelSelect}
-												modelPickerOpen={modelPickerOpen}
-												onModelPickerOpenChange={setModelPickerOpen}
-												selectedVariant={selectedVariant}
-												onSelectVariant={handleVariantSelect}
-												disabled={!isConnected}
+									<PromptInput
+										className="devo-composer bg-background/95 shadow-[0_8px_32px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.28)]"
+										accept="image/png,image/jpeg,image/gif,image/webp,application/pdf"
+										multiple
+										maxFileSize={10 * 1024 * 1024}
+										onSubmit={async (message) => {
+											if (!message.text.trim() || !canSend) throw new Error("Composer is not ready")
+											await handleSend(message.text, message.files.length > 0 ? message.files : undefined)
+										}}
+									>
+										{recoveryState && (
+											<TurnRecoveryPanel
+												state={recoveryState}
+												pendingAgentMessages={queueItems.filter(item => item.origin?.source === "agent").length}
+												connected={isConnected}
 											/>
-											<ComposerSubmitControls isWorking={isWorking} isConnected={isConnected} canSend={canSend} onStop={handleStop} />
-										</div>
-									</PromptInputFooter>
-								</PromptInput>
-							</div>
-						</PromptInputProvider>
-					)}
+										)}
+										<ComposerStatusStack
+											goal={activeGoal}
+											goalAction={goalAction}
+											queueItems={queueItems}
+											draggingQueueItemId={draggingQueueItemId}
+											onEditGoal={handleEditGoal}
+											onPauseGoal={() => void transitionGoal("pause")}
+											onResumeGoal={() => void transitionGoal("resume")}
+											onClearGoal={() => void transitionGoal("clear")}
+											onRetryQueueItem={retryQueueItem}
+											onSteerQueueItem={steerQueueItem}
+											onEditQueueItem={handleEditQueueItem}
+											onRemoveQueueItem={removeQueueItem}
+											onReorderQueueItem={reorderQueueItem}
+											onQueueDragStart={setDraggingQueueItemId}
+											onQueueDragEnd={() => setDraggingQueueItemId(null)}
+										/>
+										<ComposerFollowUp
+											sessionId={agent.sessionId}
+											available={canSend && !isWorking && !isReverted && !recoveryState?.recovery &&
+												!activeTrigger && !activeGoal && !queueItems.length && !mentions.length && !diffComments.length}
+										/>
+										{/* Mention chips above the textarea */}
+										<ContextItems mentions={mentions} onRemove={handleMentionRemove} />
+										{/* Diff comment chips above the textarea */}
+										{diffComments.length > 0 && (
+											<DiffCommentChips
+												comments={diffComments}
+												onRemove={(id) => setDiffComments((prev) => prev.filter((c) => c.id !== id))}
+											/>
+										)}
+										<PromptAttachmentPreview
+											supportsImages={modelCapabilities?.image}
+											supportsPdf={modelCapabilities?.pdf}
+										/>
+										<PromptInputTextarea
+											data-prompt-input
+											onKeyDown={handleTextareaKeyDown}
+											disabled={!isConnected}
+											placeholder={queuePlaceholder}
+										/>
+
+										{/* Toolbar inside the card — agent + model + variant selectors + submit */}
+										<PromptInputFooter className="flex-wrap">
+											<PromptInputTools>
+												<AttachButton disabled={!isConnected} />
+												{PERMISSION_PICKER_ENABLED && (
+													<ComposerPermissionPicker
+														value={permissionProfile}
+														onChange={handlePermissionProfileChange}
+														disabled={!isConnected}
+													/>
+												)}
+												{collaborationMode === "plan" && (
+													<ComposerModeChip
+														variant="plan"
+														disabled={!isConnected}
+														onRemove={() => changeCollaborationMode("build")}
+													/>
+												)}
+												{activeTrigger?.kind === "goal" && (
+													<ComposerModeChip
+														variant="goal"
+														disabled={!isConnected}
+														onRemove={() => setActiveTrigger(null)}
+													/>
+												)}
+											</PromptInputTools>
+											<div className="ml-auto flex min-w-0 items-center gap-0.5">
+												<PromptToolbar
+													directory={agent.directory}
+													agents={devoAgents ?? []}
+													selectedAgent={selectedAgent}
+													defaultAgent={config?.defaultAgent}
+													onSelectAgent={setSelectedAgent}
+													providers={providers ?? null}
+													effectiveModel={effectiveModel}
+													hasModelOverride={!!selectedModel}
+													onSelectModel={handleModelSelect}
+													modelPickerOpen={modelPickerOpen}
+													onModelPickerOpenChange={setModelPickerOpen}
+													selectedVariant={selectedVariant}
+													onSelectVariant={handleVariantSelect}
+													disabled={!isConnected}
+												/>
+												<ComposerSubmitControls isWorking={isWorking} isConnected={isConnected} canSend={canSend} isRecovering={Boolean(recoveryState?.recovery)} onStop={handleStop} />
+											</div>
+										</PromptInputFooter>
+									</PromptInput>
+								</div>
+							</>
+						)}
+					</PromptInputProvider>
 
 				</div>
 			</div>

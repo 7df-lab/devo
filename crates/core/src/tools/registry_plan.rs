@@ -484,6 +484,46 @@ fn write_stdin_schema() -> JsonSchema {
     )
 }
 
+pub(crate) fn register_web_tools(plan: &mut ToolRegistryPlan, config: &ToolPlanConfig) {
+    if config.web_fetch {
+        plan.push(
+            ToolSpec {
+                name: "webfetch".to_string(),
+                description: WEBFETCH_DESCRIPTION.to_string(),
+                input_schema: webfetch_schema(),
+                output_mode: ToolOutputMode::Mixed,
+                execution_mode: ToolExecutionMode::ReadOnly,
+                capability_tags: vec![ToolCapabilityTag::NetworkAccess],
+                supports_parallel: true,
+                preparation_feedback: ToolPreparationFeedback::None,
+                display_name: None,
+                supports_cancellation: None,
+                supports_streaming: None,
+            },
+            ToolHandlerKind::WebFetch,
+        );
+    }
+
+    if config.web_search {
+        plan.push(
+            ToolSpec {
+                name: "web_search".to_string(),
+                description: web_search_prompt(),
+                input_schema: websearch_schema(),
+                output_mode: ToolOutputMode::Text,
+                execution_mode: ToolExecutionMode::ReadOnly,
+                capability_tags: vec![ToolCapabilityTag::NetworkAccess],
+                supports_parallel: true,
+                preparation_feedback: ToolPreparationFeedback::None,
+                display_name: None,
+                supports_cancellation: None,
+                supports_streaming: None,
+            },
+            ToolHandlerKind::WebSearch,
+        );
+    }
+}
+
 pub fn build_tool_registry_plan(config: &ToolPlanConfig) -> ToolRegistryPlan {
     config.validate();
 
@@ -558,43 +598,7 @@ pub fn build_tool_registry_plan(config: &ToolPlanConfig) -> ToolRegistryPlan {
         ToolHandlerKind::Question,
     );
 
-    if config.web_fetch {
-        plan.push(
-            ToolSpec {
-                name: "webfetch".to_string(),
-                description: WEBFETCH_DESCRIPTION.to_string(),
-                input_schema: webfetch_schema(),
-                output_mode: ToolOutputMode::Mixed,
-                execution_mode: ToolExecutionMode::ReadOnly,
-                capability_tags: vec![ToolCapabilityTag::NetworkAccess],
-                supports_parallel: true,
-                preparation_feedback: ToolPreparationFeedback::None,
-                display_name: None,
-                supports_cancellation: None,
-                supports_streaming: None,
-            },
-            ToolHandlerKind::WebFetch,
-        );
-    }
-
-    if config.web_search {
-        plan.push(
-            ToolSpec {
-                name: "web_search".to_string(),
-                description: web_search_prompt(),
-                input_schema: websearch_schema(),
-                output_mode: ToolOutputMode::Text,
-                execution_mode: ToolExecutionMode::ReadOnly,
-                capability_tags: vec![ToolCapabilityTag::NetworkAccess],
-                supports_parallel: true,
-                preparation_feedback: ToolPreparationFeedback::None,
-                display_name: None,
-                supports_cancellation: None,
-                supports_streaming: None,
-            },
-            ToolHandlerKind::WebSearch,
-        );
-    }
+    register_web_tools(&mut plan, config);
 
     plan.push(
         ToolSpec {
@@ -1014,6 +1018,8 @@ mod tests {
     fn rlm_surface_selects_rlm_root_plan() {
         let config = ToolPlanConfig {
             execution_surface: devo_kernel::ExecutionSurface::Rlm,
+            web_fetch: true,
+            web_search: true,
             ..ToolPlanConfig::default()
         };
         let plan = build_tool_registry_plan(&config);

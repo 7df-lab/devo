@@ -147,7 +147,7 @@ test("server revisions prevent late live events from resurrecting consumed input
   } finally { await conn.dispose(); }
 });
 
-test("held queue rows render the partial-execution warning and explicit recovery route", async () => {
+test("held queue rows explain review and the explicit recovery route", async () => {
   const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
   const { Container } = await import("../lib/tui/src/tui.js");
   const { initTheme } = await import("@earendil-works/pi-coding-agent/theme");
@@ -167,9 +167,9 @@ test("held queue rows render the partial-execution warning and explicit recovery
   mode.updatePendingMessagesDisplay();
   const output = mode.queuedMessagesContainer.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
   assert.match(output, /Held · review required/);
-  assert.match(output, /Held input held-id may already have partially executed/);
+  assert.match(output, /Held input held-id requires review/);
   assert.match(output, /session\/queue\/retry/);
-  assert.match(output, /no automatic retry/);
+  assert.match(output, /is explicit and remains subject to turn limits/);
 });
 
 test("queue previews summarize bursts and adapt to resize without changing the queue", async () => {
@@ -186,7 +186,7 @@ test("queue previews summarize bursts and adapt to resize without changing the q
   });
   const render = (width: number) => preview.render(width).map(line => line.replace(/\x1b\[[0-9;]*m/g, "").trim());
   assert.deepEqual(render(62), [
-    "1. Steering: output-0", "2. Steering: output-1", "Held input may have partially run · no auto retry",
+    "1. Steering: output-0", "2. Steering: output-1", "Held input · review before retry",
     "╰─ +6 more · Alt+Up to browse",
   ]);
   rows = 9;

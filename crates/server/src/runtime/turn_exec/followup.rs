@@ -3,6 +3,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use devo_protocol::native::ids::SessionId;
 
+use super::super::handlers::queue_steer::{inbox_head_index, requires_queue_review};
 use super::super::*;
 use super::types::{ExecuteTurnRequest, QueuedTurnInput};
 
@@ -15,6 +16,8 @@ pub(in crate::runtime) enum QueueDrainPolicy {
     /// Pop only when no turn is active, so a race-recovery kick can never
     /// double-admit a turn.
     OnlyWhenIdle,
+    /// Only the successful SubagentStart hook may launch the initial assignment.
+    InitialAssignment(devo_protocol::QueueItemId),
 }
 
 impl ServerRuntime {
@@ -39,11 +42,13 @@ impl ServerRuntime {
             return;
         };
         if reservation.active_turn.is_some()
-            || reservation
-                .pending_turn_queue
-                .lock()
-                .expect("pending turn queue mutex should not be poisoned")
-                .is_empty()
+            || inbox_head_index(
+                &reservation
+                    .pending_turn_queue
+                    .lock()
+                    .expect("pending queue mutex poisoned"),
+            )
+            .is_none()
         {
             return;
         }
@@ -59,7 +64,7 @@ impl ServerRuntime {
         self.drain_queue_if_idle(session_id).await;
     }
 
-    async fn spawn_next_turn_from_queue_with_policy(
+    pub(in crate::runtime) async fn spawn_next_turn_from_queue_with_policy(
         self: &Arc<Self>,
         session_id: SessionId,
         policy: QueueDrainPolicy,
@@ -71,7 +76,7 @@ impl ServerRuntime {
         // A newer turn (for example a message-edit replacement) may have won
         // admission since the old turn released its runtime handles. Never
         // drain or overwrite that execution, even for an Always-policy kick.
-        if self.runtime_active_turn_id(session_id).await.is_some() {
+        if self.queue_drain_blocked(session_id).await {
             return false;
         }
         let (queued, turn, turn_config) = loop {
@@ -84,14 +89,7 @@ impl ServerRuntime {
                 Ok(None) => {}
                 Err(()) => return false,
             }
-            let Some(queued) = self
-                .pop_next_queued_turn_input(
-                    session_id,
-                    /*require_idle_session*/
-                    matches!(policy, QueueDrainPolicy::OnlyWhenIdle),
-                )
-                .await
-            else {
+            let Some(queued) = self.pop_next_queued_turn_input(session_id, policy).await else {
                 return false;
             };
             if let Some((turn, config)) = self.prepare_queued_turn_start(session_id, &queued).await
@@ -99,6 +97,9 @@ impl ServerRuntime {
                 break (queued, turn, config);
             }
             // A known invalid binding is rejected before any execution; continue.
+            if matches!(policy, QueueDrainPolicy::InitialAssignment(_)) {
+                return false;
+            }
         };
         if let Some((parent_session_id, parent_turn_id)) = queued.subagent_usage_owner {
             self.register_subagent_usage_owner(parent_session_id, session_id, parent_turn_id)
@@ -186,7 +187,7 @@ impl ServerRuntime {
         let state_change_guard = session_handle.lock_state_change().await;
         // Post-turn scheduling is spawned after cleanup, not atomically with
         // it. Another turn can already own admission by the time we get here.
-        if self.runtime_active_turn_id(session_id).await.is_some() {
+        if self.queue_drain_blocked(session_id).await {
             return false;
         }
         let queue_len_before = session_handle
@@ -205,7 +206,7 @@ impl ServerRuntime {
                 Err(()) => return false,
             }
             let Some(queued) = self
-                .pop_next_queued_turn_input(session_id, /*require_idle_session*/ false)
+                .pop_next_queued_turn_input(session_id, QueueDrainPolicy::Always)
                 .await
             else {
                 if queue_len_before > 0 {
@@ -291,14 +292,43 @@ impl ServerRuntime {
         true
     }
 
+    /// Check while holding the session's admission gate. A scheduler may have
+    /// been spawned by an earlier turn before a later turn became recoverable.
+    async fn queue_drain_blocked(&self, session_id: SessionId) -> bool {
+        if self.runtime_active_turn_id(session_id).await.is_some() {
+            return true;
+        }
+        match self.turn_recovery(session_id).await {
+            Ok(recovery) => recovery.is_some(),
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "queue drain could not check turn recovery");
+                true
+            }
+        }
+    }
+
     async fn pop_next_queued_turn_input(
         self: &Arc<Self>,
         session_id: SessionId,
-        require_idle_session: bool,
+        policy: QueueDrainPolicy,
     ) -> Option<QueuedTurnInput> {
         let session_handle = self.sessions.lock().await.get(&session_id).cloned()?;
         let reservation = session_handle.turn_reservation_snapshot().await?;
+        let require_idle_session = !matches!(policy, QueueDrainPolicy::Always);
         if require_idle_session && reservation.active_turn.is_some() {
+            return None;
+        }
+        if let Some(parent) = reservation.parent_session_id
+            && let Some(agent) = self
+                .agent_registries
+                .lock()
+                .await
+                .get(&parent)
+                .and_then(|registry| registry.get(&session_id))
+            && (agent.close_requested
+                || (agent.status == SubagentStatus::Spawning)
+                    != matches!(policy, QueueDrainPolicy::InitialAssignment(_)))
+        {
             return None;
         }
         let claimed_turn_id = TurnId::new();
@@ -307,8 +337,13 @@ impl ServerRuntime {
                 .pending_turn_queue
                 .lock()
                 .expect("pending queue mutex poisoned");
-            let item = queue.front()?.clone();
-            if crate::runtime::handlers::queue_steer::requires_queue_review(&item) {
+            let item = queue[inbox_head_index(&queue)?].clone();
+            if let QueueDrainPolicy::InitialAssignment(id) = policy
+                && item.id != id
+            {
+                return None;
+            }
+            if requires_queue_review(&item) {
                 return None;
             }
             if !reservation.ephemeral {

@@ -17,9 +17,9 @@ use super::turn::Turn;
 
 // ── turn/start ──
 
-/// Precondition: the session is idle; otherwise `TURN_ALREADY_ACTIVE`. What
-/// "send while busy" means (queue vs. steer) is a client-side choice, not a
-/// server policy.
+/// Starts a new turn when the session is idle and has no queued input or saved
+/// recovery. Admit follow-ups through `session/queue/push` or continue a saved
+/// turn through `turn/resume`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
@@ -118,6 +118,9 @@ pub struct TurnResumeParams {
     pub expected_turn_id: TurnId,
     pub recovery_revision: u64,
     pub idempotency_key: String,
+    /// Optional user direction to apply before the first resumed model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Vec<UserInput>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

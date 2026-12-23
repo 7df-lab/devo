@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron"
+import type { CustomizationAPI } from "../shared/customizations"
 
 /**
  * Preload bridge — exposes a typed API from the main process to the renderer.
@@ -231,6 +232,14 @@ contextBridge.exposeInMainWorld("devo", {
 
 	/** Opens a native folder picker dialog. Returns the selected path, or null if cancelled. */
 	pickDirectory: () => ipcRenderer.invoke("dialog:open-directory"),
+
+	customize: {
+		list: (kind) => ipcRenderer.invoke("customize:list", kind),
+		createPreset: (draft) => ipcRenderer.invoke("customize:preset", draft),
+		installPlugin: () => ipcRenderer.invoke("customize:plugin"),
+		addHook: (draft) => ipcRenderer.invoke("customize:hook", draft),
+		remove: (kind, id) => ipcRenderer.invoke("customize:remove", kind, id),
+	} satisfies CustomizationAPI,
 
 	rules: {
 		list: (directories: string[]) => ipcRenderer.invoke("rules:list", directories),

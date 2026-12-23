@@ -88,6 +88,7 @@ export function projectNativeSession(
 		: existing?.settings
 	const session: Session = {
 		id,
+		archived: typeof info.archived === "boolean" ? info.archived : existing?.archived ?? false,
 		title: typeof info.title === "string" ? info.title : existing?.title,
 		titleState: titleState ?? existing?.titleState ?? "Unset",
 		parentId: typeof parent?.sessionId === "string" ? parent.sessionId : existing?.parentId,

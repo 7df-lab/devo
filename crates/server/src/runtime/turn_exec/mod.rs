@@ -8,6 +8,7 @@ mod item_stream;
 pub(crate) mod journal;
 mod query;
 mod recovery;
+mod recovery_input;
 mod recovery_notifications;
 mod tool_display;
 mod tool_results;
@@ -22,7 +23,9 @@ pub(crate) use event_stream::{
     QUERY_EVENT_CHANNEL_CAPACITY, TurnStreamEvent, spawn_turn_event_stream,
 };
 pub(crate) use finalize::FinalizeTurnParams;
+pub(super) use followup::QueueDrainPolicy;
 pub(crate) use query::TurnModelQueryParams;
+pub(super) use recovery::RecoveryAdmission;
 pub(crate) use types::ExecuteTurnRequest;
 
 use std::sync::Arc;

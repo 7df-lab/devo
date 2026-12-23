@@ -6,6 +6,31 @@ import {
 import { persistNewChatLaunchSettings } from "./new-chat-settings"
 
 describe("new-chat launch settings", () => {
+	test("applies session settings before a Native goal starts its own continuation", async () => {
+		const calls: unknown[] = []
+		const sessionId = "launch-goal"
+		const client = {
+			session: { updateSettings: async (input: unknown) => calls.push(input) },
+			goal: { set: async (input: unknown) => calls.push(input) },
+		}
+		await persistNewChatLaunchSettings(client, {
+			sessionId, mode: "plan", goal: { objective: "publish", modelID: "chosen", reasoningEffort: "high" },
+		})
+		expect(calls).toEqual([
+			{ sessionId, mode: "plan", modelID: "chosen", reasoningEffort: "high" },
+			{ sessionId, objective: "publish" },
+		])
+	})
+
+	test("a failed settings write cannot start a goal with different settings", async () => {
+		const set = mock(async () => {})
+		await expect(persistNewChatLaunchSettings({
+			session: { updateSettings: async () => { throw new Error("unavailable") } },
+			goal: { set },
+		}, { sessionId: "blocked", mode: "build", goal: { objective: "publish" } })).rejects.toThrow("unavailable")
+		expect(set).not.toHaveBeenCalled()
+	})
+
 	for (const mode of ["build", "plan"] as const) {
 		test(`inherits project permissions in ${mode} mode without writing or stashing a fallback`, async () => {
 			const sessionId = `inherited-${mode}`

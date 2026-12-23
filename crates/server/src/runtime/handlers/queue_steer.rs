@@ -1,5 +1,6 @@
 //! Identity-based queue transfer. Admission is single-use, not exactly-once
 //! execution: a crash can leave uncertain input held for explicit review.
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use devo_core::PendingInputItem;
@@ -17,6 +18,22 @@ pub(crate) fn requires_queue_review(item: &PendingInputItem) -> bool {
         .and_then(|m| m.get("queueSteerRecoveryRequired"))
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+/// Background deliveries parked by an explicit stop await review alongside the
+/// runnable FIFO. They cannot run on their own or block new user input.
+pub(in crate::runtime) fn is_parked_host_input(item: &PendingInputItem) -> bool {
+    requires_queue_review(item)
+        && item.host_message_origin().is_some()
+        && item.metadata.as_ref().is_some_and(|metadata| {
+            metadata.get("ownerInterrupted") == Some(&Value::Bool(true))
+                && metadata.get("goalContinuation").is_none()
+                && metadata.get("maxTurnsReached") != Some(&Value::Bool(true))
+        })
+}
+
+pub(in crate::runtime) fn inbox_head_index(queue: &VecDeque<PendingInputItem>) -> Option<usize> {
+    queue.iter().position(|item| !is_parked_host_input(item))
 }
 
 pub(crate) fn hold_for_review(item: &mut PendingInputItem) {
@@ -124,11 +141,15 @@ impl ServerRuntime {
             let mut replacement = queue[index].clone();
             replacement.id = devo_core::QueueItemId::new();
             let metadata = replacement.metadata.get_or_insert_with(|| json!({}));
-            metadata
+            let metadata = metadata
                 .as_object_mut()
-                .expect("held metadata is an object")
-                .remove("queueSteerRecoveryRequired");
-            metadata["clientUserMessageId"] = json!(format!("queue-retry:{}", replacement.id));
+                .expect("held metadata is an object");
+            metadata.remove("queueSteerRecoveryRequired");
+            metadata.remove("ownerInterrupted");
+            metadata.insert(
+                "clientUserMessageId".into(),
+                json!(format!("queue-retry:{}", replacement.id)),
+            );
             if !reservation.ephemeral {
                 // A failed receipt read can conservatively hold an ordinary
                 // Turn only in memory. Persist that review barrier once storage

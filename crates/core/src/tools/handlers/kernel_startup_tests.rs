@@ -2,6 +2,31 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn inspecting_workspace_modules_leaves_no_import_cache() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    std::fs::write(workspace.path().join("local_palette.py"), "shade = 17\n").expect("module");
+    let kernel = ensure_kernel(
+        &None,
+        workspace.path(),
+        /*session_dir*/ None,
+        devo_protocol::CollaborationMode::Build,
+    )
+    .await
+    .expect("start kernel");
+    let result = kernel
+        .execute("import local_palette\nprint(local_palette.shade)")
+        .await
+        .expect("import workspace module");
+    kernel.shutdown().await.expect("shutdown");
+    assert_eq!((result.status.as_str(), result.stdout.trim()), ("ok", "17"));
+    let entries: Vec<_> = std::fs::read_dir(workspace.path())
+        .expect("workspace contents")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("local_palette.py")]);
+}
+
+#[tokio::test]
 async fn session_kernel_uses_owned_temp_and_reuses_namespace() {
     let workspace = tempfile::tempdir().expect("workspace");
     let artifacts = tempfile::tempdir().expect("artifacts");

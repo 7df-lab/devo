@@ -80,19 +80,16 @@ impl ServerRuntime {
         self: &Arc<Self>,
         parent: SessionId,
     ) -> Result<(), String> {
-        let rows = self
+        let children = self
             .deps
             .db
-            .list_sessions()
+            .direct_agent_ids(parent)
             .map_err(|error| error.to_string())?;
-        for row in rows
-            .into_iter()
-            .filter(|row| row.parent_session_id == Some(parent) && row.agent_path.is_some())
-        {
-            if self.session(row.session_id).await.is_none() {
-                self.get_or_load_parent_session(row.session_id)
+        for child in children {
+            if self.session(child).await.is_none() {
+                self.get_or_load_parent_session(child)
                     .await
-                    .map_err(|error| format!("restore child {}: {error}", row.session_id))?;
+                    .map_err(|error| format!("restore child {child}: {error}"))?;
             }
         }
         Ok(())

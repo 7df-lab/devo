@@ -98,7 +98,7 @@ test("child results are visible only while queued, not again on delivery", async
     push(conn, "item/completed", { item: completion });
     push(conn, "queue/updated", { sessionId: "root", queue: [] });
     assert.deepEqual(events, [
-      { type: "session_action_update", actions: { queuedCount: 1, steering: [`${resultPrefix}\nMore detail`], followUps: [], ordered: [
+      { type: "session_action_update", actions: { queuedCount: 1, pendingAgentMessages: 1, steering: [`${resultPrefix}\nMore detail`], followUps: [], ordered: [
         { id: "result-queue", text: `${resultPrefix}\nMore detail`, preview: resultPrefix, delivery: "steer", blocked: false, editable: false },
       ] } },
       { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [], ordered: [] } },

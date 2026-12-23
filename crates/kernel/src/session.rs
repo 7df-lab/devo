@@ -168,7 +168,7 @@ pub struct KernelSessionConfig {
 }
 
 impl KernelSessionConfig {
-    /// Resolve the bundled interpreter or, for a source build, a compatible Python on PATH.
+    /// Resolve the bundled interpreter, checkout-managed environment, or source PATH Python.
     /// Packaged sessions use the bundled site dir and disable the user site.
     pub fn for_runtime() -> Result<Self, SpawnError> {
         use devo_util_paths::runtime::{RuntimeBundle, find_source_python};
@@ -181,11 +181,25 @@ impl KernelSessionConfig {
                     vec![("PYTHONNOUSERSITE".to_string(), "1".to_string())],
                 )
             } else {
-                let python = find_source_python(std::env::var_os("PATH").as_deref())
-                    .ok_or(SpawnError::SourcePythonUnavailable)?;
-                let source = std::env::var_os("DEVO_RLM_RUNTIME_SRC")
+                let override_source = std::env::var_os("DEVO_RLM_RUNTIME_SRC")
                     .map(PathBuf::from)
-                    .filter(|path| path.join("rlm").is_dir())
+                    .filter(|path| path.join("rlm").is_dir());
+                // Source builds can use the lockfile-managed interpreter from
+                // this checkout. Never auto-select a venv from the user's cwd.
+                let managed = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("rlm-runtime/.venv")
+                    .join(if cfg!(windows) {
+                        "Scripts/python.exe"
+                    } else {
+                        "bin/python"
+                    });
+                let python = if override_source.is_none() && managed.is_file() {
+                    managed
+                } else {
+                    find_source_python(std::env::var_os("PATH").as_deref())
+                        .ok_or(SpawnError::SourcePythonUnavailable)?
+                };
+                let source = override_source
                     .or_else(|| default_runtime_pythonpath(Path::new(env!("CARGO_MANIFEST_DIR"))))
                     .or_else(|| default_runtime_pythonpath(Path::new(".")));
                 (python, source.into_iter().collect(), Vec::new())
@@ -1092,15 +1106,18 @@ impl KernelSession {
         }
     }
 
-    /// Immediately stop and reap the kernel child when its session is permanently deleted.
-    /// This discards the REPL namespace and does not wait for running Python code.
-    pub async fn terminate(&self) {
+    /// Immediately stop the kernel child and discard its REPL namespace.
+    /// Returns true only if the operating system confirmed the process exited.
+    pub async fn terminate(&self) -> bool {
         self.lifetime.cancel();
         let mut child = self.child.lock().await;
         if child.try_wait().ok().flatten().is_none() {
             let _ = child.start_kill();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
+            Ok(Ok(_))
+        )
     }
 }
 

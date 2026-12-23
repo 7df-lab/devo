@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ResponseItem;
 
+mod snapshot;
+pub use snapshot::ExecutionReplaySnapshot;
+
 /// Local accounting/journal failure after a model call. Retrying the remote
 /// provider cannot repair local storage and may duplicate a successful call.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +27,8 @@ pub enum ExecutionRecord {
     },
     Recovery {
         state: RecoveryState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<RecoveryInput>,
     },
     IntentBatch {
         calls: Vec<ResponseItem>,
@@ -105,6 +110,17 @@ pub struct RecoveryState {
     pub idempotency_key: Option<String>,
 }
 
+/// User direction durably accepted with a recovery revision. The next prompt
+/// checkpoint acknowledges that these inputs have been installed in context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryInput {
+    pub item_id: devo_protocol::native::ids::ItemId,
+    pub content: Vec<devo_protocol::native::item::UserInput>,
+    pub prompt_text: String,
+    pub prompt_messages: Vec<String>,
+    pub prompt_images: Vec<devo_protocol::PromptImagePart>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryDisposition {
     Available,
@@ -135,6 +151,7 @@ pub struct ExecutionReplay {
     pub completed: bool,
     pub stop_reason: Option<crate::StopReason>,
     pub recovery: Option<RecoveryState>,
+    pub recovery_inputs: Vec<RecoveryInput>,
     pub items: Vec<ResponseItem>,
     pub has_checkpoint: bool,
     pub turn_input_indices: Vec<usize>,
@@ -176,14 +193,25 @@ impl ExecutionReplay {
                 }
                 return Ok(());
             }
-            ExecutionRecord::Recovery { state } => {
+            ExecutionRecord::Recovery { state, input } => {
                 if let Some(previous) = &self.recovery {
+                    if state == previous {
+                        return Ok(());
+                    }
                     anyhow::ensure!(
-                        state.revision > previous.revision || state == previous,
+                        state.revision > previous.revision,
                         "conflicting recovery revision"
                     );
                 }
                 self.recovery = Some(state.clone());
+                if let Some(input) = input
+                    && !self
+                        .recovery_inputs
+                        .iter()
+                        .any(|entry| entry.item_id == input.item_id)
+                {
+                    self.recovery_inputs.push(input.clone());
+                }
                 return Ok(());
             }
             ExecutionRecord::IntentBatch { calls } => ("call", calls),
@@ -197,6 +225,7 @@ impl ExecutionReplay {
                 self.counters.clone_from(counters);
                 self.items.clone_from(items);
                 self.has_checkpoint = true;
+                self.recovery_inputs.clear();
                 return Ok(());
             }
             ExecutionRecord::LegCheckpoint {
@@ -215,6 +244,7 @@ impl ExecutionReplay {
                 self.items.truncate(*from);
                 self.items.extend(items.iter().cloned());
                 self.has_checkpoint = true;
+                self.recovery_inputs.clear();
                 return Ok(());
             }
         };
@@ -341,15 +371,12 @@ fn is_balanced_json_line(line: &str) -> bool {
 }
 
 fn last_prompt_checkpoint_line(
-    path: &std::path::Path,
+    source: impl std::io::Read,
     turn_id: &devo_protocol::native::ids::TurnId,
 ) -> anyhow::Result<Option<usize>> {
     use std::io::BufRead;
     let mut last = None;
-    for (line_index, line) in std::io::BufReader::new(std::fs::File::open(path)?)
-        .lines()
-        .enumerate()
-    {
+    for (line_index, line) in std::io::BufReader::new(source).lines().enumerate() {
         let line = line?;
         if execution_record_variant_for_turn(&line, turn_id) == Some("promptCheckpoint")
             && is_balanced_json_line(&line)
@@ -369,7 +396,11 @@ pub fn read_execution_replay(
     path: &std::path::Path,
     turn_id: &devo_protocol::native::ids::TurnId,
 ) -> anyhow::Result<ExecutionReplay> {
-    read_execution_replay_scoped(path, turn_id, /*session_id*/ None)
+    read_execution_replay_scoped(
+        ExecutionReplaySnapshot::open(path)?,
+        turn_id,
+        /*session_id*/ None,
+    )
 }
 
 /// Loads acknowledged facts for one turn owned by one logical session.
@@ -382,19 +413,21 @@ pub fn read_execution_replay_for_session(
     turn_id: &devo_protocol::native::ids::TurnId,
     session_id: &devo_protocol::native::ids::SessionId,
 ) -> anyhow::Result<ExecutionReplay> {
-    read_execution_replay_scoped(path, turn_id, Some(*session_id))
+    ExecutionReplaySnapshot::open(path)?.read_for_session(turn_id, session_id)
 }
 
 fn read_execution_replay_scoped(
-    path: &std::path::Path,
+    mut snapshot: ExecutionReplaySnapshot,
     turn_id: &devo_protocol::native::ids::TurnId,
     session_id: Option<devo_protocol::native::ids::SessionId>,
 ) -> anyhow::Result<ExecutionReplay> {
     use crate::{InternalRecord, RolloutLine, RolloutLineReadError, parse_rollout_line};
-    use std::io::BufRead;
-    let last_prompt_checkpoint_line = last_prompt_checkpoint_line(path, turn_id)?;
+    use std::io::{BufRead, Read, Seek};
+    let last_prompt_checkpoint_line =
+        last_prompt_checkpoint_line(snapshot.file.by_ref().take(snapshot.len), turn_id)?;
+    snapshot.file.rewind()?;
     let mut replay = ExecutionReplay::default();
-    let mut lines = std::io::BufReader::new(std::fs::File::open(path)?)
+    let mut lines = std::io::BufReader::new(snapshot.file.take(snapshot.len))
         .lines()
         .enumerate()
         .peekable();
@@ -766,7 +799,8 @@ mod tests {
         text.push('\n');
         std::fs::write(&path, &text).expect("write rollout");
 
-        let last_checkpoint = last_prompt_checkpoint_line(&path, &turn).expect("scan lines");
+        let last_checkpoint =
+            last_prompt_checkpoint_line(text.as_bytes(), &turn).expect("scan lines");
         assert_eq!(last_checkpoint, Some(3));
         assert!(is_superseded_checkpoint_line(
             &serialized[1],

@@ -473,7 +473,7 @@ impl ToolRuntime {
             network_no_proxy: self.context.network_no_proxy.clone(),
             sandbox_profile,
             sandbox_permission_overlay: sandbox_permission_overlay.clone(),
-            kernel: self.context.kernel.clone(),
+            kernel: self.context.active_kernel(),
             python_cell_first_wait_ms: self
                 .context
                 .live_turn_settings
@@ -511,7 +511,7 @@ impl ToolRuntime {
             () = cancel_token.cancelled() => {
                 // Dropping the handle future alone does not stop the Python cell;
                 // interrupt the session kernel so long bash/sleep ends promptly.
-                if let Some(kernel) = self.context.kernel.as_ref() {
+                if let Some(kernel) = self.context.active_kernel() {
                     let _ = kernel.interrupt(None).await;
                 }
                 Err(crate::contracts::ToolCallError::Cancelled)
@@ -528,7 +528,7 @@ impl ToolRuntime {
                         } else {
                             super::host_bash::SandboxRetry::Never
                         };
-                        let kernel_lifetime = self.context.kernel.as_ref().map(|kernel| kernel.lifetime_token());
+                        let kernel_lifetime = self.context.active_kernel().map(|kernel| kernel.lifetime_token());
                         let reply = super::host_bash::start(build_ctx(sandbox_profile.clone()), input.clone(), retry, kernel_lifetime);
                         if reply["status"] == "error" {
                             Err(crate::contracts::ToolCallError::ExecutionFailed(reply["error"].as_str().unwrap_or("host bash start failed").to_string()))
@@ -875,6 +875,16 @@ pub struct ToolRuntimeContext {
     pub python_cell_completion: Option<Arc<dyn devo_tools::PythonCellCompletionHook>>,
     /// Session artifact directory for RLM kernel dill snapshot/restore.
     pub session_dir: Option<PathBuf>,
+}
+
+impl ToolRuntimeContext {
+    /// A headless wait policy may have retired the original kernel.
+    pub fn active_kernel(&self) -> Option<Arc<devo_kernel::KernelSession>> {
+        self.python_cell_watch
+            .as_ref()
+            .and_then(|watch| watch.replacement_kernel())
+            .or_else(|| self.kernel.clone())
+    }
 }
 
 impl Default for ToolRuntimeContext {

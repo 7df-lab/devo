@@ -10,7 +10,7 @@ mod image_input;
 mod message_edit;
 mod message_edit_restore;
 mod native_surface;
-mod queue;
+pub(super) mod queue;
 pub(crate) mod queue_steer;
 pub(super) mod rollback;
 pub(super) mod rollback_plan;

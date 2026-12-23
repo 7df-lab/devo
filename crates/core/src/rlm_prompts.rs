@@ -38,7 +38,14 @@ const USER_PROGRESS_PROMPT: &str = concat!(
     "unchanged status or interrupt short work with unnecessary updates."
 );
 
-pub(crate) const LANGUAGE_PREFERENCE_PROMPT: &str = "Follow the user's requested language; otherwise use the primary natural language of their latest message, including plans and goals. Preserve technical terms, code identifiers, file paths, commands, API names, and quoted text unless the user explicitly asks to translate them. Keep <proposed_plan> and <objective> tags unchanged while writing their content in the chosen language.";
+pub(crate) const LANGUAGE_PREFERENCE_PROMPT: &str = concat!(
+    "For conversation, follow the user's explicit language preference. Otherwise use the ",
+    "primary natural language of their latest message. Apply this to replies and progress ",
+    "updates, including plans and goals. Apply project language conventions to project artifacts. ",
+    "Preserve technical terms, code identifiers, file paths, commands, API names, and quoted text ",
+    "unless the user explicitly asks to translate them. Keep <proposed_plan> and <objective> tags ",
+    "unchanged while writing their content in the chosen language."
+);
 
 const CLEAR_LANGUAGE_PROMPT: &str = concat!(
     "Prefer short sentences, common words, and concrete verbs. State one main ",
@@ -63,6 +70,7 @@ pub const DEFAULT_RLM_EXTRA_IMPORT_LABELS: &[&str] = &[
     "lxml",
     "pydantic",
     "tyro",
+    "mcp",
 ];
 
 /// Options for [`build_rlm_base_prompt`].
@@ -181,6 +189,10 @@ pub fn build_rlm_base_prompt(options: &RlmPromptOptions) -> String {
         parts.push(String::new());
         parts.push(
             "The Python kernel is a trusted orchestration process with user-level OS access, not a sandbox for untrusted code. Plan mode does not OS-confine Python; respect its no-mutation policy. Use host-mediated APIs for shell execution and approval requests. Never use direct Python process or filesystem APIs to bypass a denied host operation."
+                .to_string(),
+        );
+        parts.push(
+            "The initial extension listings can change. Apply later <extension_updates> in order. Use `await mcp.list_servers()` and `await mcp.list_tools(server)` for the live workspace. Discover skills with `await rlm.skill.list_skills()`. To read a skill, use `print(await rlm.skill.instructions(name))`. The result is already a string."
                 .to_string(),
         );
     }
@@ -587,6 +599,8 @@ mod tests {
             RlmPromptOptions::child("/repo", "not persisted", 1, "parent"),
         ] {
             let prompt = build_rlm_base_prompt(&options);
+            assert!(prompt.contains("follow the user's explicit language preference"));
+            assert!(prompt.contains("Apply project language conventions to project artifacts"));
             assert!(prompt.contains("primary natural language of their latest message"));
             assert!(prompt.contains("including plans and goals"));
             assert!(!prompt.contains("technical English by default"));

@@ -98,6 +98,9 @@ export function ModelSelector({
 			: `${effectiveModel.providerID}/${effectiveModel.modelID}`
 		: null
 	const activeModel = models.find((model) => model.value === activeValue)
+	const ambiguousLabel = activeModel && models.some(
+		(model) => model.ready && model.value !== activeValue && model.displayName === activeModel.displayName,
+	)
 	const resolvedVariant = resolveSelectedVariant(
 		variants,
 		selectedVariant,
@@ -163,6 +166,7 @@ export function ModelSelector({
 			) : (
 				<>
 					<ModelPickerList
+						open={open}
 						models={models}
 						activeValue={activeValue}
 						loading={reopening || availability.loading || catalog.loading || modelDirectory.loading}
@@ -170,7 +174,8 @@ export function ModelSelector({
 						error={availability.error || catalog.error || modelDirectory.error}
 						onRetry={() => {
 							if (availability.error) availability.reload()
-							else modelDirectory.refreshCatalog("force")
+							if (catalog.error) catalog.reload()
+							if (modelDirectory.error) modelDirectory.refreshCatalog("force")
 						}}
 						onSelect={choose}
 						refreshing={modelDirectory.refreshing}
@@ -206,12 +211,15 @@ export function ModelSelector({
 						<SearchableListPopoverTrigger
 							disabled={disabled}
 							aria-label="Choose model"
-							title="Choose model · /model"
-							className="flex h-7 items-center gap-1 rounded-md border-none bg-transparent px-2 text-[13px] font-normal shadow-none transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+							aria-description={activeModel?.value}
+							title={
+								activeModel ? `${activeModel.providerName} · ${activeModel.value}` : "Choose model · /model"
+							}
+							className="flex h-7 min-w-0 max-w-full items-center gap-1 rounded-md border-none bg-transparent px-2 text-[13px] font-normal shadow-none transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							{activeModel ? (
 								<ModelSelectorTriggerLabel
-									displayName={activeModel.displayName}
+									displayName={ambiguousLabel ? activeModel.value : activeModel.displayName}
 									variantLabel={variants.length ? getVariantTriggerLabel(resolvedVariant) : null}
 								/>
 							) : (

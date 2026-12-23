@@ -218,5 +218,6 @@ may still be sent.
 
 The one-shot `devo prompt` command starts a temporary kernel for `ipython` and
 shuts it down after the query. Its host bridge supports configured local web
-search/fetch; interactive plan display and user questions are unavailable in
-this one-shot mode.
+search/fetch and validates `await rlm.update_plan(...)` with the registered
+plan handler. Python receives the validated plan for the current invocation.
+There is no persistent plan panel or interactive question dialog in this mode.

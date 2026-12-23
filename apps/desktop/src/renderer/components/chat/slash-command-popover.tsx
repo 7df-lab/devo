@@ -22,6 +22,7 @@ import {
 	SparklesIcon,
 } from "lucide-react"
 import { forwardRef, memo, useCallback, useImperativeHandle, useMemo } from "react"
+import { type ComposerSlashName, requiresExistingSession } from "./composer-slash"
 import {
 	ComposerPopover,
 	ComposerPopoverEmpty,
@@ -36,7 +37,7 @@ import {
 // ============================================================
 
 interface SlashCommand {
-	name: string
+	name: ComposerSlashName
 	description: string
 	icon: LucideIcon
 	insertText?: string
@@ -48,6 +49,7 @@ export interface SlashCommandPopoverHandle {
 }
 
 interface SlashCommandPopoverProps {
+	session: "new" | "existing"
 	/** The query text after `/` */
 	query: string
 	/** Whether the popover is visible */
@@ -120,18 +122,21 @@ const commandIconClass = composerPopoverIconClass
 
 export const SlashCommandPopover = memo(
 	forwardRef<SlashCommandPopoverHandle, SlashCommandPopoverProps>(function SlashCommandPopover(
-		{ query, open, enabled, onSelect, onClose },
+		{ session, query, open, enabled, onSelect, onClose },
 		ref,
 	) {
 		const flatList = useMemo<SlashCommand[]>(() => {
-			if (!query) return CLIENT_COMMANDS
+			const commands = session === "existing"
+				? CLIENT_COMMANDS
+				: CLIENT_COMMANDS.filter(command => !requiresExistingSession(command.name))
+			if (!query) return commands
 			return fuzzysort
-				.go(query, CLIENT_COMMANDS, {
+				.go(query, commands, {
 					keys: ["name", "description"],
 					threshold: 0.3,
 				})
 				.map((result) => result.obj)
-		}, [query])
+		}, [query, session])
 
 		const handleSelect = useCallback(
 			(cmd: SlashCommand) => {

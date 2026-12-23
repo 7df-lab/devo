@@ -62,7 +62,7 @@ test("real stdio server: heartbeat fires, delivers, and clears", { timeout: OVER
   child.stdout.on("data", (chunk: string) => conn.pushChunk(chunk));
 
   const onExit = new Promise<number | null>((resolveExit) => {
-    child.on("exit", (code) => resolveExit(code));
+    child.on("close", (code) => resolveExit(code));
   });
 
   // Cleared on success so the guard timer does not keep the process alive
@@ -129,7 +129,9 @@ test("real stdio server: heartbeat fires, delivers, and clears", { timeout: OVER
     ]);
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);
-    if (child.exitCode === null && !child.killed) child.kill();
+    // EOF lets the server close its Python worker and release the session
+    // journal before the temporary home is removed on Windows.
+    child.stdin.end();
     await onExit;
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

@@ -2684,7 +2684,8 @@ async fn rollback_preview_commit_restores_git_and_is_idempotent() -> Result<()> 
     let normalize_line_endings = |s: String| s.replace("\r\n", "\n");
     init_git_repo(repo.path());
 
-    let runtime = build_runtime(data_root.path());
+    let runtime =
+        build_runtime_with_provider(data_root.path(), Arc::new(StreamOkCompletionFailProvider));
     let connection_id = initialized_connection(&runtime).await;
     let session_id = start_durable_session(&runtime, connection_id, repo.path()).await?;
     start_turn(&runtime, connection_id, session_id, "first").await?;
@@ -3659,7 +3660,8 @@ async fn rollback_in_non_git_workspace_is_history_only() -> Result<()> {
 
     let data_root = TempDir::new()?;
     let workspace = TempDir::new()?;
-    let runtime = build_runtime(data_root.path());
+    let runtime =
+        build_runtime_with_provider(data_root.path(), Arc::new(StreamOkCompletionFailProvider));
     let connection_id = initialized_connection(&runtime).await;
     let session_id = start_durable_session(&runtime, connection_id, workspace.path()).await?;
     for text in ["first", "second"] {
@@ -4281,7 +4283,7 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     let cwd = env.cwd().to_path_buf();
     drop(env.runtime);
 
-    let rebuilt = build_runtime(&cwd);
+    let rebuilt = build_runtime_with_provider(&cwd, Arc::new(StreamOkCompletionFailProvider));
     rebuilt.load_persisted_sessions().await?;
     let rebuilt_connection = initialized_connection(&rebuilt).await;
     let entries = queue_list(&rebuilt, rebuilt_connection, session_id).await;
@@ -4310,7 +4312,8 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
 
     let (env, open, started) = NativeEnv::gated().await?;
     let session_id = env.session().await?;
-    start_turn(&env.runtime, env.connection_id, session_id, "hold open").await?;
+    let interrupted_turn =
+        start_turn(&env.runtime, env.connection_id, session_id, "hold open").await?;
     wait_flag(&started, "turn started").await;
     let queued: SessionQueuePushResult = json_result(
         &env.rpc(
@@ -4355,7 +4358,7 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     rebuilt.load_persisted_sessions().await?;
     let rebuilt_connection = initialized_connection(&rebuilt).await;
     // Shutdown interrupted an admitted request. Its uncertainty must block
-    // the later follow-up until the caller explicitly discards the held input.
+    // the follow-up until the caller resolves both the input and its turn.
     let recovered = queue_list(&rebuilt, rebuilt_connection, session_id).await;
     assert!(
         recovered
@@ -4374,6 +4377,37 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     assert!(
         removed.get("error").is_none(),
         "remove held input: {removed}"
+    );
+    // Removing the held input must leave the interrupted turn recoverable.
+    let recovery = history_request(
+        &rebuilt,
+        rebuilt_connection,
+        9,
+        "turn/recovery/read",
+        serde_json::json!({"sessionId": session_id}),
+    )
+    .await;
+    let recovery = &recovery["result"]["recovery"];
+    assert_eq!(recovery["turnId"], serde_json::json!(interrupted_turn));
+    let waiting = queue_list(&rebuilt, rebuilt_connection, session_id).await;
+    assert_eq!(waiting.len(), 1);
+    let discarded = history_request(
+        &rebuilt,
+        rebuilt_connection,
+        10,
+        "session/interrupt",
+        serde_json::json!({"scope": {
+            "scope": "recovery",
+            "sessionId": session_id,
+            "expectedTurnId": interrupted_turn,
+            "recoveryRevision": recovery["revision"]
+        }}),
+    )
+    .await;
+    assert_eq!(
+        discarded["result"],
+        serde_json::json!({"interrupted": true}),
+        "{discarded}"
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

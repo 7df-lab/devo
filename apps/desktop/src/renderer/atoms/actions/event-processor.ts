@@ -7,10 +7,12 @@ import type { ContextOccupancy } from "../../lib/context-occupancy"
 import { compactionStatusFamily } from "../compaction"
 import { serverConnectedAtom } from "../connection"
 import { discoveryAtom } from "../discovery"
+import { followUpFamily, offerFollowUpAtom } from "../follow-up"
 import { removeItemAtom, upsertItemAtom } from "../messages"
 import {
 	addPermissionAtom,
 	addQuestionAtom,
+	redoTargetFamily,
 	removePermissionAtom,
 	removeQuestionAtom,
 	removeSessionAtom,
@@ -35,7 +37,7 @@ const log = createLogger("event-processor")
  */
 function invalidateDirectoryQueries(directory: string): void {
 	log.info("Invalidating queries for disposed instance", { directory })
-	for (const key of ["config", "providers", "agents", "commands", "vcs"]) {
+	for (const key of ["config", "providers", "agents", "commands", "vcs", "skills", "skills-settings"]) {
 		queryClient.invalidateQueries({ queryKey: [key, directory] })
 	}
 }
@@ -46,7 +48,7 @@ function invalidateDirectoryQueries(directory: string): void {
  */
 function invalidateAllQueries(): void {
 	log.info("Invalidating all Devo queries (global dispose)")
-	for (const key of ["config", "providers", "agents", "commands", "vcs"]) {
+	for (const key of ["config", "providers", "agents", "commands", "vcs", "skills", "skills-settings", "providerCatalog", "connectedProviders"]) {
 		queryClient.invalidateQueries({ queryKey: [key] })
 	}
 }
@@ -103,6 +105,7 @@ export function processEvent(event: Event): void {
 		}
 
 		case "session.deleted":
+			followUpFamily.remove(event.properties.info.id)
 			set(removeSessionAtom, event.properties.info.id)
 			break
 
@@ -146,6 +149,16 @@ export function processEvent(event: Event): void {
 			break
 
 		case "session.activeTurn":
+			if (event.properties.turnId) {
+				set(followUpFamily(event.properties.sessionId), null)
+				set(redoTargetFamily(event.properties.sessionId), null)
+			}
+			if (event.properties.completedTurnId) {
+				set(offerFollowUpAtom, {
+					sessionId: event.properties.sessionId,
+					turnId: event.properties.completedTurnId,
+				})
+			}
 			set(setSessionActiveTurnAtom, {
 				sessionId: event.properties.sessionId,
 				turnId: event.properties.turnId ?? null,
@@ -162,6 +175,7 @@ export function processEvent(event: Event): void {
 		case "session.error": {
 			const { sessionId, turnId, error } = event.properties
 			if (sessionId && error) {
+				set(followUpFamily(sessionId), null)
 				set(setSessionErrorAtom, {
 					sessionId,
 					turnId,

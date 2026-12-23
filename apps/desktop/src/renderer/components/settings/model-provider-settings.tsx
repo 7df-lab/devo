@@ -26,11 +26,15 @@ import { SettingsHeader } from "./settings-header"
 import { settingsPageClass } from "./settings-surface"
 
 /** Settings and the composer use the same catalog, connection flows and selection. */
-export function ModelProviderSettings() {
+export function ModelProviderSettings({
+	initialSection = "browse",
+}: {
+	initialSection?: "browse" | "connections"
+}) {
 	const directory = useAtomValue(lastProjectDirectoryAtom) ?? ""
 	const connected = useAtomValue(serverConnectedAtom)
 	const [section, setSection] = useState<"browse" | "connections" | "advanced">(
-		"browse",
+		initialSection,
 	)
 	const [status, setStatus] = useState<string | null>(null)
 	const [error, setError] = useState<string | null>(null)
@@ -162,7 +166,7 @@ export function ModelProviderSettings() {
 			) : section === "connections" ? (
 				<ProviderSettings />
 			) : (
-				<ModelSettings />
+				<ModelSettings onManageProviders={() => setSection("connections")} />
 			)}
 		</div>
 	)

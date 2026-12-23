@@ -167,6 +167,31 @@ async fn child_terminal_wakes_its_owner_without_goal_or_polling() -> Result<()> 
         assert!(serde_json::to_string(&requests[1])?.contains("unique shell result"));
     }
     let failed_child = SessionId::new();
+    // Startup failure belongs to a registered, still-spawning child. A late
+    // callback for a removed child is intentionally ignored.
+    runtime
+        .agent_registries
+        .lock()
+        .await
+        .entry(owner)
+        .or_default()
+        .register(
+            owner,
+            failed_child,
+            crate::subagent::SubagentMetadata {
+                session_id: failed_child,
+                parent_session_id: owner,
+                agent_path: "root/worker".into(),
+                nickname: "worker".into(),
+                role: "default".into(),
+                status: crate::subagent::SubagentStatus::Spawning,
+                spawned_at: chrono::Utc::now(),
+                closed_at: None,
+                last_task_message: None,
+                close_requested: false,
+                session_dir: None,
+            },
+        );
     runtime.register_background_work(owner, format!("agent:{failed_child}:startup"));
     runtime
         .fail_child_agent_startup(owner, failed_child, "test startup failure".into())

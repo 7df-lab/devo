@@ -1,5 +1,24 @@
 # AGENTS.md
 
+For conversation, including casual replies, progress updates and plans, follow
+the user's explicit language preference. Otherwise use the primary natural
+language of their latest message. Use English for code, documentation, skills
+and other project artifacts. Preserve existing localized content and user data.
+
+## Delivering changes with Codex
+
+For a feature, bug fix, UX improvement or other requested change to Devo, the
+lead reads [.agents/skills/devo-delivery/SKILL.md](.agents/skills/devo-delivery/SKILL.md)
+and owns design, implementation, verification and rework through delivery.
+An ordinary request is enough. Make reversible decisions from project evidence
+and keep going without routine sign-offs. Respect requests limited to discussion,
+planning, investigation or review.
+
+Divide work by user outcome and risk. For behavior changes, involve an
+independent verifier when available. Reopen failed checks and verify the final
+diff before reporting results. Delegates stay within their assignments and
+return evidence to the lead instead of starting another delivery loop.
+
 ## Rust
 
 This repository is a Rust-based coding agent, currently called `devo`.

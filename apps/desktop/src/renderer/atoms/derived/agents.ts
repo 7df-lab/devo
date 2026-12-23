@@ -40,6 +40,7 @@ function agentEqual(prev: Agent | null, next: Agent | null): boolean {
 		// currentActivity is derived from tree-scoped requests; always compare it
 		// so status changes from descendant sub-agents propagate to the sidebar.
 		prev.currentActivity === next.currentActivity &&
+		prev.archived === next.archived &&
 		prev.parentId === next.parentId &&
 		prev.forkFromId === next.forkFromId &&
 		prev.atTurnId === next.atTurnId &&
@@ -405,6 +406,7 @@ export const agentFamily = atomFamily((sessionId: string) => {
 			activities: [],
 			permissions,
 			questions,
+			archived: session.archived,
 			parentId: session.parentId,
 			forkFromId: session.forkFromId,
 			atTurnId: session.atTurnId,
@@ -581,7 +583,7 @@ export const projectListAtom = (() => {
 		for (const id of sessionIds) {
 			const entry = get(sessionFamily(id))
 			if (!entry) continue
-			if (entry.session.parentId) continue
+			if (entry.session.parentId || entry.session.archived) continue
 			if (!entry.directory) continue
 
 			const parentDir = sandboxToParent.get(entry.directory)

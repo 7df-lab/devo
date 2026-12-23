@@ -74,6 +74,22 @@ pub trait PythonCellCompletionHook: Send + Sync {
 #[async_trait]
 pub trait PythonCellWatch: Send + Sync {
     async fn decide(&self, input: PythonCellWatchInput) -> PythonCellWatchDecision;
+
+    /// Session hosts that replace an unresponsive kernel expose the live one
+    /// here so future tools and their child processes share its lifetime.
+    fn replacement_kernel(&self) -> Option<std::sync::Arc<devo_kernel::KernelSession>> {
+        None
+    }
+
+    /// A one-shot host can retire its dedicated process after a failed interrupt.
+    /// Interactive hosts leave collection in the background and keep their REPL.
+    async fn after_interrupt(
+        &self,
+        _kernel: &devo_kernel::KernelSession,
+        _cell: &devo_kernel::InFlightCell,
+    ) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]

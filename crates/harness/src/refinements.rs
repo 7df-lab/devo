@@ -56,6 +56,9 @@ pub fn append_refinement(
     }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
+    // LockFileEx requires read or generic write access. Append alone grants neither.
+    #[cfg(windows)]
+    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

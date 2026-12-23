@@ -2,6 +2,26 @@ type CatalogRpc = {
   request(method: string, params: Record<string, unknown>): Promise<unknown>;
 };
 type ModelInfo = Record<string, unknown>;
+export type ProviderListing = {
+  providers?: (ModelInfo & {
+    id: string;
+    name?: string;
+    credential?: string;
+    enabled?: boolean;
+    baseUrl?: string;
+    models?: Record<string, ModelInfo>;
+  })[];
+  connectedProviderIds?: string[];
+  connectionModels?: Record<string, Record<string, ModelInfo>>;
+};
+
+/** Saved routes alone also appear on older servers without account refresh. */
+export function hasPublishedCodexModels(listing: ProviderListing): boolean {
+  const models = listing.providers?.find(entry => entry.id === "openai-codex")?.models;
+  const saved = listing.connectionModels?.["openai-codex"] ?? {};
+  return Object.entries(models ?? {}).some(([id, row]) => row.origin === "remote" && !Object.hasOwn(saved, id));
+}
+
 const REASONING_FIELDS = [
   "reasoningCapability", "reasoning", "thinkingLevelMap", "reasoningImplementation",
   "defaultReasoningEffort", "defaultReasoningSelection",
@@ -67,20 +87,28 @@ export class ExplicitLoginModels {
   /** Persist the chosen route and, for account discoveries, its effort settings. */
   async pinSelected(provider: string, modelId: string): Promise<void> {
     const discovered = this.discovered.get(provider)?.models;
-    const info = discovered && Object.hasOwn(discovered, modelId) ? discovered[modelId] : undefined;
-    const listed = await this.rpc.request("provider/list", {}) as {
-      providers?: (ModelInfo & { models?: Record<string, ModelInfo> })[];
-      connectedProviderIds?: string[];
-      connectionModels?: Record<string, Record<string, ModelInfo>>;
-    };
+    const listed = await this.rpc.request("provider/list", {}) as ProviderListing;
     const savedModels = listed.connectionModels?.[provider];
     const saved = savedModels && Object.hasOwn(savedModels, modelId) ? savedModels[modelId] : undefined;
     const connection = listed.providers?.find((entry) => entry.id === provider);
+    const catalogModels = connection?.models;
+    const row = catalogModels && Object.hasOwn(catalogModels, modelId) ? catalogModels[modelId] : undefined;
+    if (row?.enabled === false || saved?.enabled === false || connection?.enabled === false) return;
+    // A shared account listing supersedes transient login results. Only copy
+    // effort metadata from it, never endpoint or request-routing overrides.
+    const published = provider === "openai-codex" && row?.origin === "remote" && !saved;
+    const info = !published && discovered && Object.hasOwn(discovered, modelId) ? discovered[modelId] : undefined;
+    // Native overlays a saved route onto its live account entry, preserving
+    // user ownership while supplying the missing effort capabilities.
+    const publishedPin = provider === "openai-codex" && saved && row?.origin === "user" &&
+      row.requestModel === modelId && (row.reasoningCapability != null || row.thinkingLevelMap != null);
+    const effortSource = published || publishedPin ? row : info;
     const reasoning = Object.fromEntries(REASONING_FIELDS.flatMap((key) =>
-      info?.[key] == null ? [] : [[key, info[key]]],
+      effortSource?.[key] == null ? [] : [[key, effortSource[key]]],
     ));
     const repairCodexPin = provider === "openai-codex" && saved?.origin === "user" &&
-      saved.requestModel === modelId && info?.origin === "user" &&
+      saved.requestModel === modelId && effortSource?.origin === "user" &&
+      !Object.hasOwn(connection?.modelOverrides ?? {}, modelId) && Object.keys(saved.variants ?? {}).length === 0 &&
       (reasoning.reasoningCapability != null || reasoning.thinkingLevelMap != null) &&
       REASONING_FIELDS.every((key) => saved[key] == null);
     if (saved && !repairCodexPin) {
@@ -90,9 +118,7 @@ export class ExplicitLoginModels {
     if (!info) {
       // A public listing alone is not a Connection. Only pin catalog models
       // selected on a saved Connection; do not implicitly create one here.
-      const catalogModels = connection?.models;
-      if (!listed.connectedProviderIds?.includes(provider) || !catalogModels ||
-        !Object.hasOwn(catalogModels, modelId) || catalogModels[modelId]?.enabled === false) return;
+      if (!listed.connectedProviderIds?.includes(provider) || !row) return;
     }
     if (!connection || !Array.isArray(connection.wireApis) || connection.wireApis.length === 0) {
       throw new Error(`Cannot select ${provider}/${modelId}: configure its provider connection first.`);
@@ -104,7 +130,7 @@ export class ExplicitLoginModels {
       throw new Error(`Cannot select ${provider}/${modelId}: configure its provider connection endpoint first.`);
     }
     const selected = repairCodexPin ? { ...saved, ...reasoning } : {
-      origin: info ? "user" : "remote",
+      origin: info || published ? "user" : "remote",
       baseUrl,
       wireApi: info?.wireApi ?? connection.wireApis[0],
       requestModel: info?.requestModel ?? modelId,

@@ -304,7 +304,8 @@ impl AppConfigStore {
         Ok(provider_info_from_config(&provider_id, effective))
     }
 
-    /// Saves the transport of a selected model without copying remote metadata.
+    /// Saves the selected transport and the Codex capabilities needed on restart.
+    /// Never copies a full remote directory or raw discovery metadata.
     /// Existing user-authored model settings and credential references are preserved.
     /// A legacy connection without an explicit endpoint must be reconnected first.
     pub fn pin_provider_model(
@@ -351,6 +352,32 @@ impl AppConfigStore {
             pinned.request_model = model.request_model;
         }
         pinned.wire_api = model.wire_api.or(pinned.wire_api).or(entry.wire_api);
+        if provider_id == "openai-codex" {
+            // A fresh CLI process can run a selected Codex model before any
+            // picker is opened. Keep the selected route's supported input
+            // limits and reasoning settings for that first turn.
+            pinned
+                .request_model
+                .get_or_insert_with(|| model_id.to_owned());
+            if model.origin == Some(ProviderModelOrigin::Remote)
+                && pinned.origin != Some(ProviderModelOrigin::User)
+            {
+                pinned.context_window = model.context_window;
+                pinned.effective_context_window_percent = model.effective_context_window_percent;
+                pinned.max_tokens = model.max_tokens;
+                pinned.input_modalities = model.input_modalities;
+            }
+            if pinned.origin == Some(ProviderModelOrigin::Remote)
+                || (pinned.reasoning.is_none()
+                    && pinned.reasoning_capability.is_none()
+                    && pinned.reasoning_implementation.is_none()
+                    && pinned.thinking_level_map.is_none()
+                    && pinned.variants.is_empty())
+            {
+                pinned.reasoning_capability = model.reasoning_capability;
+                pinned.default_reasoning_effort = model.default_reasoning_effort;
+            }
+        }
         pinned.origin = pinned.origin.or(model.origin);
         write_provider_catalog_config(&path, &config)?;
         self.config = self

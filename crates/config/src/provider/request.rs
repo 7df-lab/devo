@@ -49,6 +49,11 @@ pub fn provider_request_config(
             headers.extend(variant.headers.clone());
         }
     }
+    // The Codex adapter already sets the account from the selected login.
+    // A stale provider, model or variant header must not override it per turn.
+    if provider_id == "openai-codex" {
+        headers.retain(|name, _| !name.eq_ignore_ascii_case("chatgpt-account-id"));
+    }
     (request, headers)
 }
 
@@ -93,6 +98,32 @@ mod tests {
     use crate::{
         ProviderConfigEntry, ProviderConfigFile, ProviderModelConfig, ProviderModelVariantConfig,
     };
+
+    #[test]
+    fn codex_account_header_is_owned_by_the_connection_adapter() {
+        let mut config = ProviderConfigFile::default();
+        let entry = config
+            .providers
+            .entry("openai-codex".to_string())
+            .or_default();
+        entry.headers = Some(
+            [
+                ("ChatGPT-Account-Id".into(), "old".into()),
+                ("X-Local".into(), "keep".into()),
+            ]
+            .into(),
+        );
+        entry
+            .models
+            .entry("model".into())
+            .or_default()
+            .headers
+            .insert("chatgpt-account-id".into(), "other".into());
+        assert_eq!(
+            provider_request_config(&config, "openai-codex", "model", /*variant_id*/ None),
+            (None, [("X-Local".into(), "keep".into())].into())
+        );
+    }
 
     #[test]
     fn request_defaults_merge_provider_model_and_variant_layers() {

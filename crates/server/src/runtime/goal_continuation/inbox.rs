@@ -1,6 +1,7 @@
 //! Goal eligibility produces an ordinary, durable FIFO entry. Consumption still
 //! uses the hidden GoalContinuation turn contract, never synthetic human input.
 use super::*;
+use crate::runtime::handlers::queue_steer::{inbox_head_index, requires_queue_review};
 use futures::future::BoxFuture;
 
 impl ServerRuntime {
@@ -95,12 +96,13 @@ impl ServerRuntime {
             let Some(reservation) = session_handle.turn_reservation_snapshot().await else {
                 return Err(());
             };
-            let item = reservation
-                .pending_turn_queue
-                .lock()
-                .expect("pending queue mutex poisoned")
-                .front()
-                .cloned();
+            let item = {
+                let queue = reservation
+                    .pending_turn_queue
+                    .lock()
+                    .expect("pending queue mutex poisoned");
+                inbox_head_index(&queue).map(|index| queue[index].clone())
+            };
             let Some(item) = item else {
                 return Ok(None);
             };
@@ -111,7 +113,12 @@ impl ServerRuntime {
             else {
                 return Ok(None);
             };
-            if crate::runtime::handlers::queue_steer::requires_queue_review(&item) {
+            let interrupted = self.background_input_suspended(session_id)
+                || item.metadata.as_ref().is_some_and(|metadata| {
+                    metadata.get("ownerInterrupted") == Some(&serde_json::Value::Bool(true))
+                });
+            let held = requires_queue_review(&item);
+            if held && !interrupted {
                 return Err(());
             }
             if reservation.active_turn.is_some()
@@ -136,26 +143,34 @@ impl ServerRuntime {
                     reservation.latest_turn.as_ref().map(|turn| turn.native.id),
                 )
             });
-            if !current || waiting {
+            if interrupted || !current || waiting {
                 {
                     let mut queue = reservation
                         .pending_turn_queue
                         .lock()
                         .expect("pending queue mutex poisoned");
-                    if queue.front().map(|head| head.id) != Some(item.id) {
+                    let Some(index) =
+                        inbox_head_index(&queue).filter(|&index| queue[index].id == item.id)
+                    else {
                         return Err(());
-                    }
-                    if !reservation.ephemeral
-                        && let Err(error) = self.deps.db.remove_pending_by_id(
+                    };
+                    if !reservation.ephemeral {
+                        let removed = match self.deps.db.remove_pending_by_id(
                             &session_id,
                             crate::db::QueueType::Turn,
                             &item.id,
-                        )
-                    {
-                        tracing::warn!(%session_id, %error, "failed to discard obsolete goal input");
-                        return Err(());
+                        ) {
+                            Ok(false) if held => {
+                                self.deps.db.discard_held_queue_steer(&session_id, &item.id)
+                            }
+                            result => result,
+                        };
+                        if let Err(error) = removed {
+                            tracing::warn!(%session_id, %error, "failed to discard obsolete goal input");
+                            return Err(());
+                        }
                     }
-                    queue.pop_front();
+                    queue.remove(index);
                 }
                 self.broadcast_queue_updated(
                     session_id,
@@ -190,14 +205,16 @@ impl ServerRuntime {
                     {
                         tracing::error!(%session_id, %persist_error, "failed to hold invalid goal input");
                     }
-                    if let Some(head) = reservation
-                        .pending_turn_queue
-                        .lock()
-                        .expect("pending queue mutex poisoned")
-                        .front_mut()
-                        && head.id == held.id
                     {
-                        *head = held.clone();
+                        let mut queue = reservation
+                            .pending_turn_queue
+                            .lock()
+                            .expect("pending queue mutex poisoned");
+                        if let Some(index) = inbox_head_index(&queue)
+                            && queue[index].id == held.id
+                        {
+                            queue[index] = held.clone();
+                        }
                     }
                     if let Some(parent) = reservation.summary.parent_session_id() {
                         self.set_agent_status(parent, session_id, SubagentStatus::Failed)
@@ -280,9 +297,11 @@ impl ServerRuntime {
                     .pending_turn_queue
                     .lock()
                     .expect("pending queue mutex poisoned");
-                if queue.front().map(|head| head.id) != Some(item.id) {
+                let Some(index) =
+                    inbox_head_index(&queue).filter(|&index| queue[index].id == item.id)
+                else {
                     return Err(());
-                }
+                };
                 if !reservation.ephemeral {
                     match self.deps.db.claim_queue_steer(&session_id, &item, &turn_id) {
                         Ok(true) => {}
@@ -293,7 +312,7 @@ impl ServerRuntime {
                         }
                     }
                 }
-                queue.pop_front();
+                queue.remove(index);
             }
             session_handle
                 .begin_runtime_turn(runtime_turn.clone(), turn_config.clone())

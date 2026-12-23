@@ -1,7 +1,8 @@
 mod harness;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use devo_core::FileSystemSkillCatalog;
 use devo_core::tools::{PermissionChecker, PermissionGrant, ToolCall, ToolContent, ToolRuntime};
 use devo_kernel::HostRequestHandler;
 use serde_json::{Map, Value, json};
@@ -19,10 +20,32 @@ pub(crate) fn permission_checker() -> PermissionChecker {
     })
 }
 
-pub(crate) fn host_request_handler(runtime: Arc<ToolRuntime>) -> HostRequestHandler {
+pub(crate) fn host_request_handler(
+    runtime: &Arc<ToolRuntime>,
+    skill_catalog: FileSystemSkillCatalog,
+) -> HostRequestHandler {
+    // The runtime holds the kernel, which in turn retains this callback.
+    let runtime = Arc::downgrade(runtime);
+    let skill_catalog = Arc::new(Mutex::new(skill_catalog));
     Arc::new(move |request_id, data| {
-        let runtime = Arc::clone(&runtime);
-        Box::pin(async move { dispatch_host_request(&runtime, request_id, data).await })
+        let runtime = runtime.upgrade();
+        let skill_catalog = Arc::clone(&skill_catalog);
+        Box::pin(async move {
+            let Some(runtime) = runtime else {
+                return error_reply("the prompt runtime has stopped");
+            };
+            let (action, params) = devo_kernel::parse_host_request_data(&data);
+            if matches!(action.as_str(), "skill.list" | "skill.read") {
+                let mut catalog = skill_catalog.lock().expect("skill catalog mutex");
+                return devo_server::dispatch_skill_catalog_request(
+                    &mut *catalog,
+                    &runtime.context().cwd,
+                    &action,
+                    params,
+                );
+            }
+            dispatch_host_request(&runtime, request_id, data).await
+        })
     })
 }
 
@@ -122,11 +145,7 @@ async fn dispatch_host_request(runtime: &ToolRuntime, request_id: String, data: 
             }
             ("webfetch", Value::Object(input))
         }
-        "plan.update" => {
-            return error_reply(
-                "plan display is unavailable in the one-shot `devo prompt` command",
-            );
-        }
+        "plan.update" => ("update_plan", devo_kernel::parse_host_request_data(&data).1),
         "question" => {
             return error_reply("interactive user questions are unavailable in `devo prompt`");
         }
@@ -147,7 +166,15 @@ async fn dispatch_host_request(runtime: &ToolRuntime, request_id: String, data: 
         return error_reply(result.content.into_string());
     }
 
-    json!({ "status": "ok", "result": content_as_json(result.content) })
+    let mut body = content_as_json(result.content);
+    // Native exposes shell output as stdout. Keep content for older CLI scripts.
+    if action == "bash"
+        && body.get("stdout").is_none()
+        && let Some(output) = body.get("content").and_then(Value::as_str)
+    {
+        body["stdout"] = json!(output);
+    }
+    json!({ "status": "ok", "result": body })
 }
 
 /// Headless prompts have no durable completion inbox. Verify the owned terminal
@@ -208,6 +235,25 @@ mod tests {
     use serde_json::json;
 
     use super::{content_as_json, dispatch_host_request, permission_checker};
+
+    #[tokio::test]
+    async fn retained_host_callback_does_not_keep_a_prompt_runtime_alive() {
+        let runtime = Arc::new(ToolRuntime::new(
+            Arc::new(ToolRegistry::new()),
+            permission_checker(),
+        ));
+        let host = super::host_request_handler(
+            &runtime,
+            devo_core::FileSystemSkillCatalog::new(Default::default()),
+        );
+        let weak = Arc::downgrade(&runtime);
+        drop(runtime);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            host("late".into(), json!({"type": "skill.list"})).await,
+            json!({"status": "error", "error": "the prompt runtime has stopped"})
+        );
+    }
 
     #[tokio::test]
     async fn headless_policy_delivers_requested_grants_as_static_allows() {
@@ -456,7 +502,10 @@ mod tests {
             },
         ));
         kernel
-            .set_host_handler(Some(super::host_request_handler(runtime)))
+            .set_host_handler(Some(super::host_request_handler(
+                &runtime,
+                devo_core::FileSystemSkillCatalog::new(Default::default()),
+            )))
             .await;
         kernel
             .set_idle_bash_completion_handler(Some(super::idle_host_request_handler(
@@ -590,7 +639,10 @@ mod tests {
             },
         ));
         kernel
-            .set_host_handler(Some(super::host_request_handler(runtime)))
+            .set_host_handler(Some(super::host_request_handler(
+                &runtime,
+                devo_core::FileSystemSkillCatalog::new(Default::default()),
+            )))
             .await;
         let idle = super::idle_host_request_handler("ses_cli_kernel_idle".to_string());
         let completed = Arc::new(tokio::sync::Notify::new());
@@ -650,6 +702,58 @@ mod tests {
         assert_eq!(
             handler("notice".to_string(), json!({"type":"bash.completed"})).await,
             json!({"status":"ok", "result":{"accepted":true}})
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_shell_also_provides_the_native_stdout_field() {
+        let registry = devo_core::tools::handlers::build_registry_from_plan(&Default::default());
+        let runtime = ToolRuntime::new_with_context(
+            Arc::new(registry),
+            permission_checker(),
+            devo_core::tools::ToolRuntimeContext {
+                cwd: std::env::current_dir().expect("cwd"),
+                sandbox_profile: Some("off".into()),
+                ..Default::default()
+            },
+        );
+        let reply = dispatch_host_request(
+            &runtime,
+            "probe".into(),
+            json!({"type": "bash", "command": "echo hello"}),
+        )
+        .await;
+        let result = &reply["result"];
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(result["stdout"], result["content"]);
+        assert_eq!(result["stdout"].as_str().map(str::trim), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn headless_plans_use_the_registered_plan_handler() {
+        let registry = devo_core::tools::handlers::build_registry_from_plan(&Default::default());
+        let runtime = ToolRuntime::new_without_permissions(Arc::new(registry));
+        let plan = json!([{"step":"Check results","status":"in_progress"}]);
+        let reply = dispatch_host_request(
+            &runtime,
+            "plan-1".into(),
+            json!({"type":"plan.update", "plan":plan}),
+        )
+        .await;
+        let content = serde_json::to_string_pretty(&plan).expect("formatted plan");
+        assert_eq!(
+            reply,
+            json!({"status":"ok", "result":{"content":content,"plan":plan,"explanation":""}})
+        );
+        let invalid = dispatch_host_request(
+            &runtime,
+            "plan-2".into(),
+            json!({"type":"plan.update", "params":{"plan":[plan[0],plan[0]]}}),
+        )
+        .await;
+        assert_eq!(
+            invalid,
+            json!({"status":"error","error":"At most one step can be in_progress at a time."})
         );
     }
 

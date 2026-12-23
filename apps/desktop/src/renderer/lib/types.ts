@@ -138,6 +138,8 @@ export interface Agent {
 	duration: string
 	currentActivity?: string
 	activities: Activity[]
+	/** Archive hides a chat from normal project lists, keeping the transcript intact. */
+	archived?: boolean
 	/** The underlying Devo session ID */
 	sessionId: string
 	/** Pending permission requests for this agent */

@@ -1,5 +1,6 @@
 //! Typed, host-only input ingress. Background and child completions and explicit
-//! self messages use safe-boundary steering; other agent messages use follow-up delivery.
+//! self messages use safe-boundary steering. A child may opt in when messaging
+//! its parent. Other agent messages use follow-up delivery.
 //! All delivery preserves inbox order; idle sessions wake.
 //! This is not an RPC and no producer can choose a human or system origin.
 use super::*;
@@ -10,6 +11,7 @@ use devo_protocol::native::host_message::{
 #[derive(Debug)]
 pub(super) struct HostDeliveryReceipt {
     pub(super) queue_item_id: devo_protocol::QueueItemId,
+    pub(super) admitted: bool,
 }
 
 #[derive(Clone)]
@@ -19,8 +21,8 @@ pub(super) struct HostMessage {
 }
 
 impl HostMessage {
-    /// Explicit self input may steer only at an eligible FIFO model boundary.
-    pub(super) fn self_steer(sender: SessionId, event_id: String, text: String) -> Self {
+    /// Agent steering takes effect only at an eligible FIFO model boundary.
+    pub(super) fn agent_steer(sender: SessionId, event_id: String, text: String) -> Self {
         Self {
             origin: HostMessageOrigin {
                 event_id,
@@ -158,6 +160,32 @@ impl HostMessage {
 
 impl ServerRuntime {
     pub(super) async fn deliver_host_message(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        message: HostMessage,
+        queued_metadata: Option<serde_json::Value>,
+    ) -> Result<HostDeliveryReceipt, ToolCallError> {
+        let receipt = self
+            .admit_host_message(session_id, message, queued_metadata)
+            .await?;
+        if receipt.admitted {
+            self.broadcast_queue_updated(
+                session_id,
+                devo_protocol::native::queue::QueueChange::Added,
+                receipt.queue_item_id,
+                None,
+            )
+            .await;
+        }
+        // Queue acceptance is not a claim that the model has consumed the input.
+        // Both idle and busy delivery retain the same persist-first ordering.
+        self.drain_queue_if_idle(session_id).await;
+        Ok(receipt)
+    }
+
+    /// Admit without waking the session. A new child needs its assignment at
+    /// the head of the inbox before publication, while its start hook runs.
+    pub(super) async fn admit_host_message(
         self: &Arc<Self>,
         session_id: SessionId,
         message: HostMessage,
@@ -302,21 +330,9 @@ impl ServerRuntime {
                 format!("agent:{session_id}:queued:{}", item.id),
             );
         }
-        drop(_state_change_guard);
-        if admitted {
-            self.broadcast_queue_updated(
-                session_id,
-                devo_protocol::native::queue::QueueChange::Added,
-                item.id,
-                None,
-            )
-            .await;
-        }
-        // Queue acceptance is not a claim that the model has consumed the input.
-        // Both idle and busy delivery retain the same persist-first ordering.
-        self.drain_queue_if_idle(session_id).await;
         Ok(HostDeliveryReceipt {
             queue_item_id: item.id,
+            admitted,
         })
     }
 }

@@ -21,6 +21,8 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::warn;
 
+#[path = "configuration.rs"]
+mod configuration;
 #[path = "reconnect.rs"]
 mod reconnect;
 use reconnect::OperationSlot;
@@ -46,7 +48,7 @@ const MCP_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RmcpMcpManager {
     config: RwLock<McpConfig>,
     operation_gate: tokio::sync::Mutex<()>,
-    operations: HashMap<McpServerId, Arc<OperationSlot>>,
+    operations: RwLock<HashMap<McpServerId, Arc<OperationSlot>>>,
     tool_cache: RwLock<HashMap<McpServerId, Vec<McpToolInfo>>>,
     oauth_store_mode: OAuthCredentialsStoreMode,
     clients: RwLock<HashMap<McpServerId, Arc<RmcpClient>>>,
@@ -74,7 +76,7 @@ impl RmcpMcpManager {
             .collect();
         Self {
             operation_gate: tokio::sync::Mutex::new(()),
-            operations,
+            operations: RwLock::new(operations),
             tool_cache: RwLock::new(HashMap::new()),
             config: RwLock::new(config),
             oauth_store_mode,
@@ -84,10 +86,24 @@ impl RmcpMcpManager {
     }
 
     async fn ensure_client(&self, record: &McpServerRecord) -> Result<Arc<RmcpClient>, McpError> {
-        if let Some(client) = self.clients.read().await.get(&record.id).cloned() {
-            return Ok(client);
+        {
+            let _gate = self.operation_gate.lock().await;
+            if &self.record(&record.id).await? != record {
+                return Err(McpError::McpServerUnavailable {
+                    server_id: record.id.clone(),
+                });
+            }
+            if let Some(client) = self.clients.read().await.get(&record.id).cloned() {
+                return Ok(client);
+            }
         }
         self.refresh(&record.id).await?;
+        let _gate = self.operation_gate.lock().await;
+        if &self.record(&record.id).await? != record {
+            return Err(McpError::McpServerUnavailable {
+                server_id: record.id.clone(),
+            });
+        }
         self.clients
             .read()
             .await
@@ -142,6 +158,8 @@ fn empty_status(server_id: McpServerId, startup_state: McpStartupState) -> McpSe
 #[async_trait]
 impl McpManager for RmcpMcpManager {
     async fn statuses(&self) -> Result<Vec<McpServerStatus>, McpError> {
+        let _gate = self.operation_gate.lock().await;
+        let operations = self.operations.read().await;
         Ok(self
             .statuses
             .read()
@@ -152,13 +170,17 @@ impl McpManager for RmcpMcpManager {
                 // Cancellation releases the reservation synchronously. Never leave
                 // an orphan Starting state that prevents a later explicit retry.
                 if status.startup_state == McpStartupState::Starting
-                    && !self.operations[&status.server_id].is_busy()
+                    && !operations[&status.server_id].is_busy()
                 {
                     status.startup_state = McpStartupState::Stopped;
                 }
                 status
             })
             .collect())
+    }
+
+    async fn reconfigure(&self, next: McpConfig) -> Vec<McpServerId> {
+        self.apply_config(next).await
     }
 
     async fn discover_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
@@ -192,12 +214,23 @@ impl McpManager for RmcpMcpManager {
                 .collect::<Vec<_>>()
         };
         for server_id in connected_manual {
-            let slot = &self.operations[&server_id];
             loop {
+                let Some(slot) = self.operations.read().await.get(&server_id).cloned() else {
+                    break;
+                };
                 let completed = slot.completed.notified();
                 tokio::pin!(completed);
                 completed.as_mut().enable();
                 let gate = self.operation_gate.lock().await;
+                if !self
+                    .operations
+                    .read()
+                    .await
+                    .get(&server_id)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &slot))
+                {
+                    continue;
+                }
                 if !slot.is_busy() {
                     tools.extend(self.cached_tools(&server_id).await?);
                     break;
@@ -248,17 +281,17 @@ impl McpManager for RmcpMcpManager {
             .ok_or_else(|| McpError::McpServerUnavailable {
                 server_id: server_id.clone(),
             })?;
+        let operations = self.operations.read().await;
         if enabled && record.enabled {
             let mut status = self.statuses.read().await[server_id].clone();
-            if status.startup_state == McpStartupState::Starting
-                && !self.operations[server_id].is_busy()
+            if status.startup_state == McpStartupState::Starting && !operations[server_id].is_busy()
             {
                 status.startup_state = McpStartupState::Stopped;
             }
             return Ok(status);
         }
         record.enabled = enabled;
-        self.operations[server_id].invalidate();
+        operations[server_id].invalidate();
         self.clients.write().await.remove(server_id);
         self.tool_cache.write().await.remove(server_id);
         let state = if enabled {

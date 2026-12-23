@@ -1,7 +1,7 @@
 /**
- * Scrollable list with sticky section headers: "Scheduled", "Completed", "Archived".
+ * Scrollable list with sticky section headers: "Scheduled", "Runs", "Archived".
  *
- * Groups automation configs (Scheduled) and runs (Completed/Archived) into sections.
+ * Groups automation configs (Scheduled) and runs (Runs/Archived) into sections.
  */
 
 import { useNavigate, useParams } from "@tanstack/react-router"
@@ -13,8 +13,11 @@ import { useAutomationRuns, useAutomations } from "../../hooks/use-automations"
 import { archiveAutomationRun, markAutomationRunRead } from "../../services/backend"
 import { AutomationRow } from "./automation-row"
 import { InboxRunRow } from "./inbox-run-row"
+import { filterInbox, type InboxFilter } from "./inbox-filter"
+import { toast } from "sonner"
 
 interface InboxRunListProps {
+	filter?: InboxFilter
 	onEditAutomation: (automation: Automation) => void
 	onRunNow: (automationId: string) => void
 	onTogglePause: (automation: Automation) => void
@@ -47,6 +50,7 @@ function SectionHeader({ label }: { label: string }) {
 // ============================================================
 
 export function InboxRunList({
+	filter = "all",
 	onEditAutomation,
 	onRunNow,
 	onTogglePause,
@@ -66,16 +70,14 @@ export function InboxRunList({
 
 	const handleArchive = useCallback(
 		(runId: string) => {
-			archiveLocal(runId)
-			archiveAutomationRun(runId).catch(() => {})
+			archiveAutomationRun(runId).then(() => archiveLocal(runId)).catch(() => toast.error("Could not archive this run"))
 		},
 		[archiveLocal],
 	)
 
 	const handleMarkRead = useCallback(
 		(runId: string) => {
-			markReadLocal(runId)
-			markAutomationRunRead(runId).catch(() => {})
+			markAutomationRunRead(runId).then(() => markReadLocal(runId)).catch(() => toast.error("Could not mark this run as read"))
 		},
 		[markReadLocal],
 	)
@@ -89,41 +91,15 @@ export function InboxRunList({
 		return map
 	}, [automations])
 
-	// Group runs by status
-	const { scheduled, completed, archived } = useMemo(() => {
-		const completedRuns: AutomationRun[] = []
-		const archivedRuns: AutomationRun[] = []
-
-		for (const run of runs) {
-			if (run.status === "archived") {
-				archivedRuns.push(run)
-			} else {
-				completedRuns.push(run)
-			}
-		}
-
-		// Sort completed by created date descending
-		completedRuns.sort((a, b) => b.createdAt - a.createdAt)
-		archivedRuns.sort((a, b) => b.createdAt - a.createdAt)
-
-		// Scheduled = active automations sorted by next run time
-		const scheduledAutomations = automations
-			.filter((a) => a.status === "active" || a.status === "paused")
-			.sort((a, b) => (a.nextRunAt ?? Infinity) - (b.nextRunAt ?? Infinity))
-
-		return {
-			scheduled: scheduledAutomations,
-			completed: completedRuns,
-			archived: archivedRuns,
-		}
-	}, [automations, runs])
-
-	const isEmpty = scheduled.length === 0 && completed.length === 0 && archived.length === 0
+	const { scheduled, current, archived } = useMemo(
+		() => filterInbox(automations, runs, filter), [automations, runs, filter],
+	)
+	const isEmpty = scheduled.length === 0 && current.length === 0 && archived.length === 0
 
 	if (isEmpty) {
 		return (
 			<div className="flex flex-1 items-center justify-center p-4">
-				<p className="text-sm text-muted-foreground">No automations yet</p>
+				<p className="text-sm text-muted-foreground">{filter === "all" ? "No automations yet" : "No matches for this filter"}</p>
 			</div>
 		)
 	}
@@ -156,12 +132,12 @@ export function InboxRunList({
 				</div>
 			)}
 
-			{/* Completed section */}
-			{completed.length > 0 && (
+			{/* Current runs */}
+			{current.length > 0 && (
 				<div>
-					<SectionHeader label="Completed" />
+					<SectionHeader label="Runs" />
 					<div className="px-1 pb-1">
-						{completed.map((run) => {
+						{current.map((run) => {
 							const automation = automationMap.get(run.automationId)
 							return (
 								<InboxRunRow

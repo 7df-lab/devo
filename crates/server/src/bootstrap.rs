@@ -287,8 +287,12 @@ pub async fn run_server_process(
         "loaded server config"
     );
 
+    let tui_mcp = read_tui_mcp_servers(&resolver.user_config_dir(), &[]).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not load TUI MCP configuration");
+        Vec::new()
+    });
     let mcp_manager: Arc<dyn devo_core::McpManager> = Arc::new(RmcpMcpManager::new(
-        merge_tui_settings_mcp_servers(config.mcp_runtime.clone(), &resolver.user_config_dir()),
+        merge_tui_settings_mcp_servers(config.mcp_runtime.clone(), &tui_mcp),
         config.mcp_oauth_credentials_store.unwrap_or_default(),
     ));
     let tool_plan = ToolPlanConfig::from_app_config(&config);
@@ -349,11 +353,11 @@ pub async fn run_server_process(
         },
         config_store,
     ));
-    let runtime = ServerRuntime::with_protocols(
-        resolver.user_config_dir(),
-        ServerRuntimeDependencies::new(process_context, db),
-        args.protocols.clone(),
-    );
+    let mut deps = ServerRuntimeDependencies::new(process_context, db);
+    deps.reload_mcp_from_disk = true;
+    deps.tui_mcp_snapshot = std::sync::Mutex::new(tui_mcp);
+    let runtime =
+        ServerRuntime::with_protocols(resolver.user_config_dir(), deps, args.protocols.clone());
     // Serve user-configured models immediately; network updates never delay startup.
     {
         let runtime = runtime.clone();
@@ -466,38 +470,56 @@ fn print_existing_server_status(
 /// `[mcp_servers.<id>]` from config.toml, so without this bridge those
 /// declarations never reach the runtime. config.toml wins on id conflicts;
 /// malformed entries are skipped with a warning rather than failing boot.
-fn merge_tui_settings_mcp_servers(
+pub(crate) fn merge_tui_settings_mcp_servers(
     mut config: devo_core::McpConfig,
-    devo_home: &std::path::Path,
+    tui_servers: &[devo_core::McpServerRecord],
 ) -> devo_core::McpConfig {
+    let toml_server_ids = config
+        .servers
+        .iter()
+        .map(|record| record.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    config.servers.extend(
+        tui_servers
+            .iter()
+            .filter(|record| !toml_server_ids.contains(&record.id))
+            .cloned(),
+    );
+    config
+}
+
+/// Read the TUI MCP source separately so a failed read cannot look like removal.
+pub(crate) fn read_tui_mcp_servers(
+    devo_home: &std::path::Path,
+    previous: &[devo_core::McpServerRecord],
+) -> anyhow::Result<Vec<devo_core::McpServerRecord>> {
     let settings_path = devo_home.join("settings.json");
-    let Ok(raw) = std::fs::read_to_string(&settings_path) else {
-        return config;
+    let raw = match std::fs::read_to_string(&settings_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        tracing::warn!(
-            path = %settings_path.display(),
-            "skipping TUI settings.json MCP servers: file is not valid JSON"
-        );
-        return config;
+    let value: serde_json::Value = serde_json::from_str(&raw)?;
+    let Some(settings) = value.as_object() else {
+        anyhow::bail!("TUI settings must be an object");
     };
-    let Some(servers) = value.get("mcpServers").and_then(|v| v.as_object()) else {
-        return config;
+    let Some(servers) = settings.get("mcpServers") else {
+        return Ok(Vec::new());
     };
+    let Some(servers) = servers.as_object() else {
+        anyhow::bail!("TUI MCP settings must be an object");
+    };
+    let mut records = Vec::new();
     for (name, spec) in servers {
-        if config.servers.iter().any(|record| record.id.0 == *name) {
-            continue;
-        }
         match tui_settings_mcp_server_record(name, spec) {
-            Ok(record) => config.servers.push(record),
-            Err(error) => tracing::warn!(
-                server = %name,
-                error = %error,
-                "skipping invalid settings.json MCP server entry"
-            ),
+            Ok(record) => records.push(record),
+            Err(error) => {
+                tracing::warn!(server = %name, error = %error, "invalid TUI MCP server entry");
+                records.extend(previous.iter().find(|record| record.id.0 == *name).cloned());
+            }
         }
     }
-    config
+    Ok(records)
 }
 
 /// Convert one TUI `mcpServers.<name>` entry into an [`McpServerRecord`].
@@ -626,6 +648,7 @@ mod tests {
     use super::ServerProcessArgs;
     use super::ServerTransportMode;
     use super::merge_tui_settings_mcp_servers;
+    use super::read_tui_mcp_servers;
     use crate::ProtocolSet;
     use clap::Parser;
 
@@ -664,7 +687,8 @@ mod tests {
             auth_ref: None,
         });
 
-        let merged = merge_tui_settings_mcp_servers(config, dir.path());
+        let records = read_tui_mcp_servers(dir.path(), &[]).expect("read settings");
+        let merged = merge_tui_settings_mcp_servers(config, &records);
         let ids: Vec<&str> = merged
             .servers
             .iter()
@@ -692,28 +716,15 @@ mod tests {
     }
 
     #[test]
-    fn tui_settings_missing_or_invalid_file_is_noop() {
+    fn tui_settings_distinguish_missing_and_invalid_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Deliberately empty: no built-in MCP servers.
-        let empty = devo_core::McpConfig {
-            servers: Vec::new(),
-            auto_start: true,
-        };
-        assert_eq!(
-            merge_tui_settings_mcp_servers(empty.clone(), dir.path())
-                .servers
-                .len(),
-            0,
-            "missing settings.json is a no-op"
+        assert!(
+            read_tui_mcp_servers(dir.path(), &[])
+                .expect("missing settings are allowed")
+                .is_empty()
         );
         std::fs::write(dir.path().join("settings.json"), "not json").expect("write invalid");
-        assert_eq!(
-            merge_tui_settings_mcp_servers(empty, dir.path())
-                .servers
-                .len(),
-            0,
-            "invalid settings.json is a no-op"
-        );
+        assert!(read_tui_mcp_servers(dir.path(), &[]).is_err());
     }
 
     #[test]

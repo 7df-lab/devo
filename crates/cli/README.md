@@ -18,9 +18,17 @@ serve both the normal CLI and alias-based helper entry points such as
 devo                         # start the interactive agent UI
 devo resume <session-id>     # resume a saved session
 devo prompt "Explain this"   # run one non-interactive prompt
+devo prompt --verify "Update the parser and test it"  # review tool work once
 devo doctor                  # check configuration and connectivity
 devo upgrade                 # install the latest released version
 ```
+
+Use [verification mode](../../docs/prompt-verification.md) when an unattended
+task needs a final check of the actual output. The same model inspects the
+workspace without seeing its draft. This costs extra model requests and
+tool calls. Verified prompts request interruption of a Python cell after
+180 seconds. Set `--cell-timeout-secs` to adjust the interval or enable
+it for a plain prompt.
 
 First-run provider setup opens automatically. Use `/login` to connect another
 provider and `/model` to choose a model.

@@ -1,5 +1,8 @@
 // @ts-nocheck
 
+import { invocableSkills } from "./skills"
+export { invocableSkills } from "./skills"
+
 import { sessionUsageFromProtocol } from "./native-usage"
 export { sessionUsageFromProtocol, newerSessionUsage, type SessionUsageSummary } from "./native-usage"
 
@@ -57,6 +60,7 @@ import type {
 	ProviderValidateResult,
 	InputModality,
 	UserInput,
+	SkillInfo,
 	TurnStartResult,
 	WorkspaceChangeCoverage,
 	WorkspaceChangeScope,
@@ -91,7 +95,7 @@ import { SessionRosterEvents } from "./session-roster-events"
 export type { SessionRosterChange } from "./session-roster-events"
 
 import type { SessionRosterParams, SessionRosterPage } from "./session-roster"
-export type { Session as NativeSession } from "./generated/native"
+export type { Session as NativeSession, SkillInfo } from "./generated/native"
 export type { SessionRosterParams, SessionRosterPage } from "./session-roster"
 
 /** Legacy undo/redo is not an alias for destructive Native rollback. */
@@ -559,6 +563,8 @@ function sessionConfigOptionsFromModelPreferences(preferences: ModelPreferencesW
 
 
 type LoadedSessionLimit = number | null
+type GoalTransitionParams = { sessionId: string; expectedGoalId?: string }
+
 type SessionSettingsPatch = {
 	modelID?: string
 	reasoningEffort?: string
@@ -579,7 +585,13 @@ type SessionSettingsQueue = {
 }
 
 const SESSION_SETTINGS_RETRY_DELAYS_MS = [250, 1_000, 2_000] as const
+
+function customSkills(skills: SkillInfo[], prefix: "delegate-" | "command-") {
+	return invocableSkills(skills).filter(skill => skill.source === "User" && skill.name.startsWith(prefix))
+}
+
 type PromptPartInput = {
+	name?: string
 	type: string
 	text?: string
 	url?: string
@@ -656,6 +668,7 @@ function userInputsFromPromptParts(parts: PromptPartInput[]): UserInput[] {
 		input.push({ type: "text", text })
 	}
 	for (const part of parts) {
+		if (part.type === "skill" && part.name) input.push({ type: "skill", name: part.name })
 		if (part.type !== "file" || !part.url) continue
 		const path = pathFromFileUri(part.url)
 		if (path) {
@@ -830,10 +843,15 @@ class NativeClient {
 	private configOptionsByDirectory = new Map<string, SessionConfigOption[]>()
 	private pendingPermissions = new Map<string, PendingPermission>()
 	private pendingQuestions = new Map<string, PendingQuestion>()
-	private subscriptions = new Map<string, { subscriptionId: string; cursors: Array<{ streamId: string; seq: number }> }>()
+	private subscriptions = new Map<string, {
+		subscriptionId: string
+		cursors: Array<{ streamId: string; seq: number }>
+		turnRevision: number
+	}>()
 	private subscriptionCursors = new Map<string, Array<{ streamId: string; seq: number }>>()
 	private turnSessions = new Map<string, string>()
-	private activeTurnIds = new Map<string, string>()
+	// A successful status update ends steering before turn/completed confirms the result.
+	private trackedTurns = new Map<string, { id: string; phase: "active" | "awaitingCompletion" }>()
 	private queueEntriesBySession = new Map<string, QueueWireEntry[]>()
 	private queueProjectionRevision = new Map<string, number>()
 	/** Native itemId → callId (for command output deltas). */
@@ -888,24 +906,22 @@ class NativeClient {
 			this.touchNativeSessionActivity(params.sessionId, activityAt)
 			const wasBusy = this.sessionStatuses.get(params.sessionId)?.type === "busy"
 			try {
+				const parts = [...params.parts]
+				if (params.agent?.startsWith("delegate-")) {
+					const skills = customSkills((await this.app.skills()).data, "delegate-")
+					if (!skills.some(skill => skill.name === params.agent)) {
+						throw new Error("The selected subagent is unavailable. Choose a different agent or enable it in Skills.")
+					}
+					parts.push({ type: "skill", name: params.agent })
+				}
 				const result = await this.pushSessionQueue({
 					sessionId: params.sessionId,
-					parts: params.parts,
+					parts,
 					collaborationMode: params.collaborationMode,
 				})
-				if (result.outcome === "started") {
-					const promptStartedAt = Math.max(Date.now(), this.lastEventTime + 1)
-					this.promptStartedAtBySession.set(params.sessionId, promptStartedAt)
-					const busyStatus = { type: "busy" }
-					this.sessionStatuses.set(params.sessionId, busyStatus)
-					this.emit(directory, {
-						type: "session.status",
-						properties: { sessionId: params.sessionId, status: busyStatus },
-					})
-				}
 				return { data: result }
 			} catch (error) {
-				if (!wasBusy && !this.activeTurnIds.has(params.sessionId)) {
+				if (!wasBusy && this.trackedTurns.get(params.sessionId)?.phase !== "active") {
 					this.promptStartedAtBySession.delete(params.sessionId)
 					this.completeOpenAssistantMessages(params.sessionId, directory, activityAt)
 					const idleStatus = { type: "idle" }
@@ -1020,7 +1036,8 @@ class NativeClient {
 			| { sessionId: string; parts: PromptPartInput[] }
 			| { sessionId: string; queueItemId: string }
 		) => {
-			const expectedTurnId = this.activeTurnIds.get(params.sessionId)
+			const tracked = this.trackedTurns.get(params.sessionId)
+			const expectedTurnId = tracked?.phase === "active" ? tracked.id : undefined
 			if ("queueItemId" in params) {
 				return this.session.queue.steer({ ...params, expectedTurnId: expectedTurnId ?? "" })
 			}
@@ -1100,6 +1117,15 @@ class NativeClient {
 			})
 			return { data: session }
 		},
+		setArchived: async (params: { sessionId: string; archived: boolean }) => {
+			const result = await this.requestCanonical("session/archive", params) as { session: Record<string, unknown> }
+			const session = this.rememberNativeSession(result.session)
+			this.emit(session.directory ?? this.options.directory ?? defaultCwd(), {
+				type: "session.updated",
+				properties: { info: session, session },
+			})
+			return { data: session }
+		},
 		delete: async (params: { sessionId: string }) => {
 			await this.requestCanonical("session/delete", { sessionId: params.sessionId })
 			const { directory } = this.forgetSession(params.sessionId)
@@ -1159,6 +1185,18 @@ class NativeClient {
 			throw new Error(SESSION_HISTORY_UNAVAILABLE)
 		},
 		command: async (params: { sessionId: string; command: string; arguments?: string }) => {
+			if (params.command === "compact") return this.session.summarize({ sessionId: params.sessionId })
+			if (params.command.startsWith("command-")) {
+				const commands = customSkills((await this.app.skills()).data, "command-")
+				if (!commands.some(skill => skill.name === params.command)) {
+					throw new Error("The selected command is unavailable. Check Skills and try again.")
+				}
+				await this.session.promptAsync({
+					sessionId: params.sessionId,
+					parts: [{ type: "skill", name: params.command }, { type: "text", text: params.arguments ?? "" }],
+				})
+				return
+			}
 			const suffix = params.arguments ? ` ${params.arguments}` : ""
 			await this.session.promptAsync({
 				sessionId: params.sessionId,
@@ -1283,12 +1321,21 @@ class NativeClient {
 		},
 	}
 
+	private async refreshConfiguration(scope: "project" | "global"): Promise<void> {
+		this.invalidateConfigOptionCaches()
+		await Promise.all([this.app.skills({ forceReload: true }), this.config.providers()])
+		const directory = this.options.directory ?? defaultCwd()
+		this.emit(directory, scope === "project"
+			? { type: "server.instance.disposed", properties: { directory } }
+			: { type: "global.disposed", properties: {} })
+	}
+
 	instance = {
-		dispose: async () => {},
+		dispose: async () => this.refreshConfiguration("project"),
 	}
 
 	global = {
-		dispose: async () => {},
+		dispose: async () => this.refreshConfiguration("global"),
 		event: async () => {
 			await this.ensureKnownSessionSubscriptions()
 			return { stream: this.events }
@@ -1345,24 +1392,54 @@ class NativeClient {
 	}
 
 	command = {
-		list: async () => ({ data: [{ name: "compact", description: "Compact the session" }] }),
+		list: async () => {
+			const skills = customSkills((await this.app.skills()).data, "command-")
+			return { data: [
+				{ name: "compact", description: "Compact the session" },
+				...skills.map(({ name, description }) => ({ name, description })),
+			] }
+		},
 	}
 
 	// User requirement: Desktop's composer status area needs direct goal state
 	// controls, while the existing /goal trigger remains available for entry.
-	private async canonicalGoalTransition(method: string, sessionId: string): Promise<unknown> {
-		const current = (await this.requestCanonical("session/goal/read", {
-			sessionId,
-		})) as { goal?: { id?: string } | null }
-		const expectedGoalId = current.goal?.id
-		if (!expectedGoalId) throw new Error("session has no active goal")
-		return this.requestCanonical(method, {
-			sessionId,
-			expectedGoalId,
-		})
+	private async canonicalGoalTransition(
+		method: string,
+		{ sessionId, expectedGoalId }: GoalTransitionParams,
+	): Promise<unknown> {
+		// Keep the identity the user saw. Looking up a replacement here could
+		// silently apply a delayed click to an entirely different goal.
+		if (!expectedGoalId) {
+			const current = (await this.requestCanonical("session/goal/read", { sessionId })) as {
+				goal?: { id?: string } | null
+			}
+			expectedGoalId = current.goal?.id
+		}
+		if (!expectedGoalId) throw new Error("Session has no active goal")
+		return this.requestCanonical(method, { sessionId, expectedGoalId })
 	}
 
 	goal = {
+		set: async (params: { sessionId: string; objective: string }) => {
+			await this.ensureSessionSubscription(params.sessionId)
+			const result = (await this.requestCanonical("session/goal/set", {
+				sessionId: params.sessionId,
+				objective: params.objective,
+				ifExists: "replace",
+				idempotencyKey: crypto.randomUUID(),
+			})) as { goal: unknown }
+			return { data: result.goal }
+		},
+		update: async (params: { sessionId: string; objective: string; expectedGoalId: string }) => {
+			await this.ensureSessionSubscription(params.sessionId)
+			const result = (await this.requestCanonical("session/goal/update", {
+				sessionId: params.sessionId,
+				expectedGoalId: params.expectedGoalId,
+				patch: { objective: params.objective },
+				idempotencyKey: crypto.randomUUID(),
+			})) as { goal: unknown }
+			return { data: result.goal }
+		},
 		status: async (params: { sessionId: string }) => {
 			try {
 				const result = (await this.requestCanonical("session/goal/read", {
@@ -1377,27 +1454,18 @@ class NativeClient {
 				throw error
 			}
 		},
-		pause: async (params: { sessionId: string }) => {
-			const result = (await this.canonicalGoalTransition(
-				"session/goal/pause",
-				params.sessionId,
-			)) as { goal?: unknown }
-			return { data: result.goal }
-		},
-		resume: async (params: { sessionId: string }) => {
-			const result = (await this.canonicalGoalTransition(
-				"session/goal/resume",
-				params.sessionId,
-			)) as { goal?: unknown }
-			return { data: result.goal }
-		},
-		clear: async (params: { sessionId: string }) => {
-			const result = await this.canonicalGoalTransition(
-				"session/goal/clear",
-				params.sessionId,
-			)
-			return { data: result }
-		},
+		pause: (params: GoalTransitionParams) => this.goalStatusAfter("session/goal/pause", params),
+		resume: (params: GoalTransitionParams) => this.goalStatusAfter("session/goal/resume", params),
+		cancel: (params: GoalTransitionParams) => this.goalStatusAfter("session/goal/cancel", params),
+		complete: (params: GoalTransitionParams) => this.goalStatusAfter("session/goal/complete", params),
+		clear: async (params: GoalTransitionParams) => ({
+			data: await this.canonicalGoalTransition("session/goal/clear", params),
+		}),
+	}
+
+	private async goalStatusAfter(method: string, params: GoalTransitionParams) {
+		const result = (await this.canonicalGoalTransition(method, params)) as { goal?: unknown }
+		return { data: result.goal }
 	}
 
 	find = {
@@ -1464,12 +1532,18 @@ class NativeClient {
 	}
 
 	app = {
-		agents: async () => ({ data: [] }),
-		skills: async () => {
+		agents: async () => {
+			const skills = customSkills((await this.app.skills()).data, "delegate-")
+			return { data: skills.length ? [
+				{ name: "build", mode: "primary", description: "Work directly with Devo" },
+				...skills.map(({ name, description }) => ({ name, description, mode: "primary" })),
+			] : [] }
+		},
+		skills: async (options?: { forceReload?: boolean }) => {
 			const result = (await this.requestCanonical("skill/list", {
 				...(this.options.directory ? { cwd: this.options.directory } : {}),
-				forceReload: false,
-			})) as { skills?: unknown[] }
+				forceReload: options?.forceReload ?? false,
+			})) as { skills?: SkillInfo[] }
 			return { data: result.skills ?? [] }
 		},
 		setSkillEnabled: async (params: { path: string; enabled: boolean }) => {
@@ -1642,7 +1716,10 @@ class NativeClient {
 				...(cursor ? { cursor } : {}),
 				...(params?.limit ? { limit: params.limit } : {}),
 			})) as { data?: Array<Record<string, unknown>>; nextCursor?: string | null }
-			sessions.push(...(result.data ?? []).map((info) => this.rememberNativeSession(info)))
+			// Archived chats must not consume a visible sidebar page. Unbounded
+			// requests (including folder deletion) still get the entire roster.
+			const page = (result.data ?? []).map(info => this.rememberNativeSession(info))
+			sessions.push(...(params?.roots && params.limit && !params.search ? page.filter(session => !session.archived) : page))
 			cursor = result.nextCursor ?? undefined
 			if (params?.limit && !params.search && sessions.length >= params.limit) break
 			if (params?.limit && params.search) {
@@ -1710,7 +1787,6 @@ class NativeClient {
 
 	private dropMissingSession(sessionId: string): void {
 		const { directory } = this.forgetSession(sessionId)
-		this.subscriptions.delete(sessionId)
 		this.sessionSettingsQueues.delete(sessionId)
 		this.emitSessionDeleted(sessionId, directory)
 	}
@@ -1935,13 +2011,19 @@ class NativeClient {
 
     readonly turnRecovery = {
         read: async (sessionId: string) => this.request("turn/recovery/read", { sessionId }),
-        resume: async (sessionId: string, recovery: { turnId: string; revision: number }, idempotencyKey: string) => {
+        resume: async (sessionId: string, recovery: { turnId: string; revision: number }, idempotencyKey: string, parts?: PromptPartInput[]) => {
             const result = await this.request("turn/resume", {
                 sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision, idempotencyKey,
+                ...(parts ? { input: userInputsFromPromptParts(parts) } : {}),
             })
             return result
         },
-        cancel: async (sessionId: string) => this.session.abort({ sessionId }),
+        discard: async (sessionId: string, recovery: { turnId: string; revision: number }) => {
+            const result = await this.request("session/interrupt", { scope: {
+                scope: "recovery", sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
+            } }) as { interrupted: boolean }
+            if (!result.interrupted) throw new Error("Recovery changed. Check the current turn before starting a new task.")
+        },
         subscribe: (listener: () => void) => {
             this.recoveryListeners.add(listener)
             return () => { this.recoveryListeners.delete(listener) }
@@ -1972,6 +2054,7 @@ class NativeClient {
 			this.resumedSessions.clear()
 			this.directorySubscriptions.clear()
 			this.turnSessions.clear()
+			this.trackedTurns.clear()
 			this.nativeItemCallIds.clear()
 			this.referenceSearchSession = null
 			return
@@ -2058,6 +2141,15 @@ class NativeClient {
 		return false
 	}
 
+	private trackActiveTurn(sessionId: string, turnId: string): void {
+		// turn/statusChanged only includes the turn ID, even when a queue response
+		// or subscription snapshot was the first evidence of an active turn.
+		const subscription = this.subscriptions.get(sessionId)
+		if (subscription) subscription.turnRevision++
+		this.turnSessions.set(turnId, sessionId)
+		this.trackedTurns.set(sessionId, { id: turnId, phase: "active" })
+	}
+
 	private handleNativeNotification(method: string, params: unknown): boolean {
 		const value = objectRecord(params) ?? {}
 		if (method === "provider/authStale") {
@@ -2127,8 +2219,14 @@ class NativeClient {
 		}
 		if (method === "session/archived") {
 			const sessionId = String(value.sessionId ?? "")
-			if (sessionId && value.archived === true) {
-				this.sessionStatuses.set(sessionId, { type: "idle" })
+			const current = this.sessions.get(sessionId)
+			if (current && typeof value.archived === "boolean" && current.archived !== value.archived) {
+				const session = { ...current, archived: value.archived }
+				this.sessions.set(sessionId, session)
+				this.emit(session.directory ?? this.options.directory ?? defaultCwd(), {
+					type: "session.updated",
+					properties: { info: session, session },
+				})
 			}
 			return true
 		}
@@ -2142,6 +2240,7 @@ class NativeClient {
 					if (pending.sessionId === sessionId) this.pendingPermissions.delete(approvalId)
 				})
 				this.subscriptions.delete(sessionId)
+				this.trackedTurns.delete(sessionId)
 			}
 			return true
 		}
@@ -2150,17 +2249,19 @@ class NativeClient {
 			const turnId = String(turn?.id ?? value.turnId ?? "")
 			const sessionId = String(turn?.sessionId ?? this.turnSessions.get(turnId) ?? "")
 			if (!sessionId) return true
-			if (turnId) this.turnSessions.set(turnId, sessionId)
 			const directory = this.sessionDirectories.get(sessionId) ?? this.options.directory ?? defaultCwd()
 			const turnStatus = String(turn?.status ?? value.status ?? "")
 			const terminal = method === "turn/completed" || ["completed", "interrupted", "failed"].includes(turnStatus)
+			const tracked = this.trackedTurns.get(sessionId)
+			// A late terminal event must not close the successor's open items or controls.
+			if (terminal && tracked && tracked.id !== turnId) return true
 			// Historical turn/started without a matching terminal must not
 			// resurrect busy after an idle/registry-empty snapshot.
 			if (this.subscriptionReplayDepth > 0 && !terminal) {
 				return true
 			}
 			if ((method === "turn/started" || method === "turn/resumed") && turnId) {
-				this.activeTurnIds.set(sessionId, turnId)
+				this.trackActiveTurn(sessionId, turnId)
 				this.emit(directory, {
 					type: "session.activeTurn",
 					properties: { sessionId: sessionId, turnId: turnId },
@@ -2178,10 +2279,19 @@ class NativeClient {
 				this.touchNativeSessionActivity(sessionId, activityAt)
 			}
 			if (terminal) {
-				this.activeTurnIds.delete(sessionId)
+				const subscription = this.subscriptions.get(sessionId)
+				if (subscription) subscription.turnRevision++
+				const liveSuccess = tracked?.id === turnId && turnStatus === "completed"
+					&& !turn?.error && this.subscriptionReplayDepth === 0
+				if (liveSuccess && method === "turn/statusChanged") {
+					this.trackedTurns.set(sessionId, { id: turnId, phase: "awaitingCompletion" })
+				} else {
+					this.trackedTurns.delete(sessionId)
+				}
+				const liveCompletion = liveSuccess && method === "turn/completed"
 				this.emit(directory, {
 					type: "session.activeTurn",
-					properties: { sessionId: sessionId, turnId: null },
+					properties: { sessionId, turnId: null, ...(liveCompletion ? { completedTurnId: turnId } : {}) },
 				})
 				const startedAt = this.promptStartedAtBySession.get(sessionId) ?? 0
 				this.promptStartedAtBySession.delete(sessionId)
@@ -2582,7 +2692,7 @@ class NativeClient {
 		const activeTurn = objectRecord(data?.active_turn ?? data?.activeTurn)
 		if (activeTurn?.id) {
 			const turnId = String(activeTurn.id)
-			this.activeTurnIds.set(sessionId, turnId)
+			this.trackActiveTurn(sessionId, turnId)
 			this.sessionStatuses.set(sessionId, { type: "busy" })
 			this.emit(directory, {
 				type: "session.status",
@@ -2595,7 +2705,7 @@ class NativeClient {
 			return true
 		}
 		// Registry-empty snapshot: durable InProgress is not live work.
-		this.activeTurnIds.delete(sessionId)
+		this.trackedTurns.delete(sessionId)
 		this.sessionStatuses.set(sessionId, { type: "idle" })
 		this.emit(directory, {
 			type: "session.status",
@@ -2644,7 +2754,7 @@ class NativeClient {
 			throw error
 		}
 		const cursors = result.cursors ?? []
-		this.subscriptions.set(sessionId, { subscriptionId: result.subscriptionId, cursors })
+		this.subscriptions.set(sessionId, { subscriptionId: result.subscriptionId, cursors, turnRevision: 0 })
 		this.subscriptionCursors.set(sessionId, cursors)
 		let snapshotHasActiveTurn = false
 		let sawRegistryEmptySnapshot = false
@@ -2676,7 +2786,7 @@ class NativeClient {
 		}
 		if (sawRegistryEmptySnapshot && !snapshotHasActiveTurn) {
 			const directory = this.sessionDirectories.get(sessionId) ?? this.options.directory ?? defaultCwd()
-			this.activeTurnIds.delete(sessionId)
+			this.trackedTurns.delete(sessionId)
 			this.sessionStatuses.set(sessionId, { type: "idle" })
 			this.emit(directory, {
 				type: "session.status",
@@ -2876,7 +2986,8 @@ class NativeClient {
 			}
 		}
 		this.items.delete(sessionId)
-		this.activeTurnIds.delete(sessionId)
+		this.subscriptions.delete(sessionId)
+		this.trackedTurns.delete(sessionId)
 		this.queueEntriesBySession.delete(sessionId)
 		this.queueProjectionRevision.set(sessionId, (this.queueProjectionRevision.get(sessionId) ?? 0) + 1)
 		return { directory, known }
@@ -3026,7 +3137,13 @@ class NativeClient {
 			input: userInputsFromPromptParts(params.parts),
 			idempotencyKey: crypto.randomUUID(),
 		}
-		let revision = this.queueProjectionRevision.get(params.sessionId) ?? 0
+		const { sessionId } = params
+		const captureProjection = () => {
+			const subscription = this.subscriptions.get(sessionId)
+			const queueRevision = this.queueProjectionRevision.get(sessionId) ?? 0
+			return { subscription, turnRevision: subscription?.turnRevision, queueRevision }
+		}
+		let projection = captureProjection()
 		let result: Record<string, unknown>
 		try {
 			result = await this.requestCanonical("session/queue/push", request) as Record<string, unknown>
@@ -3039,7 +3156,7 @@ class NativeClient {
 			this.resumedSessions.delete(params.sessionId)
 			this.subscriptions.delete(params.sessionId)
 			await this.ensureSessionReady(params.sessionId)
-			revision = this.queueProjectionRevision.get(params.sessionId) ?? 0
+			projection = captureProjection()
 			result = await this.requestCanonical("session/queue/push", request) as Record<string, unknown>
 		}
 		const outcome = String(result.outcome ?? "")
@@ -3047,7 +3164,7 @@ class NativeClient {
 			const entry = objectRecord(result.entry) ?? result
 			const entries = parseQueueWireEntries([entry])
 			if (entries[0]) {
-				if ((this.queueProjectionRevision.get(params.sessionId) ?? 0) === revision) {
+				if ((this.queueProjectionRevision.get(params.sessionId) ?? 0) === projection.queueRevision) {
 					const current = this.queueEntriesForSession(params.sessionId)
 					const merged = [...current.filter((item) => item.queueItemId !== entries[0].queueItemId), entries[0]]
 					this.emitQueueSnapshot(
@@ -3061,15 +3178,26 @@ class NativeClient {
 			return { outcome: "queued", queueItemId: String(entry.queueItemId ?? "") }
 		}
 		const turn = objectRecord(result.turn)
-		if (turn?.id) {
-			this.activeTurnIds.set(params.sessionId, String(turn.id))
-			const directory = this.sessionDirectories.get(params.sessionId) ?? this.options.directory ?? defaultCwd()
+		const started: PromptAsyncOutcome = { outcome: "started", ...(turn?.id ? { turnId: String(turn.id) } : {}) }
+		// A live turn can finish or be superseded before the push reply arrives.
+		// Return the receipt, but only seed active/busy state if both are still current.
+		const subscription = this.subscriptions.get(sessionId)
+		if (subscription !== projection.subscription || subscription?.turnRevision !== projection.turnRevision) {
+			return started
+		}
+		const directory = this.sessionDirectories.get(sessionId) ?? this.options.directory ?? defaultCwd()
+		if (started.turnId) {
+			this.trackActiveTurn(sessionId, started.turnId)
 			this.emit(directory, {
 				type: "session.activeTurn",
-				properties: { sessionId: params.sessionId, turnId: String(turn.id) },
+				properties: { sessionId, turnId: started.turnId },
 			})
 		}
-		return { outcome: "started", ...(turn?.id ? { turnId: String(turn.id) } : {}) }
+		this.promptStartedAtBySession.set(sessionId, Math.max(Date.now(), this.lastEventTime + 1))
+		const status = { type: "busy" }
+		this.sessionStatuses.set(sessionId, status)
+		this.emit(directory, { type: "session.status", properties: { sessionId, status } })
+		return started
 	}
 
 	private rememberConfigOptions(

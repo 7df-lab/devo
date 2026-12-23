@@ -1,7 +1,11 @@
-import { SESSION_HISTORY_UNAVAILABLE } from "@devo-ai/sdk/v2/client"
-import { useAtomValue } from "jotai"
+import { isUserMessageItem, userMessageText, SESSION_HISTORY_UNAVAILABLE } from "@devo-ai/sdk/v2/client"
+import { useAtomValue, useStore } from "jotai"
 import { useCallback, useMemo } from "react"
-import { sessionFamily } from "../atoms/sessions"
+import { toast } from "sonner"
+import { itemsFamily } from "../atoms/messages"
+import { setDraftAtom } from "../atoms/preferences"
+import { sessionActiveTurnFamily, sessionQueueFamily } from "../atoms/queue"
+import { redoTargetFamily, sessionActionPendingFamily, sessionFamily, upsertSessionAtom } from "../atoms/sessions"
 import type { Session } from "../lib/types"
 import { getProjectClient } from "../services/connection-manager"
 import { useServerCommands } from "./use-devo-data"
@@ -33,22 +37,66 @@ export interface UseSessionRevertResult {
 	redo: () => Promise<void>
 }
 
-/** Keep legacy callers disabled until a preview/confirmation rollback UI exists. */
+/** Undo branches the transcript only. The original session and workspace stay intact. */
 export function useSessionRevert(
-	_directory: string | null,
-	_sessionId: string | null,
+	directory: string | null,
+	sessionId: string | null,
+	openSession?: (id: string) => void | Promise<void>,
 ): UseSessionRevertResult {
-	const unavailable = useCallback(async (): Promise<never> => {
-		throw new Error(SESSION_HISTORY_UNAVAILABLE)
-	}, [])
-	return {
-		isReverted: false,
-		revertInfo: undefined,
-		canUndo: false,
-		canRedo: false,
-		undo: unavailable,
-		redo: unavailable,
-	}
+	const store = useStore()
+	const id = sessionId ?? ""
+	const items = useAtomValue(itemsFamily(id))
+	const entry = useAtomValue(sessionFamily(id))
+	const queued = useAtomValue(sessionQueueFamily(id))
+	const active = useAtomValue(sessionActiveTurnFamily(id))
+	const pending = useAtomValue(sessionActionPendingFamily(id))
+	const original = useAtomValue(redoTargetFamily(id))
+	const last = useMemo(() => {
+		for (let i = items.length - 1; i >= 0; i--) {
+			const item = items[i]
+			if (isUserMessageItem(item) && item.item.entry !== "steer") return item
+		}
+	}, [items])
+	const idle = !!(directory && sessionId && openSession && entry?.status.type === "idle"
+		&& !entry.permissions.length && !entry.questions.length && !queued.length && !active && !pending)
+	const canUndo = idle && !!last?.turnId && last.item.origin == null && !last.id.startsWith("optimistic-")
+	const canRedo = idle && !!original
+
+	const undo = useCallback(async () => {
+		if (!openSession) throw new Error(SESSION_HISTORY_UNAVAILABLE)
+		if (!directory || !last?.turnId || !canUndo || store.get(sessionActionPendingFamily(id))) return
+		store.set(sessionActionPendingFamily(id), true)
+		try {
+			const client = getProjectClient(directory)
+			if (!client) throw new Error("Runtime disconnected")
+			const { data } = await client.session.fork({ sessionId: id, atTurnId: last.turnId, cut: "before" })
+			const text = userMessageText(last)
+			store.set(upsertSessionAtom, { session: data, directory })
+			store.set(redoTargetFamily(data.id), id)
+			store.set(setDraftAtom, { key: data.id, text })
+			await openSession(data.id)
+			return text
+		} catch (error) {
+			toast.error("Could not open a conversation branch", { description: String(error) })
+		} finally {
+			store.set(sessionActionPendingFamily(id), false)
+		}
+	}, [canUndo, directory, id, last, openSession, store])
+
+	const redo = useCallback(async () => {
+		if (!openSession) throw new Error(SESSION_HISTORY_UNAVAILABLE)
+		if (!original || !canRedo || store.get(sessionActionPendingFamily(id))) return
+		store.set(sessionActionPendingFamily(id), true)
+		try {
+			await openSession(original)
+		} catch (error) {
+			toast.error("Could not return to the original conversation", { description: String(error) })
+		} finally {
+			store.set(sessionActionPendingFamily(id), false)
+		}
+	}, [canRedo, id, openSession, original, store])
+
+	return { isReverted: !!original, revertInfo: undefined, canUndo, canRedo, undo, redo }
 }
 
 // ============================================================

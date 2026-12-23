@@ -55,8 +55,11 @@ impl ServerRuntime {
         if params.policy == CatalogRefreshPolicy::Force {
             config.refresh_interval_hours = 0;
         }
-        let outcome = self.refresh_remote_catalog(&config).await;
-        let result = match outcome {
+        let (outcome, account) = tokio::join!(
+            self.refresh_remote_catalog(&config),
+            self.refresh_codex_catalog(params.policy),
+        );
+        let mut result = match outcome {
             CatalogRefreshOutcome::Updated { .. } => ModelCatalogRefreshResult {
                 status: CatalogRefreshStatus::Updated,
                 message: None,
@@ -76,6 +79,20 @@ impl ServerRuntime {
                 message: Some(message),
             },
         };
+        // A partial failure must not discard or conceal the successful source.
+        if matches!(account, Ok(Some(CatalogRefreshStatus::Updated))) {
+            self.deps.invalidate_workspace_contexts();
+            if result.status != CatalogRefreshStatus::Failed {
+                result.status = CatalogRefreshStatus::Updated;
+            }
+        } else if account.is_err() {
+            result.status = CatalogRefreshStatus::Failed;
+            let message = "Could not refresh Codex models. Retry or reconnect Codex.";
+            result.message = Some(match result.message {
+                Some(public) => format!("{public} {message}"),
+                None => message.to_owned(),
+            });
+        }
         serde_json::to_value(SuccessResponse {
             id: request_id,
             result,
@@ -90,6 +107,178 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn picker_uses_the_signed_in_directory_even_when_public_refresh_fails() {
+        let home = tempfile::tempdir().expect("home");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let providers = json!({"model":"openai-codex/saved","provider": {"openai-codex": {
+            "name": "Codex",
+            "base_url": format!("http://{address}/account"),
+            "wire_api": "openai_responses",
+            "credential": "work",
+            "models": {
+                "saved": {"origin": "user", "request_model": "saved"},
+                "obsolete": {"origin": "remote"},
+                "internal": {"origin": "user","request_model":"internal"}
+            }
+        }}})
+        .to_string();
+        let provider_path = home.path().join("providers.json");
+        std::fs::write(&provider_path, &providers).unwrap();
+        let auth_path = home.path().join("auth.json");
+        let login = |account: &str| {
+            std::fs::write(&auth_path, json!({"work": {
+                "kind": "oauth", "access": "fixture", "accountId": account, "expiresAt": 4_102_444_800_i64,
+            }}).to_string()).unwrap();
+        };
+        login("first");
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[catalog]\nsource = 'missing-directory.json'\nrefresh_on_startup = false\n",
+        )
+        .unwrap();
+        let source = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /account/models?client_version="));
+            assert!(request.contains("\r\nauthorization: bearer fixture\r\n"));
+            assert!(request.contains("\r\nchatgpt-account-id: first\r\n"));
+            let body = json!({"models": [
+                {"slug":"new", "visibility":"list", "context_window":74000,
+                 "supported_reasoning_levels":[{"effort":"high"},{"effort":"xhigh"}]},
+                {"slug":"internal", "visibility":"hide"}
+            ]})
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let runtime = TestRuntime::noop().runtime(home.path());
+        // Startup normalizes legacy configuration before the first request.
+        let saved_config = std::fs::read(&provider_path).unwrap();
+        let first = runtime
+            .handle_native_catalog_refresh(json!(1), json!({"policy":"ifStale"}))
+            .await;
+        assert_eq!(first["result"]["status"], "failed");
+        let visible = || async {
+            let response = runtime.handle_native_model_list(json!(2), json!({})).await;
+            response["result"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|model| {
+                    model["slug"]
+                        .as_str()?
+                        .strip_prefix("openai-codex/")
+                        .map(str::to_owned)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = std::collections::BTreeSet::from(["new".to_owned(), "saved".to_owned()]);
+        assert_eq!(visible().await, expected);
+        source.await.unwrap();
+        // Direct discovery reuses the picker result, even after the listener exits.
+        let direct = runtime
+            .handle_native_provider_discover(json!(3), json!({"providerId":"openai-codex"}))
+            .await;
+        assert_eq!(direct["result"]["models"]["new"]["contextWindow"], 74000);
+        assert_eq!(direct["result"]["models"]["internal"]["enabled"], false);
+        let retry = runtime
+            .handle_native_catalog_refresh(json!(4), json!({"policy":"force"}))
+            .await;
+        assert!(
+            retry["result"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Codex")
+        );
+        assert_eq!(visible().await, expected);
+        login("second");
+        assert!(!visible().await.contains("new"));
+        login("first");
+        runtime
+            .deps
+            .process_context
+            .reload_provider_router()
+            .await
+            .unwrap();
+        let prefs = runtime
+            .handle_native_model_preferences_read(json!(5), json!({}))
+            .await;
+        let choices = prefs["result"]["preferences"]["availableModels"]
+            .as_array()
+            .expect("account preferences")
+            .iter()
+            .filter_map(|model| {
+                model["value"]
+                    .as_str()?
+                    .strip_prefix("openai-codex/")
+                    .map(str::to_owned)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(choices, expected);
+        let write = |effort: &'static str| {
+            runtime.handle_native_model_preferences_write(
+                json!(6),
+                json!({"patch":{"model":"openai-codex/new", "reasoningEffort":effort}}),
+            )
+        };
+        assert_eq!(write("low").await["error"]["code"], "InvalidParams");
+        assert_eq!(std::fs::read(&provider_path).unwrap(), saved_config);
+        let selected = write("xhigh").await;
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(provider_path).unwrap()).unwrap();
+        let models = &stored["provider"]["openai-codex"]["models"];
+        assert_eq!(
+            models["new"]["reasoning_capability"],
+            json!({"levels":["high","xhigh"]})
+        );
+        assert_eq!(models["new"]["request_model"], "new");
+        assert_eq!(models["new"]["context_window"], 74000);
+        assert!(models["new"].get("metadata").is_none());
+        let selection = &selected["result"]["preferences"];
+        assert_eq!(
+            json!([selection["model"], selection["reasoningEffort"]]),
+            json!(["openai-codex/new", "xhigh"])
+        );
+
+        // Reopening a workspace projects saved models into legacy overrides.
+        // Those old levels must not replace a newer account restriction.
+        let binding = runtime
+            .deps
+            .config_store
+            .lock()
+            .unwrap()
+            .effective_config()
+            .provider_catalog
+            .providers["openai-codex"]
+            .clone();
+        let scope = devo_core::CodexCatalogScope::resolve(home.path(), &binding).unwrap();
+        scope.publish(
+            serde_json::from_value(json!({"new":{
+                "reasoningCapability":{"levels":["medium"]},
+                "defaultReasoningEffort":"medium"
+            }}))
+            .unwrap(),
+        );
+        runtime.deps.invalidate_workspace_contexts();
+        let refreshed = runtime
+            .handle_native_model_preferences_read(json!(7), json!({"cwd":home.path()}))
+            .await;
+        let prefs = &refreshed["result"]["preferences"];
+        assert_eq!(
+            json!([prefs["model"], prefs["reasoningEffort"]]),
+            json!(["openai-codex/new", "medium"])
+        );
+    }
 
     #[tokio::test]
     async fn refresh_fetches_remote_then_uses_ttl_and_force_bypasses_it() {
@@ -172,6 +361,63 @@ mod tests {
         assert_eq!(failed["result"]["status"], "failed");
         let after_failure = runtime.handle_native_model_list(json!(6), json!({})).await;
         assert_eq!(listed["result"], after_failure["result"]);
+    }
+
+    #[tokio::test]
+    async fn process_default_uses_the_connection_and_follows_a_workspace_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("public.json");
+        std::fs::write(
+            &source,
+            json!({"api": {
+                "npm": "@ai-sdk/openai", "models": {"template": {"tool_call":true}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[catalog]\nsource = '{}'\noffline = true\n",
+                source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("providers.json"),
+            json!({"provider":{"work":{
+                "base_url":"http://127.0.0.1:1/v1", "wire_api":"openai_chat_completions",
+                "models":{"first":{}, "second":{}}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = TestRuntime::noop().runtime(home.path());
+        runtime
+            .deps
+            .process_context
+            .reload_provider_router()
+            .await
+            .unwrap();
+        let refresh = runtime
+            .handle_native_catalog_refresh(json!(1), json!({"policy":"force"}))
+            .await;
+        assert_eq!(refresh["result"]["status"], "updated");
+        let current = || async {
+            let read = runtime
+                .handle_native_model_preferences_read(json!(2), json!({}))
+                .await;
+            read["result"]["preferences"]["model"].clone()
+        };
+        assert_eq!(current().await, "work/first");
+        let change = runtime
+            .handle_native_model_preferences_write(
+                json!(3),
+                json!({"cwd":home.path(),"patch":{"model":"work/second"}}),
+            )
+            .await;
+        assert_eq!(change["result"]["preferences"]["model"], "work/second");
+        assert_eq!(current().await, "work/second");
     }
 
     #[tokio::test]

@@ -1232,6 +1232,7 @@ fn format_protocol_error_code(code: &ProtocolErrorCode) -> &'static str {
         ProtocolErrorCode::TurnNotFound => "turn_not_found",
         ProtocolErrorCode::GoalNotFound => "goal_not_found",
         ProtocolErrorCode::TurnAlreadyRunning => "turn_already_running",
+        ProtocolErrorCode::TurnRecoveryRequired => "turn_recovery_required",
         ProtocolErrorCode::ApprovalNotFound => "approval_not_found",
         ProtocolErrorCode::PolicyDenied => "policy_denied",
         ProtocolErrorCode::ContextLimitExceeded => "context_limit_exceeded",

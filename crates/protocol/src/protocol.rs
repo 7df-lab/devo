@@ -63,6 +63,8 @@ pub enum ProtocolErrorCode {
     GoalNotFound,
     #[error("TurnAlreadyRunning")]
     TurnAlreadyRunning,
+    #[error("TurnRecoveryRequired")]
+    TurnRecoveryRequired,
     #[error("ApprovalNotFound")]
     ApprovalNotFound,
     #[error("PolicyDenied")]

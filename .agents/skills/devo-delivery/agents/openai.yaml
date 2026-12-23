@@ -1,0 +1,4 @@
+interface:
+  display_name: "Devo Delivery"
+  short_description: "Design, build, verify and repair changes to Devo"
+  default_prompt: "Use $devo-delivery to implement the request, check the user experience and fix any issues."

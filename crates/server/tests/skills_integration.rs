@@ -792,7 +792,7 @@ async fn skills_list_returns_user_and_workspace_skills() -> Result<()> {
 }
 
 #[tokio::test]
-async fn skill_list_force_reload_rediscovers_new_workspace_skill() -> Result<()> {
+async fn skill_list_force_reload_keeps_known_skills_through_a_partial_write() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let user_skill_root = temp_dir.path().join("user-skills");
     let workspace_root = temp_dir.path().join("workspace");
@@ -850,6 +850,7 @@ async fn skill_list_force_reload_rediscovers_new_workspace_skill() -> Result<()>
     );
 
     let bravo_skill_path = create_skill(&workspace_skill_root, "bravo", "# Bravo\n\nSecond skill.");
+    std::fs::write(&alpha_skill_path, "---\nname: alpha\n")?;
     let second_response = runtime
         .handle_incoming(
             connection_id,
@@ -857,13 +858,13 @@ async fn skill_list_force_reload_rediscovers_new_workspace_skill() -> Result<()>
                 "id": 5,
                 "method": "skill/list",
                 "params": {
-                    "cwd": workspace_root,
+                    "cwd": workspace_root.clone(),
                     "forceReload": true,
                 }
             }),
         )
         .await
-        .context("second skill/list response")?;
+        .context("skill/list during an incomplete write")?;
     let second_result: devo_protocol::native::rpc_admin::SkillListResult =
         serde_json::from_value(second_response["result"].clone())?;
     let second_skills = second_result
@@ -875,21 +876,7 @@ async fn skill_list_force_reload_rediscovers_new_workspace_skill() -> Result<()>
     assert_eq!(
         second_skills,
         vec![
-            SkillRecord {
-                id: "alpha".into(),
-                name: "alpha".into(),
-                description: skill_description(&native_alpha_skill_path),
-                short_description: None,
-                interface: None,
-                dependencies: None,
-                path: native_alpha_skill_path,
-                enabled: true,
-                source: SkillSource::Workspace {
-                    cwd: workspace_root.clone(),
-                },
-                scope: SkillScope::Repo,
-                plugin_id: None,
-            },
+            first_skills[0].clone(),
             SkillRecord {
                 id: "bravo".into(),
                 name: "bravo".into(),
@@ -900,12 +887,34 @@ async fn skill_list_force_reload_rediscovers_new_workspace_skill() -> Result<()>
                 path: native_bravo_skill_path,
                 enabled: true,
                 source: SkillSource::Workspace {
-                    cwd: workspace_root,
+                    cwd: workspace_root.clone(),
                 },
                 scope: SkillScope::Repo,
                 plugin_id: None,
             },
         ]
+    );
+    std::fs::remove_file(&alpha_skill_path)?;
+    let removed = runtime
+        .handle_incoming(
+            connection_id,
+            serde_json::json!({
+                "id": 6,
+                "method": "skill/list",
+                "params": {"cwd": workspace_root, "forceReload": true},
+            }),
+        )
+        .await
+        .context("skill/list after removal")?;
+    let removed: devo_protocol::native::rpc_admin::SkillListResult =
+        serde_json::from_value(removed["result"].clone())?;
+    assert_eq!(
+        removed
+            .skills
+            .into_iter()
+            .map(SkillRecord::from)
+            .collect::<Vec<_>>(),
+        second_skills[1..],
     );
     Ok(())
 }
@@ -915,20 +924,21 @@ async fn turn_start_resolves_skill_content_into_model_request() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let user_skill_root = temp_dir.path().join("user-skills");
     let workspace_root = temp_dir.path().join("workspace");
-    let skill_path = create_skill(
-        &user_skill_root,
-        "rust-docs",
-        "# Rust Docs\n\nPrefer `cargo test` before `cargo fmt`.",
-    );
     let provider = Arc::new(CapturingProvider::default());
     let runtime = build_runtime(
         temp_dir.path(),
-        user_skill_root,
+        user_skill_root.clone(),
         Some(workspace_root.clone()),
         provider.clone(),
     );
     let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
     let session_id = start_session(&runtime, connection_id, &workspace_root).await?;
+
+    let skill_path = create_skill(
+        &user_skill_root,
+        "rust-docs",
+        "# Rust Docs\n\nPrefer `cargo test` before `cargo fmt`.",
+    );
 
     let response = runtime
         .handle_incoming(

@@ -132,6 +132,7 @@ pub struct TestRuntime {
     provider_router: Option<Arc<dyn ProviderRouter>>,
     registry: Arc<ToolRegistry>,
     mcp_manager: Arc<dyn McpManager>,
+    reload_mcp_from_disk: bool,
     default_model: String,
     model_catalog: Arc<dyn ModelCatalog>,
     skill_catalog: Option<Box<dyn SkillCatalog + Send>>,
@@ -150,6 +151,7 @@ impl TestRuntime {
             provider_router: None,
             registry: Arc::new(ToolRegistry::new()),
             mcp_manager: empty_mcp_manager(),
+            reload_mcp_from_disk: false,
             default_model: "test-model".to_string(),
             model_catalog: Arc::new(PresetModelCatalog::default()),
             skill_catalog: None,
@@ -226,6 +228,11 @@ impl TestRuntime {
         self
     }
 
+    pub fn with_mcp_file_reload(mut self) -> Self {
+        self.reload_mcp_from_disk = true;
+        self
+    }
+
     pub fn skills(mut self, skills: SkillsConfig) -> Self {
         self.skills = skills;
         self
@@ -289,7 +296,9 @@ impl TestRuntime {
             self.agents_md,
             config_store,
         ));
-        ServerRuntimeDependencies::new(process_context, db)
+        let mut deps = ServerRuntimeDependencies::new(process_context, db);
+        deps.reload_mcp_from_disk = self.reload_mcp_from_disk;
+        deps
     }
 
     pub fn runtime(mut self, data_root: &Path) -> Arc<ServerRuntime> {

@@ -31,6 +31,8 @@ impl ServerRuntime {
                 format!("invalid mcp/list params: {error}"),
             );
         }
+        self.live_mcp_manager(&self.deps.process_context, None)
+            .await;
 
         match self.mcp_server_infos().await {
             Ok(servers) => serde_json::to_value(SuccessResponse {
@@ -71,7 +73,9 @@ impl ServerRuntime {
             );
         }
         let server_id = McpServerId(name.to_string());
-        let manager = &self.deps.process_context.mcp_manager;
+        let manager = self
+            .live_mcp_manager(&self.deps.process_context, None)
+            .await;
 
         let statuses = match manager.statuses().await {
             Ok(statuses) => statuses,
@@ -182,6 +186,8 @@ impl ServerRuntime {
             );
         }
 
+        self.live_mcp_manager(&self.deps.process_context, None)
+            .await;
         let mut contexts = Vec::new();
         for handle in self.list_session_handles().await {
             if let Some(context) = handle.runtime_context().await {

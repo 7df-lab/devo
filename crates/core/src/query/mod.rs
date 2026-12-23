@@ -4,6 +4,7 @@
 //! token estimates, stream consumption, and model-turn continuation quirks
 //! from the orchestration loop in this file.
 
+mod completion_review;
 mod context_recovery;
 mod event;
 mod kernel_brief;
@@ -86,6 +87,7 @@ use crate::context::AgentsMdManager;
 use crate::context::ContextualUserFragment;
 use crate::context::SessionContext;
 use crate::context::TurnContext;
+use crate::context::extensions::{EXTENSION_UPDATES, ExtensionCatalog};
 use crate::context::load_workspace_instructions;
 use crate::context::turn_aborted::TurnAborted;
 use crate::history::ContextView;
@@ -216,7 +218,7 @@ fn preserve_full_tool_result(tool_name: Option<&str>) -> bool {
 fn insert_subagent_request_reminders(messages: &mut Vec<RequestMessage>) {
     let insert_at = messages
         .iter()
-        .rposition(is_user_text_message)
+        .rposition(is_visible_user_text_message)
         .unwrap_or(messages.len());
     messages.splice(
         insert_at..insert_at,
@@ -279,6 +281,7 @@ fn is_injected_context_message(message: &RequestMessage) -> bool {
                     || trimmed.starts_with("<live_python_names>")
                     || trimmed.starts_with("<background_work_results>")
                     || trimmed.starts_with("<available_skills>")
+                    || trimmed.starts_with(EXTENSION_UPDATES)
                     || trimmed.starts_with("<language_preference>")
                     || trimmed.starts_with("<context_changes>")
                     || trimmed.starts_with("<user_instructions_updates>")
@@ -360,6 +363,9 @@ pub async fn query(
     if turn_user_inputs.is_empty() {
         // Standalone callers can enter the loop with several user parts followed by tool results.
         let messages = session.prompt_source_messages();
+        let messages = messages
+            .strip_suffix(options.recovery_user_inputs.as_slice())
+            .unwrap_or(messages);
         let is_human = crate::history::compaction::is_user_message;
         if let Some(last) = messages.iter().rposition(is_human) {
             let first = messages[..last]
@@ -374,6 +380,12 @@ pub async fn query(
             );
         }
     }
+    turn_user_inputs.extend(
+        options
+            .recovery_user_inputs
+            .into_iter()
+            .flat_map(crate::response_item::message_to_response_items),
+    );
     let compaction_provider = options
         .compaction_provider
         .as_ref()
@@ -401,11 +413,14 @@ pub async fn query(
             &session.cwd,
             current_agents_snapshot.clone(),
             session.config.available_skills_instructions.clone(),
+            session.config.available_skill_entries.clone(),
         ));
     }
-    // Skills are live catalog state, unlike the locked workspace/model snapshot.
-    if let Some(context) = session.session_context.as_mut() {
-        context.available_skills = session.config.available_skills_instructions.clone();
+    // Capture the initial extension prefix only before the first request.
+    if session.latest_turn_context.is_none()
+        && session.turn_count == 0
+        && let Some(context) = session.session_context.as_mut()
+    {
         context.installed_python_skills = session.config.installed_python_skills.clone();
     }
     let current_turn_context =
@@ -468,6 +483,14 @@ pub async fn query(
         }
     }
 
+    let headless = matches!(options.agent_identity, crate::AgentPromptIdentity::Headless);
+    if headless && let Some(instructions) = options.completion_review {
+        continuation_policy.completion_review = Some(completion_review::ReviewSeed::capture(
+            session,
+            instructions,
+        ));
+    }
+
     loop {
         if let Some(boundary) = &options.inbox_boundary {
             boundary().await.map_err(AgentError::Provider)?;
@@ -502,6 +525,11 @@ pub async fn query(
                 applied_live_generation = live.generation;
             }
         }
+        ExtensionCatalog::append_updates(
+            session,
+            &session_context,
+            options.mcp_server_names.as_deref(),
+        );
         session.turn_count += 1;
         let turn_span = info_span!(
             "turn",
@@ -517,6 +545,7 @@ pub async fn query(
         let request_system = {
             let mut system = session_context
                 .build_system_prompt_for_agent(session.collaboration_mode, &options.agent_identity);
+            let base_len = system.len();
             if turn_config.web_search.is_provider() {
                 if !system.trim().is_empty() {
                     system.push_str("\n\n");
@@ -577,6 +606,11 @@ pub async fn query(
                 system.push_str(
                     "Configured MCP web fetch is available through Python as `await rlm.web_fetch(url)`. Use it to retrieve a specific URL when needed.",
                 );
+            }
+            // Hosted search already includes attribution in its description.
+            if system.len() > base_len && !turn_config.web_search.is_provider() {
+                system.push_str("\n\n");
+                system.push_str(crate::tools::websearch_prompt::WEB_ATTRIBUTION.trim_end());
             }
             Some(system).filter(|system| !system.trim().is_empty())
         };
@@ -682,7 +716,7 @@ pub async fn query(
         let reusable_request = options.last_model_request.as_ref().map(|_| request.clone());
         kernel_brief::insert_live_brief(
             &history,
-            runtime.context().kernel.as_deref(),
+            runtime.context().active_kernel().as_deref(),
             &mut request.messages,
         )
         .await;
@@ -949,6 +983,14 @@ pub async fn query(
         match continuation {
             TurnContinuation::RunTools => {}
             TurnContinuation::Continue => continue,
+            TurnContinuation::StartReview(seed) => {
+                seed.start(session);
+                accepted_prefix = None;
+                pending_usage = None;
+                last_batch_signature = None;
+                identical_batch_streak = 0;
+                continue;
+            }
             TurnContinuation::ContinueWithMessage(message) => {
                 session.push_message(message);
                 continue;
@@ -978,6 +1020,21 @@ pub async fn query(
                 {
                     emit_query_event(&on_event, QueryEvent::ModelResponseCompleted).await;
                     continue;
+                }
+                // One-shot callers have no follow-up inbox. An earlier draft or
+                // hidden reasoning cannot stand in for the final response.
+                if headless && !has_visible_assistant_text {
+                    session.end_turn();
+                    if options
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(AgentError::Aborted);
+                    }
+                    return Err(AgentError::Provider(anyhow::anyhow!(
+                        "provider completed without a visible final answer"
+                    )));
                 }
                 if let Some(journal) = &options.journal
                     && !options

@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use devo_core::durable_execution::{
-    ExecutionRecord, ExecutionReplay, ToolIntentJournal, read_execution_replay_for_session,
-};
+use devo_core::durable_execution::{ExecutionRecord, ExecutionReplay, ToolIntentJournal};
 use devo_core::{InternalRecord, RolloutLine};
 use devo_protocol::native::ids::{SessionId, TurnId};
 use tokio::sync::Mutex;
@@ -44,8 +42,9 @@ impl ToolIntentJournal for RolloutToolJournal {
         let path = self.path.clone();
         let turn_id = self.turn_id;
         let session_id = self.session_id;
+        let store = self.runtime.rollout_store();
         tokio::task::spawn_blocking(move || {
-            read_execution_replay_for_session(&path, &turn_id, &session_id)
+            store.read_execution_replay_for_session(&path, &turn_id, &session_id)
         })
         .await?
     }
@@ -53,15 +52,7 @@ impl ToolIntentJournal for RolloutToolJournal {
     async fn commit(&self, record: ExecutionRecord) -> anyhow::Result<()> {
         let mut committed = self.committed.lock().await;
         if committed.is_none() {
-            let path = self.path.clone();
-            let turn_id = self.turn_id;
-            let session_id = self.session_id;
-            *committed = Some(
-                tokio::task::spawn_blocking(move || {
-                    read_execution_replay_for_session(&path, &turn_id, &session_id)
-                })
-                .await??,
-            );
+            *committed = Some(self.replay().await?);
         }
         let previous = committed.as_ref().expect("journal initialized");
         let record = encode_prompt_checkpoint(previous, record);

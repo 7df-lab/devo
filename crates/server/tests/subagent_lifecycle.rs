@@ -67,7 +67,10 @@ async fn spawn_agent_generates_unique_child_name() -> Result<()> {
     let parent_session_id = start_parent_session(&runtime, connection_id, data_root.path()).await?;
 
     let first = timeout(
-        Duration::from_millis(250),
+        // Both provider streams stay pending indefinitely. Requiring both
+        // children to be running below checks that admission is independent
+        // of completion even when persisting a session takes time.
+        Duration::from_secs(/*secs*/ 5),
         spawn_child(&runtime, connection_id, parent_session_id),
     )
     .await
@@ -244,7 +247,18 @@ async fn two_rlm_spawns_in_one_ipython_cell_do_not_deadlock_parent_turn() -> Res
     )
     .await?;
 
-    wait_for_parent_turn_completed(&mut notifications_rx, parent_session_id).await?;
+    // This cell starts two independent workers before the parent can finish.
+    let completed = support::wait_for_session_notification_with_timeout(
+        &mut notifications_rx,
+        "turn/completed",
+        parent_session_id,
+        Duration::from_secs(/*secs*/ 15),
+    )
+    .await?;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
     wait_for_task_stream_calls(&provider, 4).await?;
 
     let requests = provider.task_requests();

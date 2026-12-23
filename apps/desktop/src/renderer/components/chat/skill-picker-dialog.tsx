@@ -17,6 +17,8 @@ import { Button } from "@devo/ui/components/button"
 import { Input } from "@devo/ui/components/input"
 import { ScrollArea } from "@devo/ui/components/scroll-area"
 import { cn } from "@devo/ui/lib/utils"
+import type { SkillInfo } from "@devo-ai/sdk/v2/client"
+import { invocableSkills } from "@devo-ai/sdk/v2/skills"
 import { useQuery } from "@tanstack/react-query"
 import fuzzysort from "fuzzysort"
 import { BookOpenIcon, SearchIcon } from "lucide-react"
@@ -38,7 +40,7 @@ interface SkillPickerDialogProps {
 	onOpenChange: (open: boolean) => void
 	/** Project directory for fetching skills */
 	directory: string | null
-	/** Called when a skill is selected — inserts `/skillname ` into input */
+	/** Called when a skill is selected — inserts `$skillname ` into input */
 	onSelect: (skillName: string) => void
 }
 
@@ -49,25 +51,33 @@ interface SkillPickerDialogProps {
 function useSkills(directory: string | null, enabled: boolean) {
 	const { data, isLoading, isError, isFetching, refetch } = useQuery({
 		queryKey: ["skills", directory],
-		queryFn: async () => {
+		queryFn: async (): Promise<SkillInfo[]> => {
 			const client = getProjectClient(directory!)
-			if (!client) return []
+			if (!client) throw new Error("Reconnect to load skills.")
 			const result = await client.app.skills()
-			return ((result.data ?? []) as Array<Record<string, unknown>>)
-				.filter((skill) => skill.enabled !== false)
-				.map((skill) => ({
-					name: String(skill.name ?? ""),
-					description: String(
-						skill.shortDescription ?? skill.short_description ?? skill.description ?? "",
-					),
-					location: String(skill.path ?? skill.location ?? ""),
-				})) as Skill[]
+			return result.data ?? []
 		},
 		enabled: !!directory && enabled,
 		staleTime: 30_000,
 	})
 
-	return { skills: data ?? [], isLoading, isError, isFetching, refetch }
+	const selection = useMemo(() => {
+		const records = data ?? []
+		const choices = invocableSkills(records)
+		const available = new Set(choices.map(skill => skill.name))
+		const conflicts = new Set(records
+			.filter(skill => skill.enabled !== false && skill.name && !available.has(skill.name))
+			.map(skill => skill.name))
+		return {
+			skills: choices.map(skill => ({
+				name: skill.name,
+				description: skill.shortDescription ?? skill.description ?? "",
+				location: skill.path ?? "",
+			})),
+			conflicts: Array.from(conflicts),
+		}
+	}, [data])
+	return { ...selection, isLoading, isError, isFetching, refetch }
 }
 
 // ============================================================
@@ -85,7 +95,7 @@ export const SkillPickerDialog = memo(function SkillPickerDialog({
 	const searchRef = useRef<HTMLInputElement>(null)
 	const listRef = useRef<HTMLDivElement>(null)
 
-	const { skills, isLoading, isError, isFetching, refetch } = useSkills(directory, open)
+	const { skills, conflicts, isLoading, isError, isFetching, refetch } = useSkills(directory, open)
 
 	// Fuzzy filter
 	const filtered = useMemo<Skill[]>(() => {
@@ -203,7 +213,13 @@ export const SkillPickerDialog = memo(function SkillPickerDialog({
 							</div>
 						)}
 
-						{!isLoading && !isError && filtered.length === 0 && (
+						{!isError && conflicts.length > 0 && (
+							<p role="status" className="break-words px-3 py-2 text-xs text-muted-foreground">
+								Duplicate skill names are unavailable. Rename or remove a copy of {conflicts.join(", ")}.
+							</p>
+						)}
+
+						{!isLoading && !isError && filtered.length === 0 && (search || conflicts.length === 0) && (
 							<div className="py-8 text-center text-sm text-muted-foreground">
 								{search ? "No skills found" : "No skills available"}
 							</div>

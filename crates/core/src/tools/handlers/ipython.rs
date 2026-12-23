@@ -85,6 +85,11 @@ impl ToolHandler for IpythonHandler {
                 "ipython tool requires a session kernel (execution_surface=Rlm)".into(),
             )
         })?;
+        if kernel.lifetime_token().is_cancelled() {
+            return Err(ToolCallError::InternalError(
+                "The Python kernel has stopped. No code was submitted.".into(),
+            ));
+        }
 
         let started = std::time::Instant::now();
         let first_wait = std::time::Duration::from_millis(effective_first_wait_ms(
@@ -109,7 +114,9 @@ impl ToolHandler for IpythonHandler {
                 biased;
                 () = ctx.cancel_token.cancelled() => {
                     let _ = inflight.interrupt().await;
-                    let _ = inflight.wait_until_done().await;
+                    // Synchronous or native code can ignore the interrupt.
+                    // Keep its stream exclusive without blocking cancellation.
+                    inflight.park(|_id, _result| {});
                     return Err(ToolCallError::Cancelled);
                 }
                 outcome = inflight.wait_for(wait_budget) => {
@@ -177,11 +184,18 @@ impl ToolHandler for IpythonHandler {
                         }
                         PythonCellWatchAction::Cancel => {
                             let _ = inflight.interrupt().await;
-                            let duration_ms = started.elapsed().as_millis() as u64;
-                            // Interrupt is best-effort; do not block the tool on Done.
-                            // Park the collector so the execute gate still releases.
-                            inflight.park(|_id, _result| {});
                             let mut cancelled = snapshot;
+                            if let Some(watch) = &ctx.python_cell_watch
+                                && let Some(notice) = watch.after_interrupt(kernel, &inflight).await
+                            {
+                                if !cancelled.stderr.is_empty() {
+                                    cancelled.stderr.push('\n');
+                                }
+                                cancelled.stderr.push_str(&notice);
+                            }
+                            let duration_ms = started.elapsed().as_millis() as u64;
+                            // The collector owns the execute gate until done or EOF.
+                            inflight.park(|_id, _result| {});
                             cancelled.status = "cancelled".into();
                             return Ok(build_ipython_result(
                                 cancelled,
@@ -373,7 +387,14 @@ fn build_ipython_result(
             text.push_str(&tb);
         }
     }
-    if text.is_empty() {
+    if let Some(reason) = status_override {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "Python cell {reason} after {duration_ms} ms. Interruption is best-effort. Check for partial changes or running children before continuing. Use a smaller probe or a subprocess with a timeout."
+        ));
+    } else if text.is_empty() {
         text = format!("(status: {status})");
     }
 

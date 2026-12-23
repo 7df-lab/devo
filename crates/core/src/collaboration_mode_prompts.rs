@@ -47,6 +47,17 @@ mod tests {
     }
 
     #[test]
+    fn build_keeps_analysis_only_requests_read_only() {
+        let prompt = mode_introductions_prompt(devo_protocol::CollaborationMode::Build);
+        assert!(prompt.contains("The user's request defines the authorized scope"));
+        assert!(prompt.contains("grants no additional permission"));
+        assert!(prompt.contains("discussion, planning, investigation or review"));
+        assert!(prompt.contains("without editing files"));
+        assert!(prompt.contains("When implementation is requested"));
+        assert!(!prompt.contains("Execute the task independently, end to end"));
+    }
+
+    #[test]
     fn build_assumptions_do_not_replace_approval() {
         let prompt = mode_introductions_prompt(devo_protocol::CollaborationMode::Build);
         assert_eq!(prompt.matches("reasonable assumptions").count(), 1);
@@ -55,6 +66,9 @@ mod tests {
         assert!(prompt.contains("low-risk, reversible implementation details"));
         assert!(!prompt.contains("at least one"));
         assert!(prompt.contains("await rlm.update_plan"));
+        assert!(prompt.contains("outside the deliverables"));
+        assert!(prompt.contains("preserve pre-existing work"));
+        assert!(prompt.contains("compare timings"));
         assert!(!prompt.contains("consider it accepted"));
         assert!(!prompt.contains("no more than 60 seconds"));
     }

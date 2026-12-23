@@ -2,6 +2,12 @@
 mcp>=2,<3
 tyro
 dill==0.4.1
+# Offline Word, PowerPoint and Excel skills.
+python-docx>=1.2,<2
+python-pptx>=1.0.2,<2
+openpyxl>=3.1.5,<4
+lxml>=5,<7
+defusedxml>=0.7.1,<1
 # Pin the latest available binary wheels for each release architecture.
 cryptography==48.0.1 ; sys_platform == 'darwin'
 cryptography==46.0.3 ; sys_platform == 'win32' and platform_machine == 'ARM64'

@@ -161,6 +161,10 @@ export function nativeItemToAgentMessages(envelope: unknown): AgentMessageLike[]
     for (const c of parts) {
       if (!c || typeof c !== "object") continue;
       const part = c as Record<string, unknown>;
+      if (part.type === "skill" && typeof part.name === "string") {
+        content.push({ type: "text", text: `/skill:${part.name}` });
+        continue;
+      }
       if (
         part.type === "text" ||
         (part.text != null && part.type !== "localImage" && part.type !== "image")

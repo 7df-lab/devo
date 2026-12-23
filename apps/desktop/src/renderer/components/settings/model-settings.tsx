@@ -27,7 +27,6 @@ import {
 	Settings2Icon,
 } from "lucide-react"
 import { useCallback, useMemo, useRef, useState } from "react"
-import { useNavigate } from "@tanstack/react-router"
 import {
 	effectiveContextWindowTokens,
 	formatContextWindowLabel,
@@ -69,13 +68,12 @@ function stabilizeModelOrder(previous: string[] | undefined, ids: string[]): str
 	return ordered
 }
 
-export function ModelSettings() {
+export function ModelSettings({ onManageProviders }: { onManageProviders: () => void }) {
 	const { data: catalog, loading, error, reload } = useProviderCatalog()
 	const [search, setSearch] = useState("")
 	const [togglingModels, setTogglingModels] = useState<Set<string>>(new Set())
 	const [editing, setEditing] = useState<ModelRow | null>(null)
 	const [addingTo, setAddingTo] = useState<CatalogProviderInfo | null>(null)
-	const navigate = useNavigate()
 	/** Per-provider model id order so enable/disable does not reshuffle the list. */
 	const modelOrderRef = useRef<Map<string, string[]>>(new Map())
 
@@ -245,7 +243,7 @@ export function ModelSettings() {
 						<Button
 							variant="outline"
 							size="sm"
-							onClick={() => navigate({ to: "/settings/providers" })}
+							onClick={onManageProviders}
 						>
 							<PlugZapIcon data-icon="inline-start" />
 							Go to Providers

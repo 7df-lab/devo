@@ -262,7 +262,7 @@ async function run() {
         await waitFor("idle refine no-op", (events, text) => refineProvider.calls === 1 && completed(events, "refinement") && text.includes("no changes needed"));
         const failedStart = records().length;
         await send("/refine");
-        await waitFor("refine failure visible", (events, text) => refineProvider.calls === 2 && completed(events.slice(failedStart), "warning") && text.includes("was not applied"));
+        await waitFor("refine failure visible", (events, text) => refineProvider.calls === 2 && completed(events.slice(failedStart), "warning") && text.includes("INVALID_REQUEST_ERROR"));
         await send("Hold this turn for deferred refine.");
         await waitFor("held active turn", events => refineProvider.turnStarted && events.some(r => r.method === "turn/started"));
         const queuedStart = records().length;

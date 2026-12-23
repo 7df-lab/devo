@@ -42,6 +42,21 @@ cd apps/tui && npm start
 
 Config/auth: `DEVO_CODING_AGENT_DIR` / `PRIME_AGENT_CODING_AGENT_DIR` → `~/.devo` (never `~/.prime`).
 
+## Skills and session controls
+
+- Run `/skills office` to find Word (.docx), PowerPoint (.pptx), and Excel
+  (.xlsx). For example, `/skill:word Draft a project brief` sends the selected
+  skill and the task together. Use `/skills` to find additional installed
+  skills, including commands and delegation templates created in Desktop.
+- Use `/skills disable <name>` and `/skills enable <name>` to change availability.
+  The **Built-in skill shortcuts** setting only controls autocomplete.
+- Pick models with `/scoped-models`. Save the list in that selector to reuse
+  it in future sessions. Switch between the full list and your selection
+  with Alt+S in `/model`. Unsaved changes and tree labels belong to the
+  current session while the TUI is running.
+- Run `/autonomous status` to inspect the current goal. The `on` and `off`
+  arguments resume and pause it. Use `/goal <objective>` to start one.
+
 ## Tool output
 
 Web search, web fetch, and other provider-hosted tools use the same call/result

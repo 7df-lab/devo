@@ -23,6 +23,7 @@ pub mod codes {
     pub const INVALID_ITEM_SHAPE: &str = "INVALID_ITEM_SHAPE";
     pub const INVALID_TOOL_PAIRING: &str = "INVALID_TOOL_PAIRING";
     pub const TURN_ALREADY_ACTIVE: &str = "TURN_ALREADY_ACTIVE";
+    pub const TURN_RECOVERY_REQUIRED: &str = "TurnRecoveryRequired";
     pub const TURN_NOT_STEERABLE: &str = "TURN_NOT_STEERABLE";
     pub const QUEUE_ITEM_NOT_FOUND: &str = "QUEUE_ITEM_NOT_FOUND";
     pub const JOB_NOT_FOUND: &str = "JOB_NOT_FOUND";

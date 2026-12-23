@@ -2,6 +2,8 @@ import { applyInterruptedTurnsToAgentMessages } from "./native-to-pi/interrupted
 import { requireSessionWorkspace, type WorkspaceTrust } from "./workspace-trust.js";
 import { textHydrationState } from "./native-to-pi/stream-hydration-state.js";
 import { completedItemRevisions, notificationItemIdentity, runningAssistantItems, normalizeHistoryItems, hydrateRunningText } from "./native-history-hydration.js";
+import { invocableSkills, runSkillsCommand, skillPromptInput } from "./native-skills.js";
+import type { SkillListResult } from "./generated/protocol/native.js";
 import { nativeShellTasks } from "./native-to-pi/shell-activity.js";
 /**
  * Native AgentConnection — Devo server transport for InteractiveMode.
@@ -13,7 +15,7 @@ import { nativeShellTasks } from "./native-to-pi/shell-activity.js";
 import { nativeNotificationSessionId } from "./native-notification-session.js";
 import { nativeCumulativeUsage, newerCumulativeUsage, unknownCumulativeUsage } from "./native-to-pi/usage.js";
 import type { CumulativeUsage } from "../lib/coding-agent/src/core/usage-display.js";
-import { ExplicitLoginModels } from "./explicit-login-models.js";
+import { ExplicitLoginModels, hasPublishedCodexModels, type ProviderListing } from "./explicit-login-models.js";
 import { ModelCatalogRefresh } from "./model-catalog-refresh.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -35,6 +37,7 @@ import type {
   AgentConnectionSnapshot,
   AgentConnectionState,
   AgentConnectionSwitchSessionOptions,
+  AgentConnectionTurnRecovery,
   AgentConnectionForkOptions,
   AgentConnectionSlashCommand,
   AgentConnectionSessionContext,
@@ -105,7 +108,6 @@ export const STRIP_VENDOR_COMMANDS = new Set([
   "/update",
   "/changelog",
   "/logs",
-  "/autonomous",
   "/share",
   "/rlm-max-depth",
   "/fast",
@@ -124,6 +126,10 @@ export const STRIP_VENDOR_COMMANDS = new Set([
 const DEVO_SLASH_COMMAND_SPECS: ReadonlyArray<{ name: string; description: string }> = [
   // `/permissions` is an InteractiveMode builtin (see CANONICAL_BUILTIN_SLASH_COMMANDS);
   // listing it here too trips the builtin-conflict warning in autocomplete.
+  { name: "/autonomous", description: "Check, resume or pause the current goal (status | on | off)" },
+  { name: "/skills", description: "Find and manage skills, including Word, PowerPoint and Excel" },
+  { name: "/continue", description: "Continue the previous turn from its saved context" },
+  { name: "/discard-recovery", description: "Discard the previous turn’s recovery to start a new task" },
   { name: "/traces", description: "Show, toggle, or preview native protocol traces" },
   { name: "/plan", description: "Switch session to plan mode (read-only mutations denied)" },
   { name: "/build", description: "Switch session to build mode (default)" },
@@ -194,7 +200,7 @@ export function nativeImageUserInputs(images: unknown[] | undefined): Array<Reco
 }
 
 function promptInput(message: string, images?: unknown[]) {
-  return [...textInput(message), ...nativeImageUserInputs(images)];
+  return [...skillPromptInput(message), ...nativeImageUserInputs(images)];
 }
 
 function emptySessionActions(): AgentConnectionState["sessionActions"] {
@@ -231,6 +237,9 @@ type ConnectOptions = {
 
 export class NativeAgentConnection implements AgentConnection {
   readonly rpc: StdioJsonRpc;
+  readonly serverManagedSettings = true;
+  private readonly modelScopes = new Map<string, AgentConnectionState["scopedModels"]>();
+  private readonly sessionTreeLabels = new Map<string, Map<string, string | undefined>>();
   private cwd: string;
   private readonly workspaceTrust?: WorkspaceTrust;
   private nativeApiVersion: string;
@@ -275,6 +284,9 @@ export class NativeAgentConnection implements AgentConnection {
   private isBashRunning = false;
   /** Live provider retry attempt from model/queryRetrying (0 when idle). */
   private retryAttempt = 0;
+  private turnRecovery?: AgentConnectionTurnRecovery;
+  private recoverySubmission?: { signature: string; key: string };
+  private recoveryRequestPending = false;
   private sessionName: string | undefined;
   private sessionVersion = 0;
   private goal = emptyGoalState();
@@ -384,7 +396,7 @@ export class NativeAgentConnection implements AgentConnection {
     }
   }
 
-  private emitSessionEvent(event: Record<string, unknown>, sourceItem?: { id: string; revision?: number; missingTextBaseIds?: string[] }, sourceTurn?: { id: string; phase: "started" | "terminal" }): void {
+  private emitSessionEvent(event: Record<string, unknown>, sourceItem?: Extract<AgentConnectionEvent, { type: "session_event" }>["sourceItem"], sourceTurn?: Extract<AgentConnectionEvent, { type: "session_event" }>["sourceTurn"]): void {
     if (event.type === "goal_update") this.goalRevision += 1;
     this.emit({ type: "session_event", event: event as never, ...(sourceItem ? { sourceItem } : {}), ...(sourceTurn ? { sourceTurn } : {}) });
   }
@@ -494,10 +506,17 @@ export class NativeAgentConnection implements AgentConnection {
       this.sessionHistoryRevision += 1;
     }
 
+    if (method === "turn/recoveryUpdated") {
+      if (this.subscriptionReplayDepth === 0) this.setTurnRecovery(parseTurnRecovery(p.recovery));
+      this.fanoutWatchedSession(method, params);
+      return;
+    }
+
     if (method === "turn/started" || method === "turn/resumed") {
       // Historical turn/started without a live registry owner must not
       // resurrect Waiting; busy is seeded from the subscription snapshot.
       if (this.subscriptionReplayDepth === 0) {
+        this.setTurnRecovery(undefined);
         this.isStreaming = true;
         this.retryAttempt = 0;
         this.localAbortChromePending = false;
@@ -515,14 +534,14 @@ export class NativeAgentConnection implements AgentConnection {
         void this.refreshQueueFromServer();
       }
     }
-    // The current subscription snapshot is newer than historical replay. A
-    // previous turn's terminal event must not retire its active successor.
+    // A late terminal event, live or replayed, must not close the active
+    // successor’s stream or erase its steering target.
     const terminalTurn = (p.turn ?? p) as { id?: string; turnId?: string; status?: string };
     const isTerminalNotification = method === "turn/completed" ||
       (method === "turn/statusChanged" && ["completed", "interrupted", "failed"].includes(String(terminalTurn.status).toLowerCase()));
-    const replayedPreviousTurnEnd = isTerminalNotification && this.subscriptionReplayDepth > 0 &&
-      this.expectedTurnId !== null && String(terminalTurn.id ?? terminalTurn.turnId ?? "") !== this.expectedTurnId;
-    if (method === "turn/completed" && !replayedPreviousTurnEnd) {
+    const terminalId = terminalTurn.id ?? terminalTurn.turnId;
+    if (isTerminalNotification && this.expectedTurnId && terminalId && terminalId !== this.expectedTurnId) return;
+    if (method === "turn/completed") {
       this.isStreaming = false;
       this.retryAttempt = 0;
       this.expectedTurnId = null;
@@ -702,8 +721,7 @@ export class NativeAgentConnection implements AgentConnection {
           this.turnSawFileMutation = true;
         }
       }
-      if ((this.subscriptionReplayDepth > 0 && ev.type === "agent_start") ||
-        (replayedPreviousTurnEnd && ev.type === "agent_end")) {
+      if (this.subscriptionReplayDepth > 0 && ev.type === "agent_start") {
         continue;
       }
       if (ev.type === "session_usage_update") {
@@ -728,24 +746,14 @@ export class NativeAgentConnection implements AgentConnection {
       if (ev.type === "goal_update") {
         this.goal = (ev.goal ?? emptyGoalState()) as never;
       }
-      const notificationTurn = (p.turn ?? p) as { id?: string; turnId?: string };
-      const turnId = notificationTurn.id ?? notificationTurn.turnId;
+      const turnId = terminalTurn.id ?? terminalTurn.turnId;
       const sourceTurn = method.startsWith("turn/") && turnId && (ev.type === "agent_start" || ev.type === "agent_end")
-        ? { id: turnId, phase: ev.type === "agent_start" ? "started" as const : "terminal" as const }
+        ? {
+          id: turnId,
+          phase: ev.type === "agent_start" ? "started" as const : "terminal" as const,
+          ...(method === "turn/completed" && this.subscriptionReplayDepth === 0 ? { finalStatus: terminalTurn.status } : {}),
+        }
         : undefined;
-      this.emitSessionEvent(ev, eventSource, sourceTurn);
-      if (ev.type === "auto_retry_start") {
-        this.retryAttempt = Number((ev as { attempt?: unknown }).attempt ?? 0);
-      }
-      if (ev.type === "auto_retry_end") {
-        this.retryAttempt = 0;
-      }
-      if (ev.type === "bash_start") this.isBashRunning = true;
-      if (ev.type === "bash_end") {
-        this.isBashRunning = false;
-        this.activeBashItemId = null;
-        this.streamState.userBashUiMounted = false;
-      }
       if (ev.type === "session_action_update") {
         this.queueRevision += 1;
         const wire = params as { queue?: unknown };
@@ -762,6 +770,20 @@ export class NativeAgentConnection implements AgentConnection {
           ordered: actions.ordered,
         };
         this.syncActionsFromQueue();
+        ev.actions = this.sessionActions;
+      }
+      this.emitSessionEvent(ev, eventSource, sourceTurn);
+      if (ev.type === "auto_retry_start") {
+        this.retryAttempt = Number((ev as { attempt?: unknown }).attempt ?? 0);
+      }
+      if (ev.type === "auto_retry_end") {
+        this.retryAttempt = 0;
+      }
+      if (ev.type === "bash_start") this.isBashRunning = true;
+      if (ev.type === "bash_end") {
+        this.isBashRunning = false;
+        this.activeBashItemId = null;
+        this.streamState.userBashUiMounted = false;
       }
       if (ev.type === "session_info_changed" && ev.name != null) {
         this.sessionName = String(ev.name);
@@ -798,6 +820,7 @@ export class NativeAgentConnection implements AgentConnection {
     const usage = session.usage as { total?: unknown; legacy?: unknown } | undefined;
     this.cumulativeUsage = newerCumulativeUsage(this.cumulativeUsage, nativeCumulativeUsage(usage?.total, usage?.legacy));
     if (session.id) {
+      if (this.sessionId !== String(session.id)) this.turnRecovery = undefined;
       this.sessionId = String(session.id);
       this.activeSessionId = this.sessionId;
     }
@@ -987,6 +1010,7 @@ export class NativeAgentConnection implements AgentConnection {
       isCompacting: this.isCompacting,
       isBashRunning: this.isBashRunning,
       retryAttempt: this.retryAttempt,
+      turnRecovery: this.turnRecovery,
       steeringMode: this.steeringMode,
       followUpMode: this.followUpMode,
       sessionId: this.sessionId ?? "",
@@ -1003,7 +1027,10 @@ export class NativeAgentConnection implements AgentConnection {
       },
       compactionCount: 0,
       goal: this.goal as never,
-      scopedModels: [],
+      scopedModelsOverridden: this.modelScopes.has(this.sessionId ?? ""),
+      scopedModels: (this.modelScopes.get(this.sessionId ?? "") ?? []).filter(
+        ({ model }) => !this.providerLogout.unavailable(model.provider),
+      ),
       activeToolNames: ["ipython"],
       contextUsage: this.contextUsage as never,
       cumulativeUsage: this.cumulativeUsage,
@@ -1099,6 +1126,7 @@ export class NativeAgentConnection implements AgentConnection {
         | undefined;
       if (activeTurn && typeof activeTurn === "object" && activeTurn.id) {
         snapshotHasActiveTurn = true;
+        this.setTurnRecovery(undefined);
         this.isStreaming = true;
         this.expectedTurnId = String(activeTurn.id);
         const startedAt = typeof activeTurn.startedAt === "string" ? Date.parse(activeTurn.startedAt) : NaN;
@@ -1473,14 +1501,13 @@ export class NativeAgentConnection implements AgentConnection {
       const skillsResult = (await this.rpc.request("skill/list", {
         cwd: this.cwd,
         forceReload: false,
-      })) as { skills?: Array<Record<string, unknown>> };
-      skillCommands = (skillsResult?.skills ?? [])
-        .filter((s) => s.enabled !== false)
+      })) as SkillListResult;
+      skillCommands = invocableSkills(skillsResult?.skills ?? [])
         .map((s) => {
           const name = String(s.name ?? s.id ?? "").trim();
           return {
             name: `skill:${name}`,
-            description: String(s.description ?? s.short_description ?? name),
+            description: String(s.shortDescription || s.description || name),
             source: "skill" as const,
             sourceInfo: (() => {
               const info = mapSkillSourceInfo(s);
@@ -1502,10 +1529,8 @@ export class NativeAgentConnection implements AgentConnection {
         const skillsResult = (await this.rpc.request("skill/list", {
           cwd: this.cwd,
           forceReload: false,
-        })) as { skills?: Array<Record<string, unknown>> };
-        snap.skills = mapSkillsToResourceSkills(
-          (skillsResult?.skills ?? []) as never,
-        ) as never;
+        })) as SkillListResult;
+        snap.skills = mapSkillsToResourceSkills(invocableSkills(skillsResult?.skills ?? [])) as never;
       });
     } catch {
       // keep empty
@@ -1544,29 +1569,29 @@ export class NativeAgentConnection implements AgentConnection {
   }
 
   async refreshModelCatalog(): Promise<AgentConnectionModelCatalog> {
-    await Promise.all([
-      this.modelCatalogRefresh.refresh(),
-      this.refreshSignedInProviderModels().catch(() => undefined),
-    ]);
-    return this.getModelCatalog();
+    await this.modelCatalogRefresh.refresh();
+    const catalog = await this.loadModelCatalog({ discoverSignedIn: true });
+    return this.modelCatalogRefresh.refreshFailed ? { ...catalog, refreshFailed: true } : catalog;
   }
 
-  private async refreshSignedInProviderModels(): Promise<void> {
-    const generation = this.authStateGeneration;
-    const { credentials: listed } = await this.listCredentials();
-    const credentials = listed as Array<{ id?: string; provider?: string; kind?: string }>;
+  private async refreshSignedInProviderModels(
+    listing: ProviderListing,
+    credentials: Array<{ id?: string; provider?: string; kind?: string }>,
+  ): Promise<void> {
     if (!credentials.some(({ kind }) => kind === "oauth")) return;
-    const { providers, connectedProviderIds } = await this.rpc.request("provider/list", {}) as {
-      providers?: Array<{ id: string; credential?: string; enabled?: boolean; baseUrl?: string }>;
-      connectedProviderIds?: string[];
-    };
-    if (this.disposed || generation !== this.authStateGeneration) return;
-
+    const { providers, connectedProviderIds } = listing;
     const connected = new Set(connectedProviderIds);
     const byId = new Map(credentials.map((credential) => [credential.id, credential]));
     await Promise.allSettled((providers ?? []).flatMap(({ id, credential, enabled, baseUrl }) => {
       if (!connected.has(id) || enabled === false || !baseUrl?.trim() ||
           this.providerLogout.isLoggedOut(id) || this.explicitProviderLogins.has(id)) return [];
+      // Native refresh already publishes account-specific Codex rows. Older
+      // servers and other OAuth providers still need an explicit discovery.
+      if (id === "openai-codex" && hasPublishedCodexModels(listing)) {
+        this.explicitLoginModels.clear(id);
+        return [];
+      }
+      if (id === "openai-codex" && this.modelCatalogRefresh.refreshFailed) return [];
       const binding = credential?.trim();
       const matched = (binding ? byId.get(binding) ?? byId.get(binding.replace(/(.+)(_api_key|_oauth)$/, "$1")) : undefined)
         ?? byId.get(id) ?? credentials.find((entry) => entry.provider === id);
@@ -1587,14 +1612,18 @@ export class NativeAgentConnection implements AgentConnection {
    * `configuredProviders`. AuthStorage cannot read Devo's auth.json shape
    * (`credentials.<id>.{kind,value}`), so this must come from Native RPCs.
    */
-  private async loadModelCatalog(): Promise<AgentConnectionModelCatalog> {
+  private async loadModelCatalog(options?: { discoverSignedIn: boolean }): Promise<AgentConnectionModelCatalog> {
     const authGeneration = this.authStateGeneration;
     const sequence = ++this.modelCatalogReadSequence;
     const byKey = new Map<string, AgentConnectionModel>();
     const configured = new Set<string>();
-    const add = (m: AgentConnectionModel | null) => {
-      if (!m) return;
-      byKey.set(`${m.provider}/${m.id}`, m);
+    const disabled = new Set<string>();
+    const add = (entry: Record<string, unknown>) => {
+      const model = normalizeAgentModel(entry);
+      if (!model) return;
+      const key = `${model.provider}/${model.id}`;
+      if (entry.enabled === false) disabled.add(key);
+      byKey.set(key, model);
     };
     const markConfigured = (providerId: string | undefined) => {
       const id = String(providerId ?? "").trim();
@@ -1605,10 +1634,13 @@ export class NativeAgentConnection implements AgentConnection {
       measureAsync("model_catalog.provider_list", () => this.rpc.request("provider/list", {})).catch(() => undefined),
       measureAsync("model_catalog.credential_list", () => this.listCredentials()).catch(() => undefined),
     ]);
-    const authProviders = (providerListResponse as { providers?: Array<{ id?: string; name?: string; credential?: string | null }> } | undefined)?.providers ?? [];
-    const authCredentials = (credentialsResponse as { credentials?: Array<{ id?: string }> } | undefined)?.credentials ?? [];
+    const providers = providerListResponse as ProviderListing | undefined;
+    const authCredentials = (credentialsResponse?.credentials ?? []) as Array<{ id?: string; provider?: string; kind?: string }>;
     if (sequence === this.modelCatalogReadSequence && authGeneration === this.authStateGeneration) {
-      this.providerLogout.reconcile(authProviders, authCredentials);
+      this.providerLogout.reconcile(providers?.providers ?? [], authCredentials);
+    }
+    if (options?.discoverSignedIn && providers && !this.disposed && authGeneration === this.authStateGeneration) {
+      await this.refreshSignedInProviderModels(providers, authCredentials).catch(() => undefined);
     }
     try {
       const result = modelListResponse as {
@@ -1616,12 +1648,12 @@ export class NativeAgentConnection implements AgentConnection {
         providers?: Array<{ models?: Array<Record<string, unknown>> }>;
       } | undefined;
       if (Array.isArray(result?.models)) {
-        for (const m of result.models) add(normalizeAgentModel(m));
+        for (const m of result.models) add(m);
       }
       if (Array.isArray(result?.providers)) {
         for (const p of result.providers) {
           if (Array.isArray(p.models)) {
-            for (const m of p.models) add(normalizeAgentModel(m));
+            for (const m of p.models) add(m);
           }
         }
       }
@@ -1629,15 +1661,6 @@ export class NativeAgentConnection implements AgentConnection {
       // fall through
     }
     try {
-      const providers = providerListResponse as {
-        providers?: Array<{
-          id?: string;
-          name?: string;
-          models?: Array<Record<string, unknown>> | Record<string, Record<string, unknown>>;
-        }>;
-        connectedProviderIds?: string[];
-        connectionModels?: Record<string, Record<string, Record<string, unknown>>>;
-      } | undefined;
       for (const id of providers?.connectedProviderIds ?? []) {
         markConfigured(id);
       }
@@ -1646,17 +1669,11 @@ export class NativeAgentConnection implements AgentConnection {
         const models = p.models;
         if (Array.isArray(models)) {
           for (const m of models) {
-            add(normalizeAgentModel({ ...m, provider: m.provider ?? providerId }));
+            add({ ...m, provider: m.provider ?? providerId });
           }
         } else if (models && typeof models === "object") {
           for (const [modelId, info] of Object.entries(models)) {
-            add(
-              normalizeAgentModel({
-                ...(info as Record<string, unknown>),
-                id: modelId,
-                provider: providerId,
-              }),
-            );
+            add({ ...info, id: modelId, provider: providerId });
           }
         }
       }
@@ -1664,36 +1681,33 @@ export class NativeAgentConnection implements AgentConnection {
         for (const [providerId, models] of Object.entries(providers.connectionModels)) {
           markConfigured(providerId);
           for (const [modelId, info] of Object.entries(models)) {
-            // Sparse saved routes are only a fallback: the effective catalog
-            // already includes them and carries inherited capabilities.
-            if (byKey.has(`${providerId}/${modelId}`)) continue;
-            add(
-              normalizeAgentModel({
-                ...(info as Record<string, unknown>),
-                id: modelId,
-                provider: providerId,
-              }),
-            );
+            // Sparse saved routes must not erase inherited capabilities.
+            if (info.enabled !== false && byKey.has(`${providerId}/${modelId}`)) continue;
+            add({ ...info, id: modelId, provider: providerId });
           }
         }
       }
     } catch {
       // optional enrichment
     }
-    try {
-      const listed = credentialsResponse as { credentials?: Array<{ provider?: string }> } | undefined;
-      for (const credential of listed?.credentials ?? []) {
-        markConfigured(credential.provider);
-      }
-    } catch {
-      // optional enrichment
-    }
+    for (const credential of authCredentials) markConfigured(credential.provider);
     for (const model of this.explicitLoginModels.models()) {
       if (this.providerLogout.unavailable(String(model.provider))) continue;
-      if (!byKey.has(`${model.provider}/${model.id}`)) add(normalizeAgentModel(model));
+      if (!byKey.has(`${model.provider}/${model.id}`)) add(model);
     }
-    const models = [...byKey.values()];
-    if (models.length === 0 && this.model) {
+    const codexModels = providers?.providers?.find(entry => entry.id === "openai-codex")?.models;
+    const visible = ({ provider, id }: AgentConnectionModel) => {
+      if (disabled.has(`${provider}/${id}`)) return false;
+      if (provider !== "openai-codex") return true;
+      const saved = providers?.connectionModels?.[provider]?.[id];
+      // Older clients stored entire remote directories. Only an authored
+      // model or pinned route can outlive its removal from the live list.
+      if (saved && (saved.origin !== "remote" || saved.requestModel || saved.baseUrl)) return true;
+      if (this.providerLogout.unavailable(provider) || authGeneration !== this.authStateGeneration) return false;
+      return !saved || !codexModels || Array.isArray(codexModels) || Object.hasOwn(codexModels, id);
+    };
+    const models = [...byKey.values()].filter(visible);
+    if (models.length === 0 && this.model && visible(this.model)) {
       return {
         models: [this.model],
         configuredProviders: [...configured],
@@ -1777,16 +1791,22 @@ export class NativeAgentConnection implements AgentConnection {
 
   async getSessionTree(): Promise<{ tree: AgentConnectionSessionTreeNode[]; leafId: string | null }> {
     if (!this.sessionId) return { tree: [], leafId: null };
-    const result = (await this.rpc.request("session/tree/read", {
-      sessionId: this.sessionId,
-    })) as {
+    const sessionId = this.sessionId;
+    const result = (await this.rpc.request("session/tree/read", { sessionId })) as {
       tree?: AgentConnectionSessionTreeNode[];
       leafId?: string | null;
     };
-    return {
-      tree: Array.isArray(result?.tree) ? result.tree : [],
-      leafId: result?.leafId ?? null,
-    };
+    const tree = Array.isArray(result?.tree) ? result.tree : [];
+    const labels = this.sessionTreeLabels.get(sessionId);
+    if (labels?.size) {
+      const nodes = [...tree];
+      while (nodes.length) {
+        const node = nodes.pop()!;
+        if (labels.has(node.entry.id)) node.label = labels.get(node.entry.id);
+        nodes.push(...node.children);
+      }
+    }
+    return { tree, leafId: result?.leafId ?? null };
   }
 
   private async buildSessionTreeFromUserItems(): Promise<{
@@ -2309,7 +2329,13 @@ export class NativeAgentConnection implements AgentConnection {
     };
   }
 
-  async setSessionEntryLabel() {}
+  /** Native has no label mutation. Keep the tree view's labels scoped to this open chat. */
+  async setSessionEntryLabel(entryId: string, label: string | undefined): Promise<void> {
+    const id = this.requireSessionId();
+    const labels = this.sessionTreeLabels.get(id) ?? new Map<string, string | undefined>();
+    labels.set(entryId, label?.trim() || undefined);
+    this.sessionTreeLabels.set(id, labels);
+  }
 
   async respondToExtensionUiRequest(
     requestId: string,
@@ -2420,11 +2446,30 @@ export class NativeAgentConnection implements AgentConnection {
   }
 
   async prompt(message: string, options: AgentConnectionPromptOptions = {}): Promise<void> {
+    const skills = /^\/skills(?:\s+([\s\S]+))?$/iu.exec(message.trim());
+    if (skills) {
+      const generation = this.sessionTransitionGeneration;
+      const status = await runSkillsCommand(skills[1]?.trim() ?? "", this.cwd, (method, params) => {
+        if (generation !== this.sessionTransitionGeneration) throw new Error("The active workspace changed.");
+        return this.rpc.request(method, params);
+      });
+      if (generation === this.sessionTransitionGeneration) this.notifyStatus(status);
+      return;
+    }
     if (await this.tryHandleGoalSlash(message)) return;
     if (PERMISSIONS_COMMAND_ENABLED && (await this.tryHandlePermissionsSlash(message))) return;
     if (await this.tryHandleCollaborationModeSlash(message)) return;
     if (await this.tryHandleTracesSlash(message)) return;
     if (await this.tryHandleSessionSlash(message)) return;
+    if (await this.tryHandleTurnRecoverySlash(message)) return;
+    if (this.turnRecovery && !this.isStreaming) {
+      if (options.streamingBehavior === "followUp") {
+        await this.followUp(message, options.images);
+      } else {
+        await this.resumeTurn(this.turnRecovery, message, options.images);
+      }
+      return;
+    }
 
     // InteractiveMode always passes streamingBehavior ("steer" by default)
     // with resumeIfIdle semantics: idle → start a turn; busy → steer/queue.
@@ -2438,7 +2483,7 @@ export class NativeAgentConnection implements AgentConnection {
         await this.followUp(message, options.images);
         return;
       }
-      await this.startTurn(message, options.images);
+      await this.startTurn(message, options.images, options.streamingBehavior);
       return;
     }
     if (options.streamingBehavior === "followUp" || options.queueIfBusy) {
@@ -2446,37 +2491,127 @@ export class NativeAgentConnection implements AgentConnection {
         await this.followUp(message, options.images);
         return;
       }
-      await this.startTurn(message, options.images);
+      await this.startTurn(message, options.images, options.streamingBehavior);
       return;
     }
     await this.startTurn(message, options.images);
   }
 
-  private async startTurn(message: string, images?: unknown[]): Promise<void> {
+  private async startTurn(message: string, images?: unknown[], behavior?: AgentConnectionPromptOptions["streamingBehavior"]): Promise<void> {
     if (this.clearedModelSessions.has(this.sessionId ?? "") || (this.selectedModel && this.providerLogout.unavailable(this.selectedModel.provider))) {
       throw new Error(`No model selected. Sign in with /login or select a model with /model.`);
     }
     const sessionId = this.requireSessionId();
-    this.isStreaming = true;
+    const generation = this.sessionTransitionGeneration;
     const input = promptInput(message, images);
+    this.isStreaming = true;
     try {
       const result = (await this.rpc.request("turn/start", {
         sessionId,
         input,
         idempotencyKey: newIdempotencyKey("prompt"),
       })) as { turn?: { id?: string } };
-      if (result?.turn?.id) this.expectedTurnId = String(result.turn.id);
+      // A queued successor can already own the stream when this RPC returns.
+      if (this.sessionTransitionGeneration === generation && result?.turn?.id && this.isStreaming && !this.expectedTurnId) {
+        this.expectedTurnId = String(result.turn.id);
+      }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (/already has an active prompt turn/i.test(msg)) {
-        // Server still busy; client thought idle. Queue as follow-up instead of failing.
-        this.isStreaming = true;
+      if (this.sessionTransitionGeneration !== generation) throw error;
+      const code = (error as { code?: unknown })?.code;
+      if (code === "TurnAlreadyRunning") {
+        // A queue can also block turn/start while the session is idle.
+        if (!this.expectedTurnId) this.isStreaming = false;
         await this.followUp(message, images);
         return;
       }
       this.isStreaming = false;
       this.expectedTurnId = null;
+      if (code === "TurnRecoveryRequired") {
+        const recovery = await this.readTurnRecovery();
+        if (recovery) {
+          if (behavior === "followUp") await this.followUp(message, images);
+          else await this.resumeTurn(recovery, message, images);
+          return;
+        }
+      }
       throw error;
+    }
+  }
+
+  private setTurnRecovery(recovery: AgentConnectionTurnRecovery | undefined): void {
+    if (this.turnRecovery?.turnId === recovery?.turnId && this.turnRecovery?.revision === recovery?.revision) return;
+    this.turnRecovery = recovery;
+    if (recovery) {
+      this.isStreaming = false;
+      this.expectedTurnId = null;
+      this.activeTurnClock = undefined;
+      this.retryAttempt = 0;
+      this.resolveIdleWaiters();
+    }
+    this.emitSessionEvent({ type: "session_lifecycle", action: "turn_recovery", recovery });
+  }
+
+  private async readTurnRecovery(): Promise<AgentConnectionTurnRecovery | undefined> {
+    const sessionId = this.requireSessionId();
+    const generation = this.sessionTransitionGeneration;
+    const previous = this.turnRecovery;
+    const activeTurnId = this.expectedTurnId;
+    const result = await this.rpc.request("turn/recovery/read", { sessionId }) as { recovery?: unknown };
+    if (this.sessionId !== sessionId || this.sessionTransitionGeneration !== generation) return undefined;
+    if (this.turnRecovery !== previous || this.expectedTurnId !== activeTurnId) return this.turnRecovery;
+    this.setTurnRecovery(parseTurnRecovery(result.recovery));
+    return this.turnRecovery;
+  }
+
+  private async tryHandleTurnRecoverySlash(message: string): Promise<boolean> {
+    const match = /^\/(continue|discard-recovery)(?:\s+([\s\S]+))?$/i.exec(message.trim());
+    if (!match) return false;
+    const command = match[1].toLowerCase();
+    if (match[2]) throw new Error(`Usage: /${command}`);
+    const generation = this.sessionTransitionGeneration;
+    const recovery = await this.readTurnRecovery();
+    if (generation !== this.sessionTransitionGeneration) return true;
+    if (!recovery) {
+      this.notifyStatus(this.isStreaming ? "This turn is already running." : "There is no paused turn to continue.");
+      return true;
+    }
+    if (command === "continue") await this.resumeTurn(recovery);
+    else {
+      const result = await this.rpc.request("session/interrupt", { scope: {
+        scope: "recovery", sessionId: this.requireSessionId(), expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
+      } }) as { interrupted: boolean };
+      if (generation !== this.sessionTransitionGeneration) return true;
+      await this.readTurnRecovery();
+      if (generation !== this.sessionTransitionGeneration) return true;
+      if (!result.interrupted) throw new Error("Recovery changed. Check the current turn before starting a new task.");
+      this.notifyStatus("Recovery discarded. Send a message to start a new task.");
+    }
+    return true;
+  }
+
+  private async resumeTurn(recovery: AgentConnectionTurnRecovery, message?: string, images?: unknown[]): Promise<void> {
+    if (this.recoveryRequestPending) throw new Error("This turn is already being resumed.");
+    const sessionId = this.requireSessionId();
+    const generation = this.sessionTransitionGeneration;
+    const input = message === undefined ? undefined : promptInput(message, images);
+    const signature = JSON.stringify([sessionId, recovery.turnId, recovery.revision, input]);
+    if (this.recoverySubmission?.signature !== signature) {
+      this.recoverySubmission = { signature, key: newIdempotencyKey("recovery") };
+    }
+    this.recoveryRequestPending = true;
+    try {
+      await this.rpc.request("turn/resume", {
+        sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
+        idempotencyKey: this.recoverySubmission.key, ...(input ? { input } : {}),
+      });
+      if (this.sessionTransitionGeneration === generation && this.turnRecovery === recovery) {
+        this.setTurnRecovery(undefined);
+      }
+    } catch (error) {
+      if (this.sessionTransitionGeneration === generation) await this.readTurnRecovery().catch(() => {});
+      throw error;
+    } finally {
+      if (this.sessionTransitionGeneration === generation) this.recoveryRequestPending = false;
     }
   }
 
@@ -2516,9 +2651,17 @@ export class NativeAgentConnection implements AgentConnection {
       return true;
     }
     if (name === "autonomous") {
-      throw new Error(
-        "/autonomous is not wired on Native yet; use /goal for persistent objectives.",
-      );
+      const mode = args.toLowerCase();
+      if (!mode || mode === "status") return this.tryHandleGoalSlash("/goal");
+      if (mode === "off") return this.tryHandleGoalSlash("/goal pause");
+      if (mode === "on") return this.tryHandleGoalSlash("/goal resume");
+      throw new Error("Usage: /autonomous [status|on|off]. Start work with /goal <objective>.");
+    }
+    if (name === "rlm-max-depth" || name === "fast") {
+      this.notifyStatus(name === "fast"
+        ? "This runtime manages the service tier. Use /effort to change reasoning depth."
+        : "This runtime manages recursion depth. Use /context to inspect active work.");
+      return true;
     }
     return false;
   }
@@ -2934,12 +3077,16 @@ export class NativeAgentConnection implements AgentConnection {
   }
 
   async cycleModel(direction: "forward" | "backward" = "forward") {
-    const models = await this.getAvailableModels();
+    const catalog = await this.getAvailableModels();
+    const scope = this.modelScopes.get(this.requireSessionId());
+    const models = scope?.length
+      ? scope.flatMap(({ model }) => catalog.filter(item => item.provider === model.provider && item.id === model.id))
+      : catalog;
     if (models.length === 0) return undefined;
     const currentIdx = models.findIndex(
       (m) => m.id === this.model?.id && m.provider === this.model?.provider,
     );
-    const base = currentIdx >= 0 ? currentIdx : 0;
+    const base = currentIdx >= 0 ? currentIdx : direction === "forward" ? -1 : 0;
     const nextIdx =
       direction === "backward"
         ? (base - 1 + models.length) % models.length
@@ -2950,23 +3097,17 @@ export class NativeAgentConnection implements AgentConnection {
       model,
       thinkingLevel: this.thinkingLevel,
       serviceTier: "default" as const,
-      isScoped: false,
+      isScoped: Boolean(scope?.length),
     };
   }
 
-  async setScopedModels(): Promise<void> {}
+  async setScopedModels(scope: AgentConnectionState["scopedModels"]): Promise<void> {
+    this.modelScopes.set(this.requireSessionId(), [...scope]);
+  }
 
   async setThinkingLevel(level: ThinkingLevel): Promise<void> {
+    await this.updateSessionMetadata({ settings: { reasoningEffort: level } });
     this.thinkingLevel = level;
-    try {
-      await this.updateSessionMetadata({
-        settings: {
-          reasoningEffort: level,
-        },
-      });
-    } catch {
-      // best-effort
-    }
     this.emitSessionEvent({ type: "thinking_level_changed", level });
   }
 
@@ -3261,6 +3402,8 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = id;
+    this.turnRecovery = undefined;
+    this.recoveryRequestPending = false;
     this.activeSessionId = id;
     this.sessionName = session?.title as string | undefined;
     this.cwd = String(session?.cwd ?? cwd);
@@ -3319,6 +3462,8 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = resumedSessionId;
+    this.turnRecovery = undefined;
+    this.recoveryRequestPending = false;
     this.goal = emptyGoalState();
     this.retiredGoalIds.clear();
     this.goalRevision += 1;
@@ -3347,24 +3492,14 @@ export class NativeAgentConnection implements AgentConnection {
     if (session.model) {
       this.model = normalizeAgentModel(session.model as Record<string, unknown>) ?? this.model;
     }
-    if (resumed.recovery && typeof resumed.recovery === "object") {
-      this.emitSessionEvent({
-        type: "session_lifecycle",
-        action: "turn_recovery",
-        recovery: resumed.recovery,
-      });
-    }
+    this.setTurnRecovery(parseTurnRecovery(resumed.recovery));
     const historyLoadMode = options?.historyLoadMode ?? "blocking";
     await this.createSubscription({
       supplementalRefreshMode: historyLoadMode === "deferred" ? "deferred" : "blocking",
       transitionGeneration,
     });
     if (transitionGeneration !== this.sessionTransitionGeneration) return { cancelled: true };
-    // Abandoned InProgress + recovery must never leave Waiting chrome.
-    if (resumed.recovery) {
-      this.isStreaming = false;
-      this.expectedTurnId = null;
-    }
+    if (!this.isStreaming) void this.readTurnRecovery().catch(() => {});
     let messages: never[];
     if (historyLoadMode === "deferred") {
       const revision = this.sessionHistoryRevision;
@@ -3569,8 +3704,8 @@ export class NativeAgentConnection implements AgentConnection {
   }
 
   async setSessionName(name: string): Promise<void> {
-    this.sessionName = name;
     await this.updateSessionMetadata({ title: name });
+    this.sessionName = name;
     this.emitSessionEvent({ type: "session_info_changed", name });
   }
 
@@ -3846,13 +3981,23 @@ export class NativeAgentConnection implements AgentConnection {
   }
 
   private syncActionsFromQueue(): void {
+    const pendingAgentMessages = this.queueEntries.filter((entry) => entry.origin?.source === "agent").length;
     this.sessionActions = {
       queuedCount: this.queue.steering.length + this.queue.followUp.length,
       steering: [...this.queue.steering],
       followUps: [...this.queue.followUp],
+      ...(pendingAgentMessages ? { pendingAgentMessages } : {}),
       ordered: this.queue.ordered,
     };
   }
+}
+
+function parseTurnRecovery(value: unknown): AgentConnectionTurnRecovery | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { turnId, revision, attempt, reason } = value as Partial<AgentConnectionTurnRecovery>;
+  return typeof turnId === "string" && typeof revision === "number" &&
+    typeof attempt === "number" && typeof reason === "string"
+    ? { turnId, revision, attempt, reason } : undefined;
 }
 
 function unsupported(name: string): Error {
@@ -3917,7 +4062,8 @@ function extractText(content: unknown): string {
   return content
     .map((c) => {
       if (!c || typeof c !== "object") return "";
-      const part = c as { type?: string; text?: string };
+      const part = c as { type?: string; text?: string; name?: string };
+      if (part.type === "skill" && part.name) return `/skill:${part.name} `;
       return part.type === "text" || part.text != null ? String(part.text ?? "") : "";
     })
     .filter(Boolean)

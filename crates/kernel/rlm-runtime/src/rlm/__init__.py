@@ -263,14 +263,15 @@ async def write(path, content) -> None:
 
 async def spawn(
     prompt: str,
-    *,
     name: str,
+    *,
     model: str | None = None,
     thinking: str | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Devo child and return once its task is admitted.
 
-    ``name`` is required and must be unique among siblings.
+    ``name`` is required and must be unique among siblings. It can be supplied
+    as the second argument or by keyword. Model options are keyword-only.
     ``model`` selects a child with an exact ``provider/model`` selector from
     ``find_models`` (model IDs may contain slashes); there is no fallback.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
@@ -453,9 +454,13 @@ class _HarnessProxy:
 _harness_state = _HarnessProxy()
 factory = FactoryNamespace()
 
+# The skill catalog binds host_request, which must be defined before this import.
+from . import skill
+
 
 class _RLMNamespace:
     history = history
+    skill = skill
     shell = staticmethod(shell)
     harness = _harness_state
     factory = factory
@@ -464,8 +469,8 @@ class _RLMNamespace:
     async def spawn(
         self,
         prompt: str,
-        *,
         name: str,
+        *,
         model: str | None = None,
         thinking: str | None = None,
     ) -> RLMSpawnHandle:
@@ -538,6 +543,7 @@ sys.modules[__name__].__class__ = _NotCallableModule
 
 __all__ = [
     "history",
+    "skill",
     "BashHandle",
     "BashResult",
     "BashRead",

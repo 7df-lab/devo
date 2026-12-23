@@ -169,6 +169,29 @@ impl RolloutStore {
         })
     }
 
+    /// A child can recover or close while siblings append to the same journal.
+    /// Capture its committed length under the append mutex, then release it
+    /// before the two scans so a long history does not stall sibling writes.
+    pub(crate) fn read_execution_replay_for_session(
+        &self,
+        path: &Path,
+        turn_id: &NativeTurnId,
+        session_id: &SessionId,
+    ) -> Result<devo_core::durable_execution::ExecutionReplay> {
+        let snapshot = {
+            let shared = self.shared_journal(path)?;
+            let guard = shared
+                .state
+                .lock()
+                .expect("rollout journal state mutex poisoned");
+            if guard.closed {
+                anyhow::bail!("journal {} was deleted", path.display());
+            }
+            devo_core::durable_execution::ExecutionReplaySnapshot::open(path)?
+        };
+        snapshot.read_for_session(turn_id, session_id)
+    }
+
     fn shared_journal(&self, rollout_path: &Path) -> Result<Arc<JournalShared>> {
         let key = crate::journal_path::canonical_journal_key(rollout_path)?;
         {
@@ -238,7 +261,7 @@ struct JournalStamp {
     #[cfg(windows)]
     creation_time: u64,
     #[cfg(windows)]
-    last_write_time: u64,
+    file_id: Option<(u64, [u8; 16])>,
 }
 
 impl JournalStamp {
@@ -253,12 +276,22 @@ impl JournalStamp {
             #[cfg(windows)]
             creation_time: 0,
             #[cfg(windows)]
-            last_write_time: 0,
+            file_id: None,
         }
+    }
+
+    fn matches(self, observed: Self) -> bool {
+        // A filesystem without stable IDs must rehydrate on every append.
+        #[cfg(windows)]
+        if self.file_id.is_none() {
+            return false;
+        }
+        self == observed
     }
 }
 
 fn journal_stamp(path: &Path) -> JournalStamp {
+    #[cfg(not(windows))]
     let Ok(metadata) = std::fs::metadata(path) else {
         return JournalStamp::missing();
     };
@@ -274,12 +307,43 @@ fn journal_stamp(path: &Path) -> JournalStamp {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
+        };
+
+        // Windows can preserve timestamps across a delete and recreate.
+        // Read the volume and file ID from the same handle as the length.
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+            .ok();
+        let Ok(metadata) = file
+            .as_ref()
+            .map_or_else(|| std::fs::metadata(path), File::metadata)
+        else {
+            return JournalStamp::missing();
+        };
+        let file_id = file.and_then(|file| {
+            let mut info = FILE_ID_INFO::default();
+            // SAFETY: the handle remains open and the output buffer has the
+            // type and size required by FileIdInfo.
+            let success = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileIdInfo,
+                    (&raw mut info).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            (success != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+        });
         JournalStamp {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             creation_time: metadata.creation_time(),
-            last_write_time: metadata.last_write_time(),
+            file_id,
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -1440,18 +1504,20 @@ impl RolloutStore {
                 recovered.summary.session_id()
             );
         }
-        if let Some(turn) = &recovered.latest_turn {
-            let execution = devo_core::durable_execution::read_execution_replay_for_session(
-                rollout_path,
-                &turn.turn_id(),
-                &session_id,
-            )?;
-            if execution.has_checkpoint {
-                recovered.core_session.lock().await.set_prompt_messages(
-                    devo_core::history::response_items_to_messages(&execution.items),
-                );
-            }
-        }
+        let checkpoint = recovered
+            .latest_turn
+            .as_ref()
+            .map(|turn| {
+                self.read_execution_replay_for_session(rollout_path, &turn.turn_id(), &session_id)
+            })
+            .transpose()?
+            .filter(|execution| execution.has_checkpoint);
+        let checkpoint_anchor = recovered
+            .latest_turn
+            .as_ref()
+            .and_then(|turn| recovered.turns_by_id.get(&turn.turn_id()))
+            .and_then(|turn| turn.extras.turn_context.as_ref())
+            .and_then(|context| context.prompt_checkpoint_anchor.clone());
         // Absolute path is actor-owned; Native Session does not expose it.
         recovered.rollout_path = Some(rollout_path.to_path_buf());
         recovered.summary.session_dir = self.session_dir_for(rollout_path, &session_id);
@@ -1520,13 +1586,34 @@ impl RolloutStore {
                         )
                     })
                     .unwrap_or(rebuilt_messages);
+                let mut core = recovered.core_session.lock().await;
+                if let Some(execution) = checkpoint.as_ref()
+                    && execution.completed
+                    && checkpoint_anchor.as_ref().is_some_and(|anchor| {
+                        anchor.leaf_id == history.leaf_id
+                            && anchor.leaf_epoch == history.leaf_epoch
+                            && anchor.compaction_summary_id
+                                == compaction_snapshot
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.summary_item_id)
+                    })
+                {
+                    // A matching completed checkpoint also preserves hidden extension updates.
+                    core.restore_prompt_checkpoint(devo_core::history::response_items_to_messages(
+                        &execution.items,
+                    ));
+                } else {
+                    core.set_prompt_messages(prompt_messages);
+                }
                 recovered.latest_compaction_snapshot = compaction_snapshot;
-                recovered
-                    .core_session
-                    .lock()
-                    .await
-                    .set_prompt_messages(prompt_messages);
+                drop(core);
+                return Ok(recovered);
             }
+        }
+        if let Some(execution) = checkpoint {
+            recovered.core_session.lock().await.set_prompt_messages(
+                devo_core::history::response_items_to_messages(&execution.items),
+            );
         }
         Ok(recovered)
     }
@@ -1774,7 +1861,7 @@ impl RolloutStore {
         }
         let observed = journal_stamp(rollout_path);
         let mut state = match guard.write.take() {
-            Some(state) if state.observed == observed => state,
+            Some(state) if state.observed.matches(observed) => state,
             _ => hydrate_write_state(rollout_path)?,
         };
         // Hydration may repair a crash tail; the rollback length must be the
@@ -2875,19 +2962,17 @@ impl ReplayState {
         core_session.session_context = self
             .session_context
             .or_else(|| replayed.extras.session_context.clone());
-        // Skills are environment state, not conversation content: a restart
-        // must re-advertise what is actually on disk (bundle updates, user
-        // edits). Without this, a session restored from its rollout keeps
-        // advertising the skills snapshot captured when it was created —
-        // forever, across every restart. Refresh only the skills block from
-        // the freshly built session config; the rest of the snapshot stays
-        // locked per session (prompt-cache stability).
-        if let Some(context) = core_session.session_context.as_mut() {
-            context.available_skills = core_session.config.available_skills_instructions.clone();
-        }
+        // The next query advertises the live catalog after the locked prefix.
         core_session.latest_turn_context = self.latest_turn_context.clone();
         if let Some(latest_turn_context) = core_session.latest_turn_context.as_ref() {
             core_session.collaboration_mode = latest_turn_context.collaboration_mode;
+            if !latest_turn_context.prompt_python_skills.is_empty()
+                && let Some(context) = core_session.session_context.as_mut()
+            {
+                context
+                    .installed_python_skills
+                    .clone_from(&latest_turn_context.prompt_python_skills);
+            }
         }
         if let Some(mode) = replayed.extras.collaboration_mode {
             core_session.collaboration_mode = mode;

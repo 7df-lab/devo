@@ -2,10 +2,10 @@
 
 ## Model data sources
 
-There are exactly two sources: the live [models.dev](https://models.dev/api.json)
-directory and user configuration. The server fetches and converts models.dev in
-memory. No provider/model directory is embedded and no remote snapshot is written
-to or restored from disk.
+Devo combines user configuration with the public [models.dev](https://models.dev/api.json)
+directory and, for signed-in Codex connections, the account's model directory.
+Both remote sources stay in memory. No model list is embedded or restored
+from a disk snapshot.
 
 Public metadata is refreshed at startup and on demand through
 `model/catalog/refresh`, respecting `catalog.refresh_interval_hours` unless forced.
@@ -21,8 +21,16 @@ Known SDK endpoint defaults belong to their adapters, not a separate catalog.
 In the TUI, explicit API-key login pins a usable template's `base_url` and
 `wire_api`; startup auth synchronization never chooses an endpoint. Selecting
 a catalog model on that Connection saves its route, not its public metadata.
-Provider discovery, including authenticated Codex discovery, is explicit and
-read-only. Results become user configuration only when explicitly selected.
+Opening a model picker through Native `model/catalog/refresh` also refreshes
+the enabled OAuth Codex connection at its saved endpoint. Startup refresh
+only fetches the public source. The account directory has a separate 60-second
+freshness window shared with `provider/discover`. A forced refresh bypasses
+both timers. A failure in one source still allows the other to update.
+Only a matching profile, endpoint, credential and account can reuse the last
+successful Codex directory. Discovery never saves inventory or changes a default.
+An explicit selection can save the route and its reasoning settings. Saving
+a Codex default through Native preferences also retains the selected model's
+input limits and modalities for the first turn after a restart.
 
 ## Offline or local source
 

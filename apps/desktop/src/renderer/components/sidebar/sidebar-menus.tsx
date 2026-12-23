@@ -17,6 +17,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@devo/ui/components/too
 import { cn } from "@devo/ui/lib/utils"
 import {
 	ArchiveIcon,
+	ArchiveRestoreIcon,
 	CheckIcon,
 	Clock3Icon,
 	CommandIcon,
@@ -81,28 +82,17 @@ function CheckedMenuItem({
 	)
 }
 
-function DisabledMenuItem({
-	children,
-	icon,
-}: {
-	children: ReactNode
-	icon: ReactNode
-}) {
-	return (
-		<DropdownMenuItem disabled className={cn(menuItemClass, "opacity-45")}>
-			{icon}
-			<span className="min-w-0 flex-1 truncate">{children}</span>
-		</DropdownMenuItem>
-	)
-}
-
 export function SidebarMainMenu({
 	preferences,
 	onPreferencesChange,
+	onArchive,
+	onViewArchive,
 	onOpenCommandPalette,
 }: {
 	preferences: SidebarPreferences
 	onPreferencesChange: (preferences: SidebarPreferences) => void
+	onArchive: () => void
+	onViewArchive: () => void
 	onOpenCommandPalette: () => void
 }) {
 	const setSort = (sort: SidebarSort) => {
@@ -120,9 +110,14 @@ export function SidebarMainMenu({
 			/>
 			<DropdownMenuContent align="end" sideOffset={8} className={menuContentClass}>
 				<DropdownMenuGroup>
-					<DisabledMenuItem icon={<ArchiveIcon className={menuIconClass} />}>
+					<DropdownMenuItem className={menuItemClass} onClick={onArchive}>
+						<ArchiveIcon className={menuIconClass} />
 						Archive all chats
-					</DisabledMenuItem>
+					</DropdownMenuItem>
+					<DropdownMenuItem className={menuItemClass} onClick={onViewArchive}>
+						<ArchiveRestoreIcon className={menuIconClass} />
+						Archived chats
+					</DropdownMenuItem>
 					<DropdownMenuSeparator className={optionMenuSeparatorClass} />
 					<DropdownMenuSub>
 						<DropdownMenuSubTrigger className={menuItemClass}>
@@ -131,9 +126,13 @@ export function SidebarMainMenu({
 						</DropdownMenuSubTrigger>
 						<DropdownMenuSubContent sideOffset={8} className={menuContentClass}>
 							<DropdownMenuGroup>
-								<DisabledMenuItem icon={<GripVerticalIcon className={menuIconClass} />}>
+								<CheckedMenuItem
+									checked={preferences.sort === "manual"}
+									icon={<GripVerticalIcon className={menuIconClass} />}
+									onClick={() => setSort("manual")}
+								>
 									Manual order
-								</DisabledMenuItem>
+								</CheckedMenuItem>
 								<CheckedMenuItem
 									checked={preferences.sort === "created"}
 									icon={<Clock3Icon className={menuIconClass} />}

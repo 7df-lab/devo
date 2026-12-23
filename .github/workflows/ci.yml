@@ -99,6 +99,9 @@ jobs:
       - run: python -m unittest discover -s crates/kernel/rlm-runtime/tests -v
         env:
           PYTHONPATH: crates/kernel/rlm-runtime/src
+      - uses: astral-sh/setup-uv@v6
+      - name: Exercise bundled skills with the locked kernel dependencies
+        run: uv run --frozen --project crates/kernel/rlm-runtime --python ${{ matrix.python }} python -B -m unittest discover -s crates/skills/tests -v
 
   windows-check:
     needs: changes

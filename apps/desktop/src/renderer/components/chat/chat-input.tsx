@@ -311,6 +311,7 @@ export function ChatInput({
 			<MentionReconciler mentions={mentions} onReconcile={setMentions} />
 			<div className="relative">
 				<SlashCommandPopover
+					session="existing"
 					ref={slashPopoverRef}
 					query={slashQuery}
 					open={slashOpen}

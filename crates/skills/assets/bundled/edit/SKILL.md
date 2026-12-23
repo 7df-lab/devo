@@ -1,9 +1,21 @@
 ---
 name: edit
-description: Replace an exact, unique string in an existing file. Use for targeted single-occurrence edits to files from the Python kernel instead of rewriting the whole file.
+description: Edit an exact string or a selected range of lines in an existing file. Check for intervening changes before replacing selected lines.
 ---
 
 # Edit
+
+For repeated text or whitespace-sensitive edits, inspect a range first. Line
+numbers start at 1 and include both endpoints. The selection retains line
+endings and the presence or absence of a final newline.
+
+    block = edit.select_lines("pkg/file.py", 8, 10)
+    print(repr(block.text))
+    await block.replace(block.text.replace("old_name", "new_name"))
+
+The replacement supplies the entire selected range, including any desired
+line endings. Other bytes stay unchanged. If the file has changed since the
+selection, inspect the latest version and select again.
 
 Make a targeted edit to an existing file by replacing one exact, unique
 occurrence of a string. `old_str` must appear exactly once in the file.

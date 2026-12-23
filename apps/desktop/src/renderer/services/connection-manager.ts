@@ -630,18 +630,16 @@ export function getServerUrl(): string | null {
 	return connection?.url ?? null
 }
 
-/**
- * Reload all Devo configuration by disposing all server instances.
- * This forces the server to re-read config files, agents, skills, commands, etc.
- * The resulting Native events automatically invalidate UI queries.
- */
+/** Refresh disk-backed catalogs without disconnecting live sessions. */
 export async function reloadConfig(): Promise<void> {
-	if (!connection) {
-		log.warn("Cannot reload config: not connected to server")
-		return
-	}
-	log.info("Reloading Devo config (disposing all instances)")
-	await disposeAllInstances(connection.baseClient)
+	if (!connection) throw new Error("Connect to Devo before reloading configuration.")
+	invalidateConfigOptionCaches()
+	const { baseClient } = connection
+	await Promise.all([
+		disposeAllInstances(baseClient),
+		...Array.from(new Set(projectClients.values()), client => client.app.skills({ forceReload: true })),
+	])
+	if (connection?.baseClient !== baseClient) throw new Error("The server changed during reload.")
 }
 
 /**
@@ -688,6 +686,13 @@ function createEventBatcher() {
 		if (events.length === 0) return
 
 		for (const event of events) {
+			if (event.type === "session.updated" && discoveredSessions) {
+				const info = event.properties.info
+				const cached = discoveredSessions.find(session => session.id === info.id)
+				if (cached && cached.archived !== info.archived) {
+					discoveredSessions = discoveredSessions.map(session => session.id === info.id ? info : session)
+				}
+			}
 			if (event.type === "session.deleted") {
 				const deletedId = event.properties.info?.id
 				if (deletedId && discoveredSessions) {

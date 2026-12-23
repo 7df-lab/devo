@@ -6,8 +6,13 @@ type CatalogRpc = {
 export class ModelCatalogRefresh {
   private pending: Promise<void> | undefined;
   private checkedAt: number | undefined;
+  private failed = false;
 
   constructor(private readonly rpc: CatalogRpc, private readonly now = Date.now) {}
+
+  get refreshFailed(): boolean {
+    return this.failed;
+  }
 
   refresh(): Promise<void> {
     if (this.pending) return this.pending;
@@ -20,6 +25,7 @@ export class ModelCatalogRefresh {
   }
 
   private async update(): Promise<void> {
-    await this.rpc.request("model/catalog/refresh", { policy: "ifStale" });
+    const result = await this.rpc.request("model/catalog/refresh", { policy: "ifStale" }) as { status?: string };
+    this.failed = result?.status === "failed";
   }
 }

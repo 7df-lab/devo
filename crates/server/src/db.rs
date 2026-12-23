@@ -412,6 +412,12 @@ impl Database {
             )
             .context("failed to backfill total_tokens column")?;
         }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_agent_parent
+             ON sessions(parent_session_id) WHERE agent_path IS NOT NULL",
+            [],
+        )
+        .context("failed to index agent parent sessions")?;
         // User forks used to reuse parent_session_id. Move those rows onto
         // fork_from_id so delete/list treat them as independent sessions.
         conn.execute(
@@ -834,6 +840,20 @@ impl Database {
             )
             .context("failed to prepare list_root_sessions statement")?;
         collect_session_index_rows(&mut stmt, "root sessions")
+    }
+
+    /// Look up only one coordinator's durable children, excluding user forks.
+    pub(crate) fn direct_agent_ids(&self, parent: SessionId) -> Result<Vec<SessionId>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM sessions
+             WHERE parent_session_id = ?1 AND agent_path IS NOT NULL
+             ORDER BY last_activity_at DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([parent.as_str()], |row| {
+            parse_session_id_column(row.get(0)?, /*column*/ 0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Lists all sessions ordered by most recently updated.

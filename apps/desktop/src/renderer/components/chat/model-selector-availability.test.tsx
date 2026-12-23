@@ -38,10 +38,12 @@ mock.module("@devo/ui/components/searchable-list-popover", () => ({
 	useSearchableListPopoverSearch: () => "",
 }))
 mock.module("@devo/ui/hooks/use-mobile", () => ({ useIsMobile: () => false }))
-mock.module("@tanstack/react-router", () => ({ useNavigate: () => () => {} }))
+const navigate = mock((_destination: unknown) => {})
+mock.module("@tanstack/react-router", () => ({ useNavigate: () => navigate }))
+let directoryModels: unknown[] = []
 mock.module("../../hooks/use-model-directory", () => ({
 	useModelDirectory: () => ({
-		data: { models: [], credentials: [] },
+		data: { models: directoryModels, credentials: [] },
 		loading: false,
 		refreshing: false,
 		offline: false,
@@ -70,7 +72,7 @@ const catalog = {
 		},
 	],
 	connectedProviderIds: ["local"],
-	templateProviderIds: [],
+	templateProviderIds: [] as string[],
 	connectionModels: {},
 }
 function preferences(value?: string) {
@@ -83,6 +85,8 @@ function preferences(value?: string) {
 	}
 }
 let read: (params: unknown) => Promise<ReturnType<typeof preferences>>
+let catalogError = false
+let activeRoute: string | null = null
 const requests: unknown[] = []
 let transport: DevoNativeTransport
 const clients = new Map<string, ReturnType<typeof createDevoClient>>()
@@ -117,7 +121,7 @@ function Picker({ directory, open }: { directory: string | null; open?: boolean 
 			presentation={open === undefined ? "inline" : "popover"}
 			open={open}
 			directory={directory}
-			effectiveModel={null}
+			effectiveModel={activeRoute ? { providerID: "session", modelID: activeRoute } : null}
 			hasOverride={false}
 			onSelectModel={selected}
 		/>
@@ -192,7 +196,10 @@ beforeEach(() => {
 		request: async (method, params) => {
 			if (method === "initialize")
 				return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
-			if (method === "provider/list") return catalog
+			if (method === "provider/list") {
+				if (catalogError) throw new Error("Provider catalog read failed")
+				return catalog
+			}
 			if (method !== "model/preferences/read") throw Error(method)
 			requests.push(params)
 			return read(params)
@@ -208,16 +215,83 @@ afterEach(async () => {
 	clients.clear()
 	requests.length = 0
 	selected.mockClear()
+	navigate.mockClear()
+	directoryModels = []
+	catalogError = false
+	catalog.connectedProviderIds = ["local"]
+	catalog.templateProviderIds = []
+	activeRoute = null
 })
 
-test("real SDK and picker do not resurrect a Native-filtered configured route", async () => {
+test("Retry reloads a failed provider list independently of Native availability", async () => {
+	catalogError = true
+	await render()
+	await click("All models")
+	expect(rows()).toHaveLength(0)
+	catalogError = false
+	await click("Retry")
+	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual([
+		"Unusable, Local, manage providers",
+	])
+	expect(requests).toHaveLength(1)
+})
+
+test("the composer identifies the active route when providers share a display name", async () => {
+	activeRoute = "work/coder"
+	read = async () => ({
+		preferences: {
+			model: "work/coder",
+			availableModels: ["home/coder", "work/coder"].map((value) => ({ value, label: "Coder" })),
+			availableEfforts: [],
+		},
+	})
+	await render("/workspace/project", false, false)
+	expect(mount.querySelector('[data-slot="model-selector-trigger-model"]')?.textContent)
+		.toBe("work/coder")
+})
+
+test("directory-only routes open connection management instead of a dead Connect action", async () => {
+	directoryModels = [{ slug: "custom/team", providerId: "custom", displayName: "Team" }]
+	await render()
+	await click("All models")
+	const action = rows().find((button) => button.textContent?.includes("Team"))!
+	await act(async () => action.click())
+	expect([navigate.mock.calls, selected.mock.calls]).toEqual([[[{ to: "/settings/providers" }]], []])
+	expect(action.getAttribute("aria-label")).toBe("Team, custom, manage providers")
+})
+
+test.each(["custom", "template", "directory"])("a saved %s route opens management without reconnecting", async (source) => {
+	if (source === "template") catalog.templateProviderIds = ["local"]
+	if (source === "directory") {
+		directoryModels = [{ slug: "local/unusable", providerId: "local", displayName: "Unusable" }]
+	}
 	await render()
 	expect(rows()).toEqual([])
+	await click("All models")
+	await act(async () => rows()[0].click())
+	expect({
+		labels: rows().map((row) => row.getAttribute("aria-label")),
+		navigation: navigate.mock.calls,
+		selected: selected.mock.calls,
+		setup: mount.textContent?.includes("Complete setup"),
+	}).toEqual({
+		labels: ["Unusable, Local, manage providers"],
+		navigation: [[{ to: "/settings/providers" }]],
+		selected: [],
+		setup: false,
+	})
+})
+
+test("a template without a saved connection still offers initial setup", async () => {
+	catalog.connectedProviderIds = []
+	catalog.templateProviderIds = ["local"]
+	await render()
 	await click("All models")
 	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual([
 		"Unusable, Local, connect provider",
 	])
 	await act(async () => rows()[0].click())
+	expect(navigate).not.toHaveBeenCalled()
 	expect(selected).not.toHaveBeenCalled()
 	expect(mount.textContent).toContain("Complete setup")
 	await click("Complete setup")
@@ -278,7 +352,7 @@ test("Native read failure hides cached choices and Retry restores only fresh cho
 	expect(mount.textContent).toContain("Could not load model availability")
 	read = async () => preferences("workspace/second")
 	await click("Retry")
-	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["workspace/second, Session"])
+	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["workspace/second, workspace"])
 })
 
 test("switching workspaces cannot adopt a late response from the previous workspace", async () => {
@@ -289,7 +363,7 @@ test("switching workspaces cannot adopt a late response from the previous worksp
 	await render("/workspace/new")
 	await act(async () => old.resolve(preferences("old/tiny")))
 	await flush()
-	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["new/tiny, Session"])
+	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["new/tiny, new"])
 })
 
 test("global Settings availability uses the Native process scope", async () => {
@@ -317,7 +391,7 @@ test("a toolbar and its picker share availability without remounting during a re
 	expect(mount.textContent).not.toContain("Toolbar loading")
 	await act(async () => pending.resolve(preferences("workspace/second")))
 	await flush()
-	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["workspace/second, Session"])
+	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["workspace/second, workspace"])
 	expect(requests).toHaveLength(3)
 })
 
@@ -333,7 +407,7 @@ test("server identity changes cannot adopt an old server's late availability", a
 	await flush()
 	await act(async () => old.resolve(preferences("old-server/tiny")))
 	await flush()
-	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["new-server/tiny, Session"])
+	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["new-server/tiny, new-server"])
 	expect(requests).toHaveLength(2)
 })
 
@@ -386,7 +460,7 @@ test("a late reopen refresh cannot replace a new workspace or survive disconnect
 	await render("/workspace/second", false, true)
 	await act(async () => old.resolve(preferences("obsolete/model")))
 	await flush()
-	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["second/model, Session"])
+	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual(["second/model, second"])
 	await render("/workspace/second", false, false)
 	await act(async () => appStore.set(serverConnectedAtom, false))
 	await render("/workspace/second", false, true)
@@ -413,7 +487,7 @@ test("a failed reopen read cannot select cached choices and can retry", async ()
 	read = async () => preferences("workspace/current")
 	await click("Retry")
 	expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual([
-		"workspace/current, Session",
+		"workspace/current, workspace",
 	])
 	expect(requests).toHaveLength(3)
 })

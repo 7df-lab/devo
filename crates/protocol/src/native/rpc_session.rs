@@ -43,6 +43,19 @@ pub enum SessionInterruptScope {
         #[ts(rename = "sessionId")]
         session_id: SessionId,
     },
+    /// Discard the specified saved attempt without interrupting live work.
+    #[serde(rename_all = "camelCase")]
+    Recovery {
+        #[schemars(rename = "sessionId")]
+        #[ts(rename = "sessionId")]
+        session_id: SessionId,
+        #[schemars(rename = "expectedTurnId")]
+        #[ts(rename = "expectedTurnId")]
+        expected_turn_id: TurnId,
+        #[schemars(rename = "recoveryRevision")]
+        #[ts(rename = "recoveryRevision")]
+        recovery_revision: u64,
+    },
     Task {
         #[schemars(rename = "itemId")]
         #[ts(rename = "itemId")]

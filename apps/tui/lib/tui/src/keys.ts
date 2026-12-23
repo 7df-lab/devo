@@ -605,7 +605,11 @@ function parseKittySequence(data: string): ParsedKittySequence | null {
 			7: FUNCTIONAL_CODEPOINTS.home,
 			8: FUNCTIONAL_CODEPOINTS.end,
 		};
-		const codepoint = funcCodes[keyNum];
+		// psmux sends modified Enter as CSI 13;<modifier>~. Bare CSI 13~
+		// is still legacy F3, and other terminals can use 13 for modified F3.
+		const codepoint = keyNum === CODEPOINTS.enter && modValue > 1 && process.env.PSMUX_SESSION
+			? CODEPOINTS.enter
+			: funcCodes[keyNum];
 		if (codepoint !== undefined) {
 			_lastEventType = eventType;
 			return { codepoint, modifier: modValue - 1, eventType };

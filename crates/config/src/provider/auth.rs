@@ -74,6 +74,46 @@ pub fn provider_id_from_credential_id(credential_id: &str) -> String {
     id.to_string()
 }
 
+/// Prefer an explicit provider `credential` binding, then discover the
+/// Provider-keyed auth.json entry, with legacy `{provider}_oauth` /
+/// `{provider}_api_key` fallbacks for unmigrated files.
+pub fn resolve_provider_credential_id(
+    provider_id: &str,
+    provider: &crate::ProviderConfigEntry,
+    auth: &UserAuthConfigFile,
+) -> Option<String> {
+    if let Some(credential_id) = provider
+        .credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if auth.credentials.contains_key(credential_id) {
+            return Some(credential_id.to_string());
+        }
+        let migrated = provider_id_from_credential_id(credential_id);
+        if auth.credentials.contains_key(&migrated) {
+            return Some(migrated);
+        }
+    }
+    if auth.credentials.contains_key(provider_id) {
+        return Some(provider_id.to_string());
+    }
+    let provider_key = default_provider_credential_id(provider_id);
+    if auth.credentials.contains_key(&provider_key) {
+        return Some(provider_key);
+    }
+    let oauth_id = format!("{}_oauth", provider_id.replace(['/', '\\'], "_"));
+    if auth.credentials.contains_key(&oauth_id) {
+        return Some(oauth_id);
+    }
+    let api_key_id = legacy_provider_api_key_credential_id(provider_id);
+    if auth.credentials.contains_key(&api_key_id) {
+        return Some(api_key_id);
+    }
+    None
+}
+
 /// Upserts one API key credential into user-scoped `auth.json`.
 pub fn upsert_user_auth_api_key(
     user_config_dir: &Path,

@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -32,7 +31,6 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-static TEST_HOME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static LEGACY_PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn legacy_process_test_guard() -> Option<MutexGuard<'static, ()>> {
@@ -63,23 +61,25 @@ fn pwsh_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn sandbox_cwd() -> PathBuf {
-    if let Ok(workspace_root) = std::env::var("INSTA_WORKSPACE_ROOT") {
-        return PathBuf::from(workspace_root);
-    }
-
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
+fn sandbox_home(name: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("devo-windows-sandbox-{name}-"))
+        .tempdir()
+        .expect("create sandbox home")
 }
 
-fn sandbox_home(name: &str) -> TempDir {
-    let id = TEST_HOME_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("devo-windows-sandbox-{name}-{id}"));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create sandbox home");
-    tempfile::TempDir::new_in(&path).expect("create sandbox home tempdir")
+fn sandbox_workspace() -> (TempDir, HashMap<String, String>) {
+    // Legacy setup applies inheritable ACLs to every write root. Keep the
+    // checkout and the host's shared TEMP and TMP out of those grants.
+    let workspace = TempDir::new().expect("create sandbox workspace");
+    let scratch = workspace.path().join("scratch");
+    fs::create_dir(&scratch).expect("create sandbox scratch directory");
+    let scratch = scratch.to_string_lossy().into_owned();
+    let env = HashMap::from([
+        ("TEMP".to_string(), scratch.clone()),
+        ("TMP".to_string(), scratch),
+    ]);
+    (workspace, env)
 }
 
 fn sandbox_log(devo_home: &Path) -> String {
@@ -165,21 +165,22 @@ fn legacy_non_tty_cmd_emits_output() {
     };
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let (workspace, env_map) = sandbox_workspace();
+        let cwd = workspace.path();
         let devo_home = sandbox_home("legacy-non-tty-cmd");
         println!("cmd devo_home={}", devo_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             devo_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/c".to_string(),
                 "echo LEGACY-NONTTY-CMD".to_string(),
             ],
-            cwd.as_path(),
-            HashMap::new(),
+            cwd,
+            env_map,
             Some(5_000),
             &[],
             &[],
@@ -206,7 +207,8 @@ fn legacy_non_tty_cmd_rejects_deny_read_overrides() {
     };
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let (workspace, env_map) = sandbox_workspace();
+        let cwd = workspace.path();
         let devo_home = sandbox_home("legacy-non-tty-deny-read");
         let secret_path =
             AbsolutePathBuf::from_absolute_path(cwd.join("legacy-non-tty-deny-read-secret.env"))
@@ -214,15 +216,15 @@ fn legacy_non_tty_cmd_rejects_deny_read_overrides() {
         let permission_profile = PermissionProfile::workspace_write();
         let err = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             devo_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/c".to_string(),
                 "echo deny-read".to_string(),
             ],
-            cwd.as_path(),
-            HashMap::new(),
+            cwd,
+            env_map,
             Some(5_000),
             std::slice::from_ref(&secret_path),
             &[],
@@ -250,13 +252,14 @@ fn legacy_non_tty_powershell_emits_output() {
     };
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let (workspace, env_map) = sandbox_workspace();
+        let cwd = workspace.path();
         let devo_home = sandbox_home("legacy-non-tty-pwsh");
         println!("pwsh devo_home={}", devo_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             devo_home.path(),
             vec![
                 pwsh.display().to_string(),
@@ -264,8 +267,8 @@ fn legacy_non_tty_powershell_emits_output() {
                 "-Command".to_string(),
                 "Write-Output LEGACY-NONTTY-DIRECT".to_string(),
             ],
-            cwd.as_path(),
-            HashMap::new(),
+            cwd,
+            env_map,
             Some(5_000),
             &[],
             &[],
@@ -438,13 +441,14 @@ fn legacy_capture_powershell_emits_output() {
     let Some(_guard) = legacy_process_test_guard() else {
         return;
     };
-    let cwd = sandbox_cwd();
+    let (workspace, env_map) = sandbox_workspace();
+    let cwd = workspace.path();
     let devo_home = sandbox_home("legacy-capture-pwsh");
     println!("capture pwsh devo_home={}", devo_home.path().display());
     let permission_profile = PermissionProfile::workspace_write();
     let result = run_windows_sandbox_capture(
         &permission_profile,
-        workspace_roots_for(cwd.as_path()).as_slice(),
+        workspace_roots_for(cwd).as_slice(),
         devo_home.path(),
         vec![
             pwsh.display().to_string(),
@@ -452,8 +456,8 @@ fn legacy_capture_powershell_emits_output() {
             "-Command".to_string(),
             "Write-Output LEGACY-CAPTURE-DIRECT".to_string(),
         ],
-        cwd.as_path(),
-        HashMap::new(),
+        cwd,
+        env_map,
         Some(10_000),
         /*cancellation*/ None,
         /*use_private_desktop*/ true,
@@ -479,8 +483,7 @@ fn legacy_workspace_write_delete_is_limited_to_writable_roots() {
     };
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        // Keep writable roots out of USERPROFILE exclusions such as AppData.
-        let test_root = TempDir::new_in(sandbox_cwd()).expect("create legacy delete test root");
+        let test_root = TempDir::new().expect("create legacy delete test root");
         let devo_home = sandbox_home("legacy-delete-writable-roots");
         let workspace = test_root.path().join("workspace");
         let temp_root = test_root.path().join("temp");
@@ -589,8 +592,8 @@ fn legacy_capture_cancellation_is_not_reported_as_timeout() {
     let Some(_guard) = legacy_process_test_guard() else {
         return;
     };
-    let workspace = sandbox_home("legacy-capture-cancel-ws");
-    let cwd = workspace.path().to_path_buf();
+    let (workspace, env_map) = sandbox_workspace();
+    let cwd = workspace.path();
     let devo_home = sandbox_home("legacy-capture-cancel");
     let permission_profile = PermissionProfile::workspace_write();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -606,7 +609,7 @@ fn legacy_capture_cancellation_is_not_reported_as_timeout() {
     let started_at = Instant::now();
     let result = run_windows_sandbox_capture(
         &permission_profile,
-        workspace_roots_for(cwd.as_path()).as_slice(),
+        workspace_roots_for(cwd).as_slice(),
         devo_home.path(),
         vec![
             r"C:\Windows\System32\cmd.exe".to_string(),
@@ -615,8 +618,8 @@ fn legacy_capture_cancellation_is_not_reported_as_timeout() {
             // is reported as `timed_out` instead of a natural process exit.
             "ping -n 3600 127.0.0.1 >NUL".to_string(),
         ],
-        cwd.as_path(),
-        HashMap::new(),
+        cwd,
+        env_map,
         Some(30_000),
         /*cancellation*/ Some(cancellation),
         /*use_private_desktop*/ true,
@@ -645,13 +648,14 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
     };
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let (workspace, env_map) = sandbox_workspace();
+        let cwd = workspace.path();
         let devo_home = sandbox_home("legacy-tty-pwsh");
         println!("tty pwsh devo_home={}", devo_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             devo_home.path(),
             vec![
                 pwsh.display().to_string(),
@@ -661,8 +665,8 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
                 "-Command".to_string(),
                 "$PID; Write-Output ready".to_string(),
             ],
-            cwd.as_path(),
-            HashMap::new(),
+            cwd,
+            env_map,
             Some(10_000),
             &[],
             &[],
@@ -699,21 +703,22 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
 fn legacy_tty_cmd_emits_output_and_accepts_input() {
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let (workspace, env_map) = sandbox_workspace();
+        let cwd = workspace.path();
         let devo_home = sandbox_home("legacy-tty-cmd");
         println!("tty cmd devo_home={}", devo_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             devo_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/K".to_string(),
                 "echo ready".to_string(),
             ],
-            cwd.as_path(),
-            HashMap::new(),
+            cwd,
+            env_map,
             Some(10_000),
             &[],
             &[],
@@ -750,7 +755,8 @@ fn legacy_tty_cmd_emits_output_and_accepts_input() {
 fn legacy_tty_cmd_default_desktop_emits_output_and_accepts_input() {
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let (workspace, env_map) = sandbox_workspace();
+        let cwd = workspace.path();
         let devo_home = sandbox_home("legacy-tty-cmd-default-desktop");
         println!(
             "tty cmd default desktop devo_home={}",
@@ -759,15 +765,15 @@ fn legacy_tty_cmd_default_desktop_emits_output_and_accepts_input() {
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             devo_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/K".to_string(),
                 "echo ready".to_string(),
             ],
-            cwd.as_path(),
-            HashMap::new(),
+            cwd,
+            env_map,
             Some(10_000),
             &[],
             &[],

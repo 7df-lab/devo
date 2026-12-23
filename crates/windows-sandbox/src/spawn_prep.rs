@@ -461,6 +461,7 @@ mod tests {
     use devo_util_paths::absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
+    use std::collections::HashSet;
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -680,37 +681,53 @@ mod tests {
         let devo_home = temp.path().join("devo-home");
         let workspace = temp.path().join("workspace");
         let active_root = temp.path().join("active-root");
-        let sandbox_root = devo_home.join(".sandbox");
-        std::fs::create_dir_all(&devo_home).expect("create devo home");
         std::fs::create_dir_all(&workspace).expect("create workspace");
         std::fs::create_dir_all(&active_root).expect("create active root");
-        std::fs::create_dir_all(&sandbox_root).expect("create sandbox root");
-
-        let writable_roots = vec![
-            AbsolutePathBuf::try_from(active_root.as_path()).expect("active root"),
-            AbsolutePathBuf::try_from(devo_home.as_path()).expect("devo home"),
-            AbsolutePathBuf::try_from(sandbox_root.as_path()).expect("sandbox root"),
-        ];
-        let permission_profile = workspace_profile(
-            NetworkSandboxPolicy::Restricted,
-            &writable_roots,
-            /*exclude_tmpdir_env_var*/ true,
-            /*exclude_slash_tmp*/ true,
-        );
         let workspace_roots = workspace_roots_for(workspace.as_path());
-        let permissions =
-            ResolvedWindowsSandboxPermissions::try_from_permission_profile_for_workspace_roots(
-                &permission_profile,
-                workspace_roots.as_slice(),
-            )
-            .expect("managed permission profile");
+        let mut requested_roots =
+            vec![AbsolutePathBuf::try_from(active_root.as_path()).expect("active root")];
+        for name in [".sandbox", ".sandbox-bin", ".sandbox-secrets"] {
+            let control = devo_home.join(name);
+            let nested = control.join("nested");
+            std::fs::create_dir_all(&nested).expect("create sandbox control paths");
+            for path in [&control, &nested] {
+                requested_roots
+                    .push(AbsolutePathBuf::try_from(path.as_path()).expect("sandbox control path"));
+            }
+        }
 
-        let roots =
-            legacy_session_capability_roots(&permissions, &workspace, &HashMap::new(), &devo_home);
-
-        assert!(roots.contains(&dunce::canonicalize(&workspace).expect("workspace")));
-        assert!(roots.contains(&dunce::canonicalize(&active_root).expect("active root")));
-        assert!(!roots.contains(&dunce::canonicalize(&devo_home).expect("devo home")));
-        assert!(!roots.contains(&dunce::canonicalize(&sandbox_root).expect("sandbox root")));
+        // Agent state may be writable. Its control directories must never
+        // receive independent write capabilities, even when named explicitly.
+        for grant_home in [false, true] {
+            let mut writable_roots = requested_roots.clone();
+            let mut expected = HashSet::from([
+                dunce::canonicalize(&workspace).expect("workspace"),
+                dunce::canonicalize(&active_root).expect("active root"),
+            ]);
+            if grant_home {
+                writable_roots
+                    .push(AbsolutePathBuf::try_from(devo_home.as_path()).expect("devo home"));
+                expected.insert(dunce::canonicalize(&devo_home).expect("devo home"));
+            }
+            let permission_profile = workspace_profile(
+                NetworkSandboxPolicy::Restricted,
+                &writable_roots,
+                /*exclude_tmpdir_env_var*/ true,
+                /*exclude_slash_tmp*/ true,
+            );
+            let permissions =
+                ResolvedWindowsSandboxPermissions::try_from_permission_profile_for_workspace_roots(
+                    &permission_profile,
+                    workspace_roots.as_slice(),
+                )
+                .expect("managed permission profile");
+            let roots = legacy_session_capability_roots(
+                &permissions,
+                &workspace,
+                &HashMap::new(),
+                &devo_home,
+            );
+            assert_eq!(roots.into_iter().collect::<HashSet<_>>(), expected);
+        }
     }
 }

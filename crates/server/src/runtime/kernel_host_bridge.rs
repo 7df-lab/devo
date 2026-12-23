@@ -63,6 +63,7 @@ pub(crate) struct HostBridge {
     pub end_turn_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub kernel_lifetime: Option<CancellationToken>,
     pub mcp_manager: Option<Arc<dyn McpManager>>,
+    pub runtime_context: Option<Arc<crate::session_context::SessionRuntimeContext>>,
     pub agent_scope: ToolAgentScope,
     pub local_web_search: Option<Value>,
     pub web_routes: WebRoutes,
@@ -95,6 +96,7 @@ impl HostBridge {
             end_turn_requested: None,
             kernel_lifetime: None,
             mcp_manager: None,
+            runtime_context: None,
             agent_scope: ToolAgentScope::Parent,
             local_web_search: None,
             web_routes: WebRoutes::default(),
@@ -657,7 +659,12 @@ pub(crate) async fn handle_web_search(bridge: &HostBridge, params: &Value) -> Va
                 return reply;
             }
         }
-        return match super::web_search_mcp::invoke(route, &query).await {
+        let manager = if route.is_builtin() {
+            None
+        } else {
+            mcp::live_manager(bridge).await
+        };
+        return match super::web_search_mcp::invoke(route, manager.as_deref(), &query).await {
             Ok(result) => json!({"status": "ok", "result": result}),
             Err(error) => error_reply(error),
         };
@@ -747,14 +754,19 @@ pub(crate) async fn handle_web_fetch(bridge: &HostBridge, params: &Value) -> Val
                 return reply;
             }
         }
-        let manager = match manager {
-            Ok(manager) => manager,
+        let live_manager = if custom_mcp {
+            mcp::live_manager(bridge).await
+        } else {
+            None
+        };
+        let manager: &dyn McpManager = match manager {
+            Ok(manager) => live_manager.as_deref().unwrap_or(manager.as_ref()),
             Err(reason) => return error_reply(reason.clone()),
         };
         if custom_mcp {
-            let ready = manager.statuses().await.ok().is_some_and(|statuses| {
-                super::web_search_mcp::compatible_fetch_tool(&statuses, server_id).is_some()
-            });
+            let status = super::web_search_mcp::custom_mcp_status(manager, server_id).await;
+            let ready = super::web_search_mcp::compatible_fetch_tool(status.as_slice(), server_id)
+                .is_some();
             if !ready {
                 return error_reply(
                     "The selected MCP server has no ready compatible web_fetch tool. Check /web or your MCP configuration.",

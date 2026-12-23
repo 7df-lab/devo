@@ -166,9 +166,12 @@ async fn failed_turn_start_persistence_restores_claimed_fifo_barrier() -> Result
         .context("rollout path")?;
     // Close the temporary journal while keeping the actor alive, injecting a
     // deterministic append failure after the inbox has been claimed.
-    runtime
-        .rollout_store
-        .delete_session_journal(&session, Some(&path), None, true)?;
+    assert!(runtime.rollout_store.delete_session_journal(
+        &session,
+        Some(&path),
+        /*session_dir*/ None,
+        /*delete_root_tree*/ false,
+    )?);
     let started = runtime.handle_incoming(connection,json!({"id":3,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"must remain visible"}],"idempotencyKey":"failure-input"}})).await.context("failed start")?;
     assert!(started.get("error").is_some(), "{started}");
     let listed = runtime
@@ -226,9 +229,12 @@ async fn failed_steer_history_persistence_holds_unconsumed_prefix() -> Result<()
     }
     let handle = runtime.session(session).await.context("handle")?;
     let path = handle.rollout_path().await.flatten().context("rollout")?;
-    runtime
-        .rollout_store
-        .delete_session_journal(&session, Some(&path), None, true)?;
+    assert!(runtime.rollout_store.delete_session_journal(
+        &session,
+        Some(&path),
+        /*session_dir*/ None,
+        /*delete_root_tree*/ false,
+    )?);
     // Invoke the same host boundary while the provider is gated so the
     // injected journal failure targets steering persistence, not response I/O.
     runtime

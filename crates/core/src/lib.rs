@@ -1,3 +1,4 @@
+mod account_catalog;
 mod approval_review_prompt;
 mod collaboration_mode_prompts;
 mod context;
@@ -50,6 +51,7 @@ pub(crate) use tools::tool_spec;
 pub(crate) use tools::tool_summary;
 pub(crate) use tools::unified_exec;
 
+pub use account_catalog::CodexCatalogScope;
 pub use approval_review_prompt::APPROVAL_REVIEW_PROMPT;
 #[allow(ambiguous_glob_reexports)]
 pub use context::*;

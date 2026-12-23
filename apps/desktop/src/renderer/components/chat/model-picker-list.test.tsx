@@ -152,6 +152,50 @@ test("arrow navigation wraps from search through model rows", async () => {
 	expect(document.activeElement?.getAttribute("aria-label")).toBe("Coding One, ChatGPT")
 })
 
+test("provider filter preserves the selected route across duplicate model labels", async () => {
+	const second = {
+		...models[0],
+		value: "local/one",
+		selection: { providerID: "session", modelID: "local/one" },
+		providerID: "local",
+		providerName: "Local",
+	}
+	await renderPicker({ models: [models[0], second] })
+	const filter = mount.querySelector<HTMLSelectElement>('select[aria-label="Filter by provider"]')!
+	expect(filter).not.toBeNull()
+	await act(async () => {
+		filter.value = "local"
+		filter.dispatchEvent(new Event("change", { bubbles: true }))
+	})
+	const input = mount.querySelector("input")!
+	await act(async () => {
+		input.focus()
+		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+	})
+	expect(selected).toEqual([second])
+})
+
+test("an empty catalog cannot claim saved models after a failed refresh", async () => {
+	await renderPicker({ error: "Offline", models: [] })
+	expect(mount.textContent).not.toContain("Your saved catalog is available")
+	expect(mount.textContent).not.toContain("Connect a provider to get started")
+	expect(mount.textContent).toContain("Retry")
+})
+
+test("Enter cannot apply a longer variant when the exact route needs setup", async () => {
+	const unavailable = { ...models[0], ready: false }
+	const variant = { ...models[0], value: "codex/one/high", modelID: "one/high" }
+	await renderPicker({ models: [variant, unavailable] })
+	const input = mount.querySelector("input")!
+	await act(async () => {
+		input.value = "codex/one"
+		input.dispatchEvent(new Event("input", { bubbles: true }))
+	})
+	const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+	await act(async () => { input.dispatchEvent(enter) })
+	expect({ prevented: enter.defaultPrevented, selected }).toEqual({ prevented: true, selected: [] })
+})
+
 test("limits long catalogs and exposes more models on demand", async () => {
 	await renderPicker({
 		models: Array.from({ length: 90 }, (_, index) => ({
@@ -170,13 +214,19 @@ test("limits long catalogs and exposes more models on demand", async () => {
 
 test("remote failure retains selectable saved models and supports retry", async () => {
 	await renderPicker({ error: "Network unavailable" })
+	const input = mount.querySelector("input")!
+	await act(async () => {
+		input.value = "chatgpt"
+		input.dispatchEvent(new Event("input", { bubbles: true }))
+	})
 	await act(async () =>
 		[...mount.querySelectorAll("button")].find((row) => row.textContent === "Retry")?.click(),
 	)
 	expect({
+		search: mount.querySelector("input")?.value,
 		rows: mount.querySelectorAll("button[data-model-option]").length,
 		refreshes,
-	}).toEqual({ rows: 1, refreshes: 1 })
+	}).toEqual({ search: "chatgpt", rows: 1, refreshes: 1 })
 })
 
 test("remote refresh disables duplicate requests while retaining models", async () => {
@@ -188,4 +238,23 @@ test("remote refresh disables duplicate requests while retaining models", async 
 		disabled: refresh?.disabled,
 		rows: mount.querySelectorAll("button[data-model-option]").length,
 	}).toEqual({ disabled: true, rows: 1 })
+})
+
+test("a search for incoming models remains editable without a premature empty state", async () => {
+	await renderPicker({ refreshing: true })
+	const input = mount.querySelector("input")!
+	await act(async () => {
+		input.focus()
+		input.value = "incoming model"
+		input.dispatchEvent(new Event("input", { bubbles: true }))
+	})
+	expect(document.activeElement).toBe(input)
+	expect(input.value).toBe("incoming model")
+	expect(mount.textContent).toContain("Loading models…")
+	expect(mount.textContent).not.toContain("No matching models")
+	await act(async () => {
+		input.value = "coding one"
+		input.dispatchEvent(new Event("input", { bubbles: true }))
+	})
+	expect(mount.querySelectorAll("button[data-model-option]")).toHaveLength(1)
 })

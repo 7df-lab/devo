@@ -61,7 +61,7 @@ import {
 	type ComposerPermissionProfile,
 	PERMISSION_PICKER_ENABLED,
 } from "./chat/composer-permission"
-import { goalPromptText, parseComposerSlash } from "./chat/composer-slash"
+import { parseComposerSlash, resolveComposerSubmission } from "./chat/composer-slash"
 import { PromptAttachmentPreview } from "./chat/prompt-attachments"
 import { PromptToolbar, StatusBar } from "./chat/prompt-toolbar"
 import { SkillPickerDialog } from "./chat/skill-picker-dialog"
@@ -223,6 +223,13 @@ function AttachButton({ disabled }: { disabled?: boolean }) {
 			<PlusIcon className="size-4" />
 		</PromptInputButton>
 	)
+}
+
+type LaunchMessage = {
+	text: string
+	mode: "build" | "plan"
+	goal?: { objective: string; modelID?: string; reasoningEffort?: string }
+	files?: FileAttachment[]
 }
 
 export function NewChat() {
@@ -396,11 +403,8 @@ export function NewChat() {
 				return true
 			case "compact":
 			case "fork":
-				controllerRef.current?.setText("")
-				return true
 			case "side":
-				controllerRef.current?.setText("/side ")
-				return true
+				return false
 			case "research":
 				return false
 		}
@@ -572,9 +576,9 @@ export function NewChat() {
 
 	/** Launch a session in local mode (no worktree). */
 	const launchLocal = useCallback(
-		async (promptText: string, files?: FileAttachment[]) => {
+		async ({ text: promptText, mode: collaborationMode, goal, files }: LaunchMessage) => {
 			const session = await createSession(selectedDirectory)
-			if (!session) return
+			if (!session) throw new Error("Failed to create session")
 
 			const currentBranch = vcs?.branch ?? ""
 			if (currentBranch) {
@@ -586,10 +590,11 @@ export function NewChat() {
 				sessionId: session.id,
 				mode: collaborationMode,
 				permissionProfile,
+				goal,
 			})
 			navigateToSession(session.id)
 
-			await sendPrompt(selectedDirectory, session.id, promptText, {
+			if (!goal) await sendPrompt(selectedDirectory, session.id, promptText, {
 				model: selectedModel ?? undefined,
 				agent: selectedAgent ?? undefined,
 				variant: selectedVariant,
@@ -609,7 +614,6 @@ export function NewChat() {
 			persistProjectModel,
 			permissionProfile,
 			navigateToSession,
-			collaborationMode,
 			vcs,
 		],
 	)
@@ -623,7 +627,7 @@ export function NewChat() {
 	 * creation, and prompt sending happen in the background.
 	 */
 	const launchWorktree = useCallback(
-		(promptText: string, files?: FileAttachment[]) => {
+		({ text: promptText, mode: collaborationMode, goal, files }: LaunchMessage) => {
 			const sessionSlug = randomWorktreeName()
 
 			// Create a stub session so the chat view can render immediately.
@@ -688,6 +692,7 @@ export function NewChat() {
 						sessionId: session.id,
 						mode: collaborationMode,
 						permissionProfile,
+						goal,
 					})
 
 					// Navigate to the real session, then clean up the stub
@@ -695,7 +700,7 @@ export function NewChat() {
 					appStore.set(removeSessionAtom, stubId)
 
 					// Phase 3: Send the prompt
-					await sendPrompt(sdkDirectory, session.id, promptText, {
+					if (!goal) await sendPrompt(sdkDirectory, session.id, promptText, {
 						model: selectedModel ?? undefined,
 						agent: selectedAgent ?? undefined,
 						variant: selectedVariant,
@@ -724,7 +729,6 @@ export function NewChat() {
 			persistProjectModel,
 			permissionProfile,
 			navigateToSession,
-			collaborationMode,
 			navigate,
 			projects,
 			selectedProject,
@@ -734,20 +738,30 @@ export function NewChat() {
 
 	const handleLaunch = useCallback(
 		async (promptText: string, files?: FileAttachment[]) => {
-			if (!selectedDirectory || !promptText) return
-			if (applyComposerSlash(promptText)) return
-			const launchText = activeTrigger === "goal" ? goalPromptText(promptText) : promptText
-			setLaunching(true)
+			if (!selectedDirectory || !promptText) throw new Error("Composer is not ready")
 			setError(null)
 			try {
-				if (worktreeMode === "worktree") {
-					launchWorktree(launchText, files)
-					setLaunching(false)
-				} else {
-					await launchLocal(launchText, files)
+				const submission = resolveComposerSubmission(promptText, {
+					session: "new",
+					goal: activeTrigger === "goal",
+					hasAttachments: !!files?.length,
+				})
+				if (submission.kind === "transition") throw new Error("Goal controls require an existing conversation")
+				if (submission.kind === "command" && applyComposerSlash(submission.text)) return
+				const message: LaunchMessage = {
+					text: submission.text,
+					mode: submission.kind === "plan" ? "plan" : collaborationMode,
+					goal: submission.kind === "goal"
+						? { objective: submission.text, modelID: selectedModel?.modelID, reasoningEffort: selectedVariant }
+						: undefined,
+					files,
 				}
+				setLaunching(true)
+				if (worktreeMode === "worktree") launchWorktree(message)
+				else await launchLocal(message)
 			} catch (err) {
 				setError(err instanceof Error ? err.message : "Failed to create session")
+				throw err
 			} finally {
 				setLaunching(false)
 			}
@@ -759,6 +773,9 @@ export function NewChat() {
 			launchWorktree,
 			applyComposerSlash,
 			activeTrigger,
+			collaborationMode,
+			selectedModel,
+			selectedVariant,
 		],
 	)
 
@@ -792,6 +809,7 @@ export function NewChat() {
 						/>
 						<div className="relative">
 							<SlashCommandPopover
+								session="new"
 								ref={slashPopoverRef}
 								query={slashQuery}
 								open={slashOpen}
@@ -813,13 +831,10 @@ export function NewChat() {
 								accept="image/png,image/jpeg,image/gif,image/webp,application/pdf"
 								multiple
 								maxFileSize={10 * 1024 * 1024}
-								onSubmit={(message) => {
-									if (message.text.trim())
-										handleLaunch(
-											message.text.trim(),
-											message.files.length > 0 ? message.files : undefined,
-										)
-								}}
+								onSubmit={(message) => handleLaunch(
+									message.text.trim(),
+									message.files.length > 0 ? message.files : undefined,
+								)}
 							>
 								<PromptAttachmentPreview
 									supportsImages={modelCapabilities?.image}

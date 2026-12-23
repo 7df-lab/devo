@@ -74,7 +74,8 @@ impl ServerRuntime {
 
         // Reuse saved evidence or enqueue a deduplicated check; never await network I/O.
         let hosted = self.hosted_web_report(&context, &config, web_probe_policy(&config));
-        let statuses = context.mcp_manager.statuses().await.unwrap_or_default();
+        let manager = self.live_mcp_manager(&context, Some(&summary.cwd)).await;
+        let statuses = manager.statuses().await.unwrap_or_default();
         let active_choice = match &search_choice {
             WebSearchChoice::Unified { .. } => Some(search_choice.clone()),
             WebSearchChoice::Inherit => unified_configured_choice(&config),

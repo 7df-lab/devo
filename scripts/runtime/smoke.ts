@@ -64,11 +64,27 @@ export function smokeBundle(bundle: string): void {
     // This starts the runtime alone, without the host's enabled-skill catalog.
     // Bundled skill installation and imports are tested through the host path.
     const requests = [
-      { type: "execute", id: "execute", code: "import socket\ndef deny(*args, **kwargs):\n    raise RuntimeError('Network disabled in bundle QA')\nsocket.socket.connect = deny\nimport asyncio, mcp, tyro, dill, rlm.mcp\nawait asyncio.sleep(0.01)\nbundle_answer = 40 + 2\nprint('PRIVATE_KERNEL_OK')" },
+      { type: "execute", id: "execute", code: "import socket\ndef deny(*args, **kwargs):\n    raise RuntimeError('Network disabled in bundle QA')\nsocket.socket.connect = deny\nimport asyncio, mcp, tyro, dill, rlm.mcp, rlm.skill\nassert callable(mcp.Client)\nassert callable(rlm.mcp.list_tools) and callable(rlm.mcp.call_tool)\nassert callable(rlm.skill.list_skills) and callable(rlm.skill.read_skill)\nawait asyncio.sleep(0.01)\nbundle_answer = 40 + 2\nprint('PRIVATE_KERNEL_OK')" },
       { type: "snapshot", id: "snapshot", path: snapshot, manifest_path: snapshot + ".json" },
       { type: "execute", id: "change", code: "bundle_answer = 0" },
       { type: "restore", id: "restore", path: snapshot },
       { type: "execute", id: "verify", code: "assert bundle_answer == 42\nprint('PRIVATE_RESTORE_OK')" },
+      { type: "execute", id: "office", code: `
+from rlm import _office
+from docx import Document
+from pptx import Presentation
+from openpyxl import Workbook, load_workbook
+import defusedxml
+letter = Document()
+letter.add_paragraph("Offline document")
+assert Document(_office.save("test.docx", "docx", letter)).paragraphs[0].text == "Offline document"
+deck = Presentation()
+deck.slides.add_slide(deck.slide_layouts[0])
+assert len(Presentation(_office.save("test.pptx", "pptx", deck)).slides) == 1
+book = Workbook()
+book.active["A1"] = 42
+assert load_workbook(_office.save("test.xlsx", "xlsx", book)).active["A1"].value == 42
+` },
       { type: "shutdown", id: "shutdown" },
     ];
     const kernel = Bun.spawnSync([python, "-u", "-m", "rlm.repl"], {

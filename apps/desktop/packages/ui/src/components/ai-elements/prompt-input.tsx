@@ -98,7 +98,7 @@ export interface AttachmentsContext {
 export interface TextInputContext {
 	value: string
 	setInput: (v: string) => void
-	clear: () => void
+	clear: (submittedText?: string) => void
 }
 
 export interface PromptInputControllerProps {
@@ -150,7 +150,9 @@ export const PromptInputProvider = ({
 }: PromptInputProviderProps) => {
 	// ----- textInput state
 	const [textInput, setTextInput] = useState(initialTextInput)
-	const clearInput = useCallback(() => setTextInput(""), [])
+	const clearInput = useCallback((submittedText?: string) => {
+		setTextInput(current => submittedText === undefined || current === submittedText ? "" : current)
+	}, [])
 
 	// ----- attachments state (global when wrapped)
 	const [attachmentFiles, setAttachmentFiles] = useState<(FileUIPart & { id: string })[]>([])
@@ -665,6 +667,8 @@ export const PromptInput = ({
 		[referencedSources, clearReferencedSources],
 	)
 
+	// An Enter repeat can arrive before attachment conversion or React state updates finish.
+	const submitting = useRef(false)
 	const handleSubmit: FormEventHandler<HTMLFormElement> = useCallback(
 		async (event) => {
 			event.preventDefault()
@@ -683,6 +687,8 @@ export const PromptInput = ({
 				form.reset()
 			}
 
+			if (usingProvider && submitting.current) return
+			submitting.current = true
 			try {
 				// Convert blob URLs to data URLs asynchronously
 				const convertedFiles: FileUIPart[] = await Promise.all(
@@ -699,31 +705,22 @@ export const PromptInput = ({
 					}),
 				)
 
-				const result = onSubmit({ files: convertedFiles, text }, event)
-
-				// Handle both sync and async onSubmit
-				if (result instanceof Promise) {
-					try {
-						await result
-						clear()
-						if (usingProvider) {
-							controller.textInput.clear()
-						}
-					} catch {
-						// Don't clear on error - user may want to retry
-					}
+				await onSubmit({ files: convertedFiles, text }, event)
+				// Keep any new text and attachments entered while the request was pending.
+				if (usingProvider) {
+					controller.textInput.clear(text)
+					for (const file of files) controller.attachments.remove(file.id)
+					clearReferencedSources()
 				} else {
-					// Sync function completed without throwing, clear inputs
 					clear()
-					if (usingProvider) {
-						controller.textInput.clear()
-					}
 				}
 			} catch {
 				// Don't clear on error - user may want to retry
+			} finally {
+				submitting.current = false
 			}
 		},
-		[usingProvider, controller, files, onSubmit, clear],
+		[usingProvider, controller, files, onSubmit, clear, clearReferencedSources],
 	)
 
 	// Render with or without local provider

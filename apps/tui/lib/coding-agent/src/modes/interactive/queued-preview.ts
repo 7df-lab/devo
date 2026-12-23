@@ -70,10 +70,10 @@ export class QueuedMessagesPreview implements Component {
 			const subject = held.length === 1 ? "Held input" : `${held.length} held inputs`;
 			if (rows >= 20 && width >= 72) {
 				const label = held.length === 1 ? `${subject} ${held[0].id}` : subject;
-				const warning = `${label} may already have partially executed after interruption, recovery, or a turn limit. Browse and remove to discard. Explicit retry through Native session/queue/retry requires reviewing the prior turn and may be rejected while the turn limit applies; there is no automatic retry.`;
+				const warning = `${label} requires review. Check the prior turn for possible effects before retrying. Browse the queue to remove the item. Retry through Native session/queue/retry is explicit and remains subject to turn limits.`;
 				lines.push(...new Text(theme.fg("warning", warning), 1, 0).render(width));
 			} else {
-				lines.push(...oneLine(theme.fg("warning", `${subject} may have partially run · no auto retry`)));
+				lines.push(...oneLine(theme.fg("warning", `${subject} · review before retry`)));
 			}
 		}
 		const count = summaryOnly ? `${hidden} queued${held.length ? ` (${held.length} held)` : ""} · ` : hidden ? `+${hidden} more · ` : "";

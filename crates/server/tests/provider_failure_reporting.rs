@@ -37,11 +37,14 @@ use devo_server::test_support::TestRuntime;
 
 const PROVIDER_ERROR_TEXT: &str = "Internal server error";
 const FAILING_ATTEMPTS: usize = 6;
+const OLD_CONTEXT: &str = "stale-background-context";
+const RECOVERY_DIRECTION: &str = "Apply the corrected recovery instructions.";
 
 #[derive(Default)]
 struct ExhaustingRouter {
     attempts: AtomicUsize,
     requests: Mutex<Vec<ModelRequest>>,
+    force_resume_compaction: bool,
 }
 
 impl ExhaustingRouter {
@@ -58,7 +61,18 @@ impl ProviderRouter for ExhaustingRouter {
         request: ModelRequest,
     ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>, ProviderError>
     {
+        let over_limit = self.force_resume_compaction && {
+            let messages = serde_json::to_string(&request.messages).expect("serialize messages");
+            messages.contains(OLD_CONTEXT) && messages.contains(RECOVERY_DIRECTION)
+        };
         self.requests.lock().expect("lock requests").push(request);
+        if over_limit {
+            return Err(ProviderError::ContextLimitError {
+                message: "older background exceeds the resumed request budget".into(),
+                current_tokens: None,
+                limit: None,
+            });
+        }
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         if attempt < FAILING_ATTEMPTS {
             return Ok(Box::pin(stream::iter(vec![Err(
@@ -156,9 +170,7 @@ async fn exhausted_provider_retries_persist_for_history_but_do_not_enter_context
                             .expect("turn.error is AgentError"),
                     );
                 }
-                Some("session/statusChanged")
-                    if value["params"]["status"] == serde_json::json!("idle") =>
-                {
+                Some("turn/recoveryUpdated") if value["params"]["recovery"].is_object() => {
                     break;
                 }
                 Some(_) | None => {}
@@ -252,6 +264,24 @@ async fn exhausted_provider_retries_persist_for_history_but_do_not_enter_context
     );
     assert_eq!(resume.session.id.as_str(), session_id.to_string());
 
+    let recovery = resume
+        .recovery
+        .context("failed turn should offer recovery")?;
+    for (revision, expected) in [(recovery.revision + 1, false), (recovery.revision, true)] {
+        let discarded = runtime
+            .handle_incoming(connection_id, serde_json::json!({
+                "id": 9, "method": "session/interrupt", "params": {"scope": {
+                    "scope": "recovery", "sessionId": session_id, "expectedTurnId": failed_turn_id,
+                    "recoveryRevision": revision,
+                }}
+            }))
+            .await
+            .context("discard response")?;
+        assert_eq!(
+            discarded["result"],
+            serde_json::json!({"interrupted":expected})
+        );
+    }
     let successful_turn_id = start_turn(&runtime, connection_id, session_id, 4).await?;
     wait_for_turn_completed(&mut notifications_rx, successful_turn_id).await?;
     let requests = router.requests();
@@ -329,6 +359,7 @@ model_binding = "main"
 [providers.openai]
 enabled = true
 name = "OpenAI"
+base_url = "http://127.0.0.1:9/v1"
 credential = "test_api_key"
 wire_apis = ["openai_chat_completions"]
 
@@ -414,7 +445,8 @@ async fn start_session(
                 "params": {
                     "sessionId": session_id,
                     "expectedVersion": 0,
-                    "modelBindingId": "main"
+                    "modelBindingId": "main",
+                    "settings": { "permissionProfile": "fullAccess" }
                 }
             }),
         )
@@ -551,3 +583,6 @@ async fn continue_failed_turn_reuses_context_and_is_idempotent() -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "provider_failure_reporting/recovery_inbox.rs"]
+mod recovery_inbox;

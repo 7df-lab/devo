@@ -50,6 +50,17 @@ pub fn load_skills_from_roots<I>(roots: I, rules: &SkillConfigRules) -> SkillLoa
 where
     I: IntoIterator<Item = SkillRoot>,
 {
+    reload_skills_from_roots(roots, rules, /*previous*/ None)
+}
+
+pub(crate) fn reload_skills_from_roots<I>(
+    roots: I,
+    rules: &SkillConfigRules,
+    previous: Option<&SkillLoadOutcome>,
+) -> SkillLoadOutcome
+where
+    I: IntoIterator<Item = SkillRoot>,
+{
     let roots = roots.into_iter();
     let (lower, upper) = roots.size_hint();
     let root_capacity = upper.unwrap_or(lower);
@@ -60,7 +71,30 @@ where
     for root in roots {
         let root_path = canonicalize_for_identity(&root.path);
         let skills_before_root = outcome.skills.len();
+        let errors_before_root = outcome.errors.len();
         discover_skills_under_root(&root, &root_path, &mut outcome);
+        let errors = &outcome.errors[errors_before_root..];
+        if !errors.is_empty()
+            && let Some(previous) = previous
+        {
+            // Retain entries only where this scan failed. A clean omission still
+            // removes the entry, and other files can refresh normally.
+            outcome.skills.extend(
+                previous
+                    .skills
+                    .iter()
+                    .filter(|skill| {
+                        skill.scope == root.scope
+                            && skill.plugin_id == root.plugin_id
+                            && previous.skill_root_by_path.get(&skill.path_to_skills_md)
+                                == Some(&root_path)
+                            && errors
+                                .iter()
+                                .any(|error| skill.path_to_skills_md.starts_with(&error.path))
+                    })
+                    .cloned(),
+            );
+        }
         if outcome.skills.len() > skills_before_root && !skill_roots.contains(&root_path) {
             skill_roots.push(root_path.clone());
         }

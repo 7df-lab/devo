@@ -9,6 +9,7 @@ use crate::context::AgentsMdDiffFragment;
 use crate::context::ContextChangesFragment;
 use crate::context::ContextualUserFragment;
 use crate::context::compaction_summary::CompactionSummary;
+use crate::context::extensions::EXTENSION_UPDATES;
 use crate::context::turn_aborted::TurnAborted;
 
 /// A single input can expand to adjacent text and image items. Preserve the
@@ -68,6 +69,7 @@ pub(crate) fn is_user_message(message: &devo_protocol::Message) -> bool {
                 ContextChangesFragment::START_MARKER,
                 AgentsMdDiffFragment::START_MARKER,
                 TurnAborted::START_MARKER,
+                EXTENSION_UPDATES,
             ]
             .iter()
             .any(|marker| text.starts_with(marker))

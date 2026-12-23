@@ -6,13 +6,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { NativeAgentConnection } from "./native-agent-connection.js";
-import { resolveDevoHome } from "./host.js";
 
-const repoRoot = resolve("../..");
-const serverBin = join(repoRoot, "target/debug/devo.exe");
+const repoRoot = resolve(import.meta.dirname, "../../..");
+const serverBin = process.env.DEVO_SERVER_BIN || join(repoRoot, "target/debug", process.platform === "win32" ? "devo.exe" : "devo");
 
 test("stdio import appends non-meta rollout lines", async (t) => {
   if (!fs.existsSync(serverBin)) {
@@ -20,68 +20,50 @@ test("stdio import appends non-meta rollout lines", async (t) => {
     return;
   }
 
-  const sessionsDir = join(resolveDevoHome(), "sessions");
-  const donors = fs.existsSync(sessionsDir)
-    ? fs
-        .readdirSync(sessionsDir)
-        .filter((name) => name.endsWith(".jsonl"))
-        .map((name) => join(sessionsDir, name))
-        .map((path) => ({ path, size: fs.statSync(path).size }))
-        .filter((entry) => entry.size > 5_000)
-        .sort((a, b) => b.size - a.size)
-    : [];
-  if (donors.length === 0) {
-    t.skip("no donor session rollouts under ~/.devo/sessions");
-    return;
-  }
-
-  const fixtureDir = fs.mkdtempSync(join(repoRoot, "import-fixture-"));
-  const fixture = join(fixtureDir, "import-fixture.jsonl");
-  const donorLines = fs
-    .readFileSync(donors[0].path, "utf8")
-    .split(/\n/)
-    .filter((line) => line.trim() && !line.includes('"kind":"workspace'))
-    .slice(0, 20);
-  fs.writeFileSync(fixture, `${donorLines.join("\n")}\n`, "utf8");
-
+  const home = fs.mkdtempSync(join(tmpdir(), "devo-import-"));
+  const cwd = join(home, "workspace");
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(join(home, "config.toml"), "[catalog]\noffline = true\n");
   const child = spawn(serverBin, ["server", "--transport", "stdio"], {
-    cwd: repoRoot,
+    cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    env: process.env,
+    env: { ...process.env, DEVO_HOME: home },
   });
-  const stderr: string[] = [];
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (c: string) => stderr.push(c));
+  const closed = new Promise<void>(resolveClose => child.once("close", () => resolveClose()));
+  child.stderr.resume();
   const conn = NativeAgentConnection.create({
     writeLine: (line) => child.stdin!.write(`${line}\n`),
-    cwd: repoRoot,
+    cwd,
   });
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (c: string) => conn.pushChunk(c));
   try {
     await conn.initialize({ name: "import-e2e", version: "0" });
-    await conn.newSession();
+    assert.equal((await conn.newSession()).cancelled, false);
+    // Use current-format metadata and a deterministic user item. A personal
+    // journal can include several child sessions and cannot be imported as-is.
+    const { sessionId } = await conn.getState();
+    const fixture = await conn.exportToJsonl();
+    const timestamp = "2026-01-01T00:00:00Z";
+    const content = [{ type: "text", text: "Check this imported message" }];
+    const item = {
+      id: "item_import", sessionId, turnId: "turn_import", seq: 1, revision: 1,
+      createdAt: timestamp, updatedAt: timestamp, state: "completed",
+      item: { type: "userMessage", content, entry: "turnStart" },
+    };
+    fs.appendFileSync(fixture, JSON.stringify({ kind: "item", v: 2, timestamp, item }) + "\n");
     const result = await conn.importFromJsonl(fixture);
     assert.equal(result.cancelled, false);
     const after = await conn.getState();
-    assert.ok(after.sessionFile);
-    const lines = fs
-      .readFileSync(String(after.sessionFile), "utf8")
-      .trim()
-      .split(/\n/)
-      .filter(Boolean);
-    assert.ok(
-      lines.length > 1,
-      `expected >1 lines, got ${lines.length}; stderr=${stderr.join("")}`,
-    );
-    const messages = await conn.getMessages();
-    assert.ok(
-      messages.length > 0,
-      `expected imported messages in session/items/list, got ${messages.length}`,
-    );
+    assert.notEqual(after.sessionId, sessionId);
+    const lines = fs.readFileSync(await conn.exportToJsonl(), "utf8").trim().split(/\n/).map(line => JSON.parse(line));
+    assert.deepEqual(lines.filter(line => line.kind === "sessionMeta").map(line => line.session.id), [after.sessionId]);
+    assert.deepEqual(lines.filter(line => line.kind === "item").map(line => line.item), [{ ...item, sessionId: after.sessionId }]);
+    assert.deepEqual(await conn.getMessages(), [{ role: "user", content, timestamp: Date.parse(timestamp) }]);
   } finally {
     await conn.dispose().catch(() => {});
-    if (!child.killed) child.kill();
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    child.stdin.end();
+    await closed;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

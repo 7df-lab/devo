@@ -120,6 +120,17 @@ fn model_preferences_from_config_options(
                     .split_once('/')
                     .is_some_and(|(provider, _)| configured.providers.contains_key(provider));
         };
+        // Legacy Codex profiles can contain a full, outdated account inventory.
+        // Do not reintroduce retired or hidden rows from the saved select options.
+        // The live catalog already includes explicit pins and their base models.
+        if selection.provider_id == "openai-codex"
+            && let Some(live) = &live
+            && live
+                .get(&format!("openai-codex/{}", selection.model_id))
+                .is_none()
+        {
+            return false;
+        }
         let model = configured.providers[&selection.provider_id]
             .models
             .get(&selection.model_id);
@@ -171,6 +182,26 @@ fn enrich_available_models_with_efforts(
             })
             .collect();
     }
+}
+
+/// Persist one explicitly selected model so that the next CLI process can
+/// resolve its route and reasoning settings before opening the model picker.
+pub(in crate::runtime) fn pin_selected_model(
+    store: &mut devo_core::AppConfigStore,
+    value: &str,
+) -> anyhow::Result<()> {
+    let configured = store.effective_config().provider_catalog_config();
+    let catalog = devo_core::effective_provider_catalog_with_home(
+        &configured,
+        Some(store.user_config_dir()),
+    )?;
+    let selection = catalog.resolve_model(Some(value))?;
+    let model = catalog.providers[&selection.provider_id]
+        .models
+        .get(&selection.model_id)
+        .cloned()
+        .unwrap_or_default();
+    store.pin_provider_model(&selection.provider_id, &selection.model_id, model)
 }
 
 impl ServerRuntime {
@@ -266,6 +297,32 @@ impl ServerRuntime {
             &self.acp_model_config_options_for_context(&runtime_context),
             &runtime_context,
         );
+        // Check the complete patch before pinning anything. A simultaneous
+        // effort change is constrained by the destination model.
+        let mut efforts = &preferences.available_efforts;
+        if let Some(model) = &params.patch.model {
+            let Some(option) = preferences
+                .available_models
+                .iter()
+                .find(|option| option.value == *model)
+            else {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::InvalidParams,
+                    format!("invalid value '{model}' for model preference '{ACP_MODEL_CONFIG_ID}'"),
+                );
+            };
+            efforts = &option.available_efforts;
+        }
+        if let Some(effort) = &params.patch.reasoning_effort
+            && !efforts.iter().any(|option| option.value == *effort)
+        {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::InvalidParams,
+                format!("invalid value '{effort}' for model preference '{ACP_REASONING_EFFORT_CONFIG_ID}'"),
+            );
+        }
         for (config_id, value) in [
             (ACP_MODEL_CONFIG_ID, params.patch.model.as_ref()),
             (
@@ -276,24 +333,6 @@ impl ServerRuntime {
             let Some(value) = value else {
                 continue;
             };
-            let allowed = match config_id {
-                ACP_MODEL_CONFIG_ID => preferences
-                    .available_models
-                    .iter()
-                    .any(|option| option.value == *value),
-                ACP_REASONING_EFFORT_CONFIG_ID => preferences
-                    .available_efforts
-                    .iter()
-                    .any(|option| option.value == *value),
-                _ => false,
-            };
-            if !allowed {
-                return self.error_response(
-                    request_id,
-                    ProtocolErrorCode::InvalidParams,
-                    format!("invalid value '{value}' for model preference '{config_id}'"),
-                );
-            }
             let config_file = {
                 let store = runtime_context
                     .config_store
@@ -320,31 +359,14 @@ impl ServerRuntime {
                     .config_store
                     .lock()
                     .expect("app config store mutex should not be poisoned");
-                if config_id == ACP_MODEL_CONFIG_ID {
-                    let configured = store.effective_config().provider_catalog_config();
-                    let home = store.user_config_dir().to_path_buf();
-                    let pin =
-                        devo_core::effective_provider_catalog_with_home(&configured, Some(&home))
-                            .map_err(anyhow::Error::from)
-                            .and_then(|catalog| {
-                                let selection = catalog.resolve_model(Some(value))?;
-                                let model = catalog.providers[&selection.provider_id]
-                                    .models
-                                    .get(&selection.model_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                Ok((selection, model))
-                            });
-                    let pinned = pin.and_then(|(selection, model)| {
-                        store.pin_provider_model(&selection.provider_id, &selection.model_id, model)
-                    });
-                    if let Err(error) = pinned {
-                        return self.error_response(
-                            request_id,
-                            ProtocolErrorCode::InvalidParams,
-                            error.to_string(),
-                        );
-                    }
+                if config_id == ACP_MODEL_CONFIG_ID
+                    && let Err(error) = pin_selected_model(&mut store, value)
+                {
+                    return self.error_response(
+                        request_id,
+                        ProtocolErrorCode::InvalidParams,
+                        error.to_string(),
+                    );
                 }
                 if let Err(error) = store.set_model_config_option(config_id, value) {
                     return self.error_response(
@@ -354,6 +376,18 @@ impl ServerRuntime {
                     );
                 }
             }
+        }
+        // Workspace requests persist user defaults through their own store.
+        // A subsequent preference read without a cwd uses the process store.
+        if !std::sync::Arc::ptr_eq(&runtime_context.config_store, &self.deps.config_store)
+            && let Err(error) = self
+                .deps
+                .config_store
+                .lock()
+                .expect("app config store mutex")
+                .reload()
+        {
+            tracing::warn!(%error, "failed to reload user model defaults");
         }
         self.deps.invalidate_workspace_contexts();
         if let Some(model) = params.patch.model.as_deref() {

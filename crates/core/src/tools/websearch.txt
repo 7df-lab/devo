@@ -1,18 +1,12 @@
 - Allows Devo to search the web and use the results to inform responses
 - Provides up-to-date information for current events and recent data
-- Returns search result information formatted as search result blocks, including links as markdown hyperlinks
+- Use the sources and citation metadata returned by the selected search provider
 - Use this tool for accessing information beyond Devo's knowledge cutoff
-- Searches are performed automatically within a single API call
 
-Source attribution:
-  - When your answer relies on information retrieved from the web, include relevant source links as markdown hyperlinks: [Title](URL).
-  - Place links next to the claims they support when practical; do not append a fixed sources section to every answer.
-  - If your answer does not use retrieved information, omit source links and source headings.
-  - Cite only sources actually retrieved and used. Never invent URLs or imply that a search was performed when it was not.
+{{sourceAttribution}}
 
 Usage notes:
-  - Domain filtering is supported to include or block specific websites
-  - Web search is only available in the US
+  - Availability, domain filters and result formats depend on the search provider
 
 IMPORTANT - Use the correct year in search queries:
   - The current month is {{currentMonthYear}}. You MUST use this year when searching for recent information, documentation, or current events.

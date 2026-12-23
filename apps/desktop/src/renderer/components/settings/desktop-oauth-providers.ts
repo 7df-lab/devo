@@ -17,7 +17,7 @@ const DESKTOP_OAUTH_METHODS: Record<string, ProviderAuthMethod[]> = {
 }
 
 export function isDesktopOAuthProvider(providerId: string): boolean {
-	return providerId in DESKTOP_OAUTH_METHODS
+	return Object.hasOwn(DESKTOP_OAUTH_METHODS, providerId)
 }
 
 /** Settings Connect: OAuth builtins use ConnectProviderDialog; others use API-key template. */
@@ -31,7 +31,8 @@ export function resolveProviderAuthMethods(
 	providerId: string,
 	pluginMethods?: ProviderAuthMethod[],
 ): ProviderAuthMethod[] {
-	return DESKTOP_OAUTH_METHODS[providerId] ?? pluginMethods ?? [{ type: "api", label: "API Key" }]
+	if (isDesktopOAuthProvider(providerId)) return DESKTOP_OAUTH_METHODS[providerId]
+	return pluginMethods ?? [{ type: "api", label: "API Key" }]
 }
 
 /** Retained adapter actions, not entries in the live model directory. */

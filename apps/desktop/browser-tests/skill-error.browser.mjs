@@ -1,4 +1,12 @@
 import { test, expect } from '@playwright/test';
+test('disabled duplicates explain why the name cannot be selected and preserve adjacent skills', async ({ page }) => {
+ await page.goto('/?skill-error&mode=conflict');
+ await page.getByRole('button', { name: 'Choose skill', exact: true }).click();
+ await expect(page.getByText('Duplicate skill names are unavailable. Rename or remove a copy of word.')).toBeVisible();
+ await expect(page.getByRole('button', { name: 'word' })).toHaveCount(0);
+ await page.getByRole('button', { name: 'excel Spreadsheet' }).click();
+ await expect(page.getByLabel('Selected skill')).toHaveText('excel');
+});
 test('successful empty skills are not reported as a load failure', async ({ page }) => {
  await page.goto('/?skill-error&mode=empty');
  await page.getByRole('button', { name: 'Choose skill', exact: true }).click();

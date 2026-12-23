@@ -1,5 +1,5 @@
 import type { CredentialInfo, ModelInfo } from "@devo-ai/sdk/v2/client"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "jotai"
 import { useCallback } from "react"
 import { serverConnectedAtom } from "../atoms/connection"
@@ -16,7 +16,6 @@ export interface ModelDirectoryData {
 export function useModelDirectory() {
 	const connected = useAtomValue(serverConnectedAtom)
 	const mockMode = useAtomValue(isMockModeAtom)
-	const queryClient = useQueryClient()
 	const query = useQuery({
 		queryKey: ["modelDirectory"],
 		enabled: connected && !mockMode,
@@ -38,13 +37,10 @@ export function useModelDirectory() {
 			const client = getBaseClient()
 			if (!client) throw new Error("Not connected to server")
 			const { data } = await client.model.refreshCatalog({ policy })
-			if (data.status === "failed") throw new Error(data.message ?? "Remote catalog refresh failed")
 			return data
 		},
-		onSuccess: () => {
-			invalidateProviderDependentQueries()
-			void queryClient.invalidateQueries({ queryKey: ["modelDirectory"] })
-		},
+		// A failed source can still leave fresh results from another source.
+		onSuccess: invalidateProviderDependentQueries,
 	})
 	const refreshCatalog = useCallback(
 		(policy: "ifStale" | "force") => {
@@ -57,7 +53,9 @@ export function useModelDirectory() {
 		loading: query.isLoading,
 		refreshing: refresh.isPending,
 		offline: refresh.data?.status === "offline",
-		error: refresh.error?.message ?? query.error?.message ?? null,
+		error: refresh.data?.status === "failed"
+			? refresh.data.message ?? "Remote catalog refresh failed"
+			: refresh.error?.message ?? query.error?.message ?? null,
 		refreshCatalog,
 	}
 }

@@ -678,16 +678,53 @@ fn same_length_recreate_changes_journal_stamp() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"same-length-content").unwrap();
     let before = super::journal_stamp(&path);
+    let unchanged = super::journal_stamp(&path);
+    #[cfg(windows)]
+    assert_eq!(before.matches(unchanged), before.file_id.is_some());
+    #[cfg(not(windows))]
+    assert!(before.matches(unchanged));
+    // Prevent immediate inode reuse on Unix, where unlink keeps open files alive.
+    #[cfg(unix)]
+    let _original = std::fs::File::open(&path).unwrap();
+    #[cfg(windows)]
+    let created = std::fs::metadata(&path).unwrap().created().unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, b"same-length-content").unwrap();
+    // Force a timestamp collision so the test exercises physical file identity.
+    let times = std::fs::FileTimes::new().set_modified(before.modified.unwrap());
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt;
+        times.set_created(created)
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
     let after = super::journal_stamp(&path);
-    #[cfg(any(unix, windows))]
-    assert_ne!(
-        before, after,
-        "platform identity must distinguish a same-length recreate"
-    );
-    #[cfg(not(any(unix, windows)))]
+    assert_eq!(before.modified, after.modified);
+    #[cfg(windows)]
+    assert_eq!(before.creation_time, after.creation_time);
     assert_eq!(before.len, after.len);
+    #[cfg(any(unix, windows))]
+    assert!(
+        !before.matches(after),
+        "a same-length replacement must invalidate cached writer state"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn journal_stamp_without_file_identity_never_reuses_cached_state() {
+    let stamp = super::JournalStamp {
+        len: 128,
+        modified: Some(std::time::SystemTime::UNIX_EPOCH),
+        creation_time: 1,
+        file_id: None,
+    };
+    assert!(!stamp.matches(stamp));
 }
 
 #[test]
@@ -1518,6 +1555,7 @@ fn replay_restores_context_snapshots_from_turn_records() {
         installed_python_skills: Vec::new(),
         base_instructions: "base".into(),
         available_skills: None,
+        available_skill_entries: None,
         workspace_instructions: Some("workspace".into()),
         locked_agents_snapshot: None,
         environment: EnvironmentContext {
@@ -1551,6 +1589,9 @@ fn replay_restores_context_snapshots_from_turn_records() {
         reasoning_effort_selection: Some("enabled".into()),
         reasoning_effort: None,
         observed_agents_snapshot: None,
+        prompt_python_skills: Vec::new(),
+        prompt_extensions: None,
+        prompt_checkpoint_anchor: None,
         collaboration_mode: devo_core::CollaborationMode::Build,
     };
     let mut replay = ReplayState::default();
@@ -1633,6 +1674,7 @@ fn sample_session_context(base_instructions: &str) -> SessionContext {
         installed_python_skills: Vec::new(),
         base_instructions: base_instructions.into(),
         available_skills: None,
+        available_skill_entries: None,
         workspace_instructions: Some("workspace".into()),
         locked_agents_snapshot: None,
         environment: EnvironmentContext {
@@ -1674,6 +1716,9 @@ fn replay_restores_context_from_session_context_updated_line() {
         reasoning_effort_selection: Some("enabled".into()),
         reasoning_effort: None,
         observed_agents_snapshot: None,
+        prompt_python_skills: Vec::new(),
+        prompt_extensions: None,
+        prompt_checkpoint_anchor: None,
         collaboration_mode: devo_core::CollaborationMode::Build,
     };
     let mut replay = ReplayState::default();
@@ -1728,6 +1773,9 @@ fn replay_preserves_session_context_updated_across_rollback() {
         reasoning_effort_selection: Some("enabled".into()),
         reasoning_effort: None,
         observed_agents_snapshot: None,
+        prompt_python_skills: Vec::new(),
+        prompt_extensions: None,
+        prompt_checkpoint_anchor: None,
         collaboration_mode: devo_core::CollaborationMode::Build,
     };
     let mut replay = ReplayState::default();
@@ -2117,13 +2165,9 @@ async fn hydration_tolerates_truncated_final_line() {
         .expect("append after crash tail must remain loadable");
 }
 
-/// Verifies: a session restored from its rollout re-advertises the skills
-/// currently on disk. The persisted `session_context` snapshot used to win
-/// wholesale, so an existing session kept advertising the skills text
-/// captured at creation — across every restart — even after the skill files
-/// (or the bundled assets) changed.
+/// A restored session keeps its original prefix and observes the live catalog separately.
 #[tokio::test]
-async fn resume_refreshes_available_skills_from_disk() {
+async fn resume_preserves_skill_prefix_and_loads_live_catalog() {
     use tempfile::TempDir;
 
     let dir = TempDir::new().expect("temp dir");
@@ -2150,15 +2194,123 @@ async fn resume_refreshes_available_skills_from_disk() {
         .expect("load resumed session");
     let core = recovered.core_session.lock().await;
     let context = core.session_context.as_ref().expect("session context");
+    assert_eq!(context.available_skills.as_deref(), Some(stale_skills));
     assert_ne!(
-        context.available_skills.as_deref(),
-        Some(stale_skills),
-        "resumed session must not re-advertise the stale journal snapshot"
+        core.config.available_skills_instructions.as_deref(),
+        Some(stale_skills)
     );
+}
+
+#[tokio::test]
+async fn resume_keeps_extension_delta_at_its_original_position_on_the_same_path()
+-> anyhow::Result<()> {
+    use devo_core::durable_execution::ExecutionRecord;
+    use devo_protocol::native::item::{ItemEnvelope, ItemState, UserInput};
+
+    let dir = tempfile::tempdir()?;
+    let deps = test_deps(dir.path());
+    let store = super::RolloutStore::new(dir.path().to_path_buf(), None);
+    let record = sample_record(&store, dir.path().to_path_buf(), None);
+    let turn_id = TurnId::new();
+    let user_id = NativeItemId::new();
+    let assistant_id = NativeItemId::new();
+    let now = Utc::now();
+    store.append_session_meta(&record)?;
+    let mut turn = test_turn_record(record.id, turn_id);
+    let state = devo_core::SessionState::new(Default::default(), record.cwd.clone());
+    let turn_config =
+        devo_core::TurnConfig::new(Model::default(), /*reasoning_effort_selection*/ None);
+    let mut context =
+        TurnContext::capture(&state, &turn_config, /*observed_agents_snapshot*/ None);
+    context.prompt_checkpoint_anchor = Some(devo_core::PromptCheckpointAnchor {
+        leaf_id: Some(assistant_id),
+        leaf_epoch: 2,
+        compaction_summary_id: None,
+    });
+    turn.turn_context = Some(context);
+    store.append_turn(&record, turn)?;
+    for (seq, id, parent_id, item) in [
+        (
+            1,
+            user_id,
+            None,
+            NativeItem::UserMessage {
+                client_user_message_id: None,
+                origin: None,
+                content: vec![UserInput::Text {
+                    text: "Install the skill".into(),
+                }],
+                entry: UserMessageEntry::TurnStart,
+            },
+        ),
+        (
+            2,
+            assistant_id,
+            Some(user_id),
+            NativeItem::AssistantMessage {
+                text: "Ready".into(),
+            },
+        ),
+    ] {
+        store.append_canonical_item(
+            &record,
+            ItemEnvelope {
+                id,
+                session_id: record.id,
+                turn_id,
+                seq,
+                revision: 1,
+                created_at: now,
+                updated_at: now,
+                state: ItemState::Completed,
+                item,
+                parent_id,
+            },
+        )?;
+    }
+    store.append_session_leaf_at(&record.rollout_path, record.id, Some(assistant_id), 2)?;
+    let expected_messages = vec![
+        Message::user("Install the skill"),
+        Message::user("<extension_updates>Added the skill</extension_updates>"),
+        Message::assistant_text("Ready"),
+    ];
+    store.append_rollout_lines(
+        &record.rollout_path,
+        vec![devo_core::RolloutLine::Internal {
+            v: 2,
+            timestamp: now,
+            session_id: record.id,
+            turn_id: Some(turn_id),
+            seq: 0,
+            entry: devo_core::InternalRecord::Execution {
+                record: ExecutionRecord::ModelCompleted {
+                    items: expected_messages
+                        .iter()
+                        .cloned()
+                        .map(devo_core::ResponseItem::Message)
+                        .collect(),
+                    stop_reason: Some(devo_core::StopReason::EndTurn),
+                },
+            },
+        }],
+    )?;
+
+    let restored = store
+        .load_session_from_rollout(&record.rollout_path, &deps)
+        .await?;
     assert_eq!(
-        context.available_skills, core.config.available_skills_instructions,
-        "skills advertisement is re-rendered from the current workspace"
+        restored.core_session.lock().await.prompt_source_messages(),
+        expected_messages
     );
+    store.append_session_leaf_at(&record.rollout_path, record.id, Some(user_id), 3)?;
+    let rewound = store
+        .load_session_from_rollout(&record.rollout_path, &deps)
+        .await?;
+    assert_eq!(
+        rewound.core_session.lock().await.prompt_source_messages(),
+        vec![Message::user("Install the skill")]
+    );
+    Ok(())
 }
 
 #[tokio::test]

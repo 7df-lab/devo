@@ -5,6 +5,12 @@ import {
 } from "./desktop-oauth-providers"
 
 describe("resolveProviderAuthMethods", () => {
+	test.each(["constructor", "toString", "__proto__"])("custom ID %s is not an OAuth login", (id) => {
+		expect([settingsConnectDialogKind(id), resolveProviderAuthMethods(id)]).toEqual([
+			"api-key-template",
+			[{ type: "api", label: "API Key" }],
+		])
+	})
 	/**
 	 * Verifies: Desktop exposes the four supported provider OAuth logins.
 	 */

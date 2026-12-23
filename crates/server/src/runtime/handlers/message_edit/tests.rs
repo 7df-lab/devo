@@ -128,6 +128,10 @@ impl Fixture {
         runtime
             .register_runtime_active_turn(session, turn.clone())
             .await;
+        // On Windows, Tokio reads the live kernel's pipes via blocking tasks.
+        // A pending read prevents a paused clock from advancing to our timeouts.
+        #[cfg(not(windows))]
+        tokio::time::pause();
         Ok(Self {
             _root: root,
             runtime,
@@ -157,7 +161,6 @@ impl Fixture {
 #[tokio::test]
 async fn terminal_busy_edit_waits_for_release_without_holding_state_gate() -> Result<()> {
     let fixture = Fixture::new().await?;
-    tokio::time::pause();
     let mut edit = fixture.edit();
     assert!(
         timeout(Duration::from_secs(1), &mut edit).await.is_err(),
@@ -187,7 +190,6 @@ async fn terminal_busy_edit_waits_for_release_without_holding_state_gate() -> Re
 #[tokio::test]
 async fn terminal_busy_edit_rejects_newer_turn_instead_of_canceling_it() -> Result<()> {
     let fixture = Fixture::new().await?;
-    tokio::time::pause();
     let mut edit = fixture.edit();
     assert!(timeout(Duration::from_secs(1), &mut edit).await.is_err());
     let handle = fixture
@@ -244,7 +246,6 @@ async fn terminal_busy_edit_rejects_newer_turn_instead_of_canceling_it() -> Resu
 #[tokio::test]
 async fn terminal_busy_edit_times_out_without_rewriting_or_clearing_execution() -> Result<()> {
     let fixture = Fixture::new().await?;
-    tokio::time::pause();
     let response = timeout(Duration::from_secs(6), fixture.edit()).await??;
     assert_eq!(response["error"]["code"], json!("ActiveTurnEditRejected"));
     assert_eq!(

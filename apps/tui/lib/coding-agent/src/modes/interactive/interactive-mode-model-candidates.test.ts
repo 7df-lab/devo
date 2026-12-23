@@ -13,6 +13,24 @@ type ModelCandidateTestTarget = {
 
 const availableModels = [{ provider: "openai", id: "gpt-4o" }] as unknown as AgentConnectionModel[];
 
+test("switching models shows Native's selected effort before the next footer render", async () => {
+	const model = availableModels[0];
+	const state = { sessionId: "current", model, thinkingLevel: "high", availableThinkingLevels: ["high"] };
+	const rendered: string[] = [];
+	const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+		connectionState: { sessionId: "current", thinkingLevel: "medium", availableThinkingLevels: ["medium"] },
+		agentConnection: { setModel: async () => model, getState: async () => state },
+		uiServices: { settingsManager: { setDefaultModelAndProvider() {} } },
+		footer: { invalidate() { rendered.push(mode.connectionState.thinkingLevel); } },
+		subagentSummaryLine: { invalidate() {} },
+		updateWorkingPulse() {},
+		updateEditorBorderColor() {},
+		setupAutocompleteProvider() {},
+	});
+	await mode.applySelectedModel(model);
+	assert.deepEqual([rendered, mode.connectionState.availableThinkingLevels], [["high"], ["high"]]);
+});
+
 test("model candidates reuse a fresh connection catalog without another RPC", async () => {
 	const mode = Object.create(InteractiveMode.prototype) as ModelCandidateTestTarget;
 	let refreshCount = 0;

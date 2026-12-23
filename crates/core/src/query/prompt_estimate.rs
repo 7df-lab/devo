@@ -103,6 +103,7 @@ fn classify_message(message: &RequestMessage) -> MessageCategory {
 fn classify_text(text: &str) -> Option<MessageCategory> {
     let trimmed = text.trim_start();
     if trimmed.starts_with("<available_skills>")
+        || trimmed.starts_with(crate::context::extensions::EXTENSION_UPDATES)
         || trimmed.starts_with("<skill ")
         || trimmed.starts_with("<skill>")
         || trimmed.starts_with("<skill_content")

@@ -138,10 +138,15 @@ pub type InboxBoundary = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> 
 
 #[derive(Clone, Default)]
 pub struct QueryOptions {
+    /// Optional, single review pass after tool work in a one-shot request.
+    /// The host supplies the review instructions. Normal interactive turns omit this.
+    pub completion_review: Option<&'static str>,
     /// Claim the FIFO steer prefix at a safe model boundary; never waits for tools.
     pub inbox_boundary: Option<InboxBoundary>,
     /// Human-authored prompt parts for the running turn, as resolved by the host.
     pub turn_user_inputs: Vec<crate::Message>,
+    /// Newly accepted recovery directions to protect alongside checkpointed inputs.
+    pub recovery_user_inputs: Vec<crate::Message>,
     /// Host-derived ancestry for this turn; never copy the parent's prompt identity.
     pub agent_identity: crate::AgentPromptIdentity,
     pub output_store: Option<Arc<devo_tools::output_store::OutputStore>>,
@@ -171,6 +176,8 @@ pub struct QueryOptions {
     /// Retained terminal output from managed work, injected before goal context.
     /// This is tool data, not user input or a durable conversation message.
     pub background_work_results: Option<String>,
+    /// Enabled server IDs. An unavailable catalog retains the last known IDs.
+    pub mcp_server_names: Option<Vec<String>>,
 }
 
 /// Live per-session settings shared with a running turn. The server writes

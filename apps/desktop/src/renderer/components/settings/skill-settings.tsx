@@ -100,6 +100,8 @@ function SkillSettingsContent({
 			await Promise.all([
 				queryClient.invalidateQueries({ queryKey: ["skills-settings"] }),
 				queryClient.invalidateQueries({ queryKey: ["skills"] }),
+				queryClient.invalidateQueries({ queryKey: ["agents"] }),
+				queryClient.invalidateQueries({ queryKey: ["commands"] }),
 			])
 		},
 	})

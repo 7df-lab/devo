@@ -97,6 +97,9 @@ export const sessionIdsAtom = atom<Set<string>>(new Set<string>())
 // Per-session atom family
 // ============================================================
 
+// An undo branch can return to its source until a turn starts on the branch.
+export const redoTargetFamily = atomFamily((_sessionId: string) => atom<string | null>(null))
+export const sessionActionPendingFamily = atomFamily((_sessionId: string) => atom(false))
 export const sessionFamily = atomFamily((_sessionId: string) => atom<SessionEntry | null>(null))
 
 // ============================================================
@@ -145,6 +148,8 @@ export const upsertSessionAtom = atom(
 export const removeSessionAtom = atom(null, (get, set, sessionId: string) => {
 	// Clean up item atoms to prevent memory leaks.
 	itemsFamily.remove(sessionId)
+	redoTargetFamily.remove(sessionId)
+	sessionActionPendingFamily.remove(sessionId)
 
 	sessionFamily.remove(sessionId)
 

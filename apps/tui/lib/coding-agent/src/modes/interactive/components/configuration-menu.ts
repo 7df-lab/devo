@@ -28,6 +28,7 @@ export interface ConfigurationMenuOptions {
 	configuredProviders: ReadonlySet<string>;
 	recentModels?: ReadonlyArray<string>;
 	initialModelSearch?: string;
+	getModelRefreshFailed?: () => boolean;
 	thinkingLevel?: ModelThinkingLevel;
 	getRows?: () => number;
 	/** Runtime MCP servers (from mcp/list) shown as a status line on the MCP tab. */
@@ -102,6 +103,7 @@ export class ConfigurationMenuComponent extends Container implements Focusable {
 			{
 				availableModels: options.availableModels,
 				configuredProviders: options.configuredProviders,
+				getModelRefreshFailed: options.getModelRefreshFailed,
 				getRows,
 				inline: true,
 				recentModels: options.recentModels,

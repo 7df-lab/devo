@@ -1,7 +1,12 @@
 import { directoriesMatch } from "../../lib/directory-path"
 import type { Agent, SidebarProject } from "../../lib/types"
 
-export type SidebarSort = "updated" | "created"
+export type SidebarSort = "updated" | "created" | "manual"
+
+export interface SidebarOrganization {
+	pinned?: string[]
+	order?: Record<string, string[]>
+}
 
 export interface SidebarPreferences {
 	sort: SidebarSort
@@ -24,6 +29,7 @@ export interface BuildSidebarItemsArgs {
 	agents: Agent[]
 	projectSessionsByDirectory: Map<string, Agent[]>
 	preferences: SidebarPreferences
+	organization?: SidebarOrganization
 	projectOrder?: ReadonlyMap<string, number>
 }
 
@@ -36,7 +42,7 @@ export function groupAgentsByProject(
 		grouped.set(project.directory, [])
 	}
 	for (const agent of agents) {
-		if (agent.parentId) continue
+		if (agent.parentId || agent.archived) continue
 		const sessionDir = agent.projectDirectory || agent.directory
 		const project = projects.find((item) => directoriesMatch(item.directory, sessionDir))
 		if (!project) continue
@@ -47,9 +53,27 @@ export function groupAgentsByProject(
 	return grouped
 }
 
-function sortSessions(sessions: Agent[], sort: SidebarSort): Agent[] {
+/** Move among loaded chats without losing the order of other pages. */
+export function reorderChats(saved: string[], visible: string[], source: string, target: string): string[] {
+	const from = visible.indexOf(source)
+	const to = visible.indexOf(target)
+	if (from < 0 || to < 0 || from === to) return saved
+	const reordered = [...visible]
+	reordered.splice(from, 1)
+	reordered.splice(to, 0, source)
+	const remaining = new Set(reordered)
+	const result = saved.map(id => remaining.has(id) ? reordered.shift()! : id)
+	return [...result, ...reordered]
+}
+
+function sortSessions(sessions: Agent[], sort: SidebarSort, order?: string[]): Agent[] {
 	const sorted = [...sessions]
+	const rank = sort === "manual" ? new Map(order?.map((id, index) => [id, index])) : undefined
 	sorted.sort((a, b) => {
+		if (rank) {
+			const diff = (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size)
+			if (diff !== 0) return diff
+		}
 		const aTime = sort === "created" ? a.createdAt : a.lastActiveAt
 		const bTime = sort === "created" ? b.createdAt : b.lastActiveAt
 		const timeDiff = bTime - aTime
@@ -84,12 +108,17 @@ export function buildSidebarItems({
 	projectSessionsByDirectory,
 	preferences,
 	projectOrder,
+	organization,
 }: BuildSidebarItemsArgs): SidebarDisplayItem[] {
 	const projectRows = sortProjectsByStableOrder(projects, projectOrder)
+	const pinned = new Set(organization?.pinned)
+	const ordered = pinned.size
+		? [...projectRows].sort((a, b) => Number(pinned.has(b.directory)) - Number(pinned.has(a.directory)))
+		: projectRows
 
-	return projectRows.map((project) => ({
+	return ordered.map((project) => ({
 		type: "project",
 		project,
-		sessions: sortSessions(projectSessionsByDirectory.get(project.directory) ?? [], preferences.sort),
+		sessions: sortSessions(projectSessionsByDirectory.get(project.directory) ?? [], preferences.sort, organization?.order?.[project.directory]),
 	}))
 }

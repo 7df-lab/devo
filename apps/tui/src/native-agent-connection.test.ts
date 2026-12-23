@@ -587,6 +587,98 @@ test("connect initializes, creates session, and returns InteractiveMode snapshot
   );
 });
 
+
+test("skills are discovered and toggled through Native without submitting a prompt", async () => {
+  const pathToSkill = path.join(process.cwd(), "skills", "word", "SKILL.md");
+  const word = { name: "word", path: pathToSkill, source: "System", scope: "system", enabled: true, description: "Write reports" };
+  const { conn, fake } = await bootConnection([
+    (method, params, respond) => {
+      if (method === "skill/list") respond({ skills: [word] });
+      else if (method === "skill/set_enabled") {
+        word.enabled = Boolean(params.enabled);
+        respond({ skills: [word] });
+      } else return false;
+      return true;
+    },
+  ]);
+  try {
+    const messages: string[] = [];
+    conn.subscribe((event) => {
+      if (event.type === "extension_ui_request") messages.push(String(event.request.payload.message));
+    });
+    assert.ok((await conn.getCommands()).some(c => c.name === "skills"));
+    await conn.prompt("/skills office");
+    assert.match(messages.at(-1)!, /\/skill:word.*Word.*\.docx/);
+    await conn.prompt("/skills disable word");
+    assert.deepEqual(fake.requests.find(r => r.method === "skill/set_enabled")?.params, {
+      path: pathToSkill, cwd: process.cwd(), enabled: false,
+    });
+    assert.equal((await conn.getCommands()).some(c => c.name === "skill:word"), false);
+    assert.deepEqual((await conn.getResourceSnapshot()).skills, []);
+    await conn.prompt("/skills enable word");
+    assert.ok((await conn.getCommands()).some(c => c.name === "skill:word"));
+    await assert.rejects(() => conn.prompt("/skills disable unknown"), /No skill/);
+    await assert.rejects(() => conn.prompt("/skills disable"), /Usage/);
+    assert.equal(fake.requests.some(r => r.method === "turn/start"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("duplicate skill names include disabled copies and never appear as runnable shortcuts", async () => {
+  const base = path.join(process.cwd(), "skills");
+  const skills = [
+    { name: "word", path: path.join(base, ".system", "word", "SKILL.md"), scope: "system", enabled: true },
+    { name: "word", path: path.join(base, "word", "SKILL.md"), scope: "user", enabled: false },
+    { name: "excel", path: path.join(base, ".system", "excel", "SKILL.md"), scope: "system", enabled: true },
+  ];
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method !== "skill/list") return false;
+    respond({ skills });
+    return true;
+  }]);
+  try {
+    const messages: string[] = [];
+    conn.subscribe(event => {
+      if (event.type === "extension_ui_request") messages.push(String(event.request.payload.message));
+    });
+    await conn.prompt("/skills office");
+    const output = messages.at(-1)!;
+    assert.match(output, /Disabled copies also count/);
+    assert.ok(skills.slice(0, 2).every(skill => output.includes(skill.path)));
+    assert.doesNotMatch(output, /\/skill:word/);
+    assert.deepEqual((await conn.getCommands()).filter(c => c.source === "skill").map(c => c.name), ["skill:excel"]);
+    assert.deepEqual((await conn.getResourceSnapshot()).skills.map(skill => skill.name), ["excel"]);
+    await assert.rejects(conn.prompt("/skills enable word"), /Multiple skills/);
+    assert.equal(fake.requests.some(r => r.method === "skill/set_enabled" || r.method === "turn/start"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("explicit skill commands use Native structured input for turns and queued follow-ups", async () => {
+  const { conn, fake } = await bootConnection();
+  try {
+    await assert.rejects(conn.prompt("/skill:"), /Usage/);
+    assert.equal((await conn.getState()).isStreaming, false);
+    await conn.prompt("/skill:command-check Look here\nthen there");
+    await conn.waitForIdle();
+    assert.deepEqual(fake.requests.find(r => r.method === "turn/start")?.params.input, [
+      { type: "skill", name: "command-check" }, { type: "text", text: "Look here\nthen there" },
+    ]);
+    await conn.followUp("/skill:delegate-review");
+    assert.deepEqual(fake.requests.find(r => r.method === "session/queue/push")?.params.input, [
+      { type: "skill", name: "delegate-review" },
+    ]);
+    await conn.prompt("Explain /skill:word and $excel");
+    assert.deepEqual(fake.requests.filter(r => r.method === "turn/start").at(-1)?.params.input, [
+      { type: "text", text: "Explain /skill:word and $excel" },
+    ]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
 test("getWebStatus reads session-scoped Native web status", async () => {
   const { conn, fake } = await bootConnection([
     (method, params, respond) => {
@@ -900,6 +992,78 @@ test("idle prompt with streamingBehavior steer uses turn/start (resumeIfIdle)", 
   await conn.dispose();
 });
 
+test("turn/start reconciles paused recovery and resumes with the draft", async () => {
+  const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
+  const { conn, fake } = await bootConnection([(method, _params, respond, respondError) => {
+    if (method === "turn/start") {
+      respondError("previous turn is paused", "TurnRecoveryRequired");
+    } else if (method === "turn/recovery/read") {
+      respond({ recovery });
+    } else if (method === "turn/resume") {
+      respond({ turn: { id: "paused" }, attempt: 2 });
+    } else return false;
+    return true;
+  }]);
+  try {
+    await conn.prompt("Apply my new direction", { streamingBehavior: "steer" });
+    const resumed = fake.requests.find(({ method }) => method === "turn/resume");
+    assert.deepEqual(resumed?.params, {
+      sessionId: "sess_test",
+      expectedTurnId: "paused",
+      recoveryRevision: 3,
+      idempotencyKey: resumed?.params.idempotencyKey,
+      input: [{ type: "text", text: "Apply my new direction" }],
+    });
+    assert.equal(fake.requests.some(({ method }) => method === "session/queue/push"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("/continue resumes without input and recoverable state is cleared", async () => {
+  const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method === "turn/recovery/read") respond({ recovery });
+    else if (method === "turn/resume") respond({ turn: { id: "paused" }, attempt: 2 });
+    else return false;
+    return true;
+  }]);
+  try {
+    conn.pushChunk(JSON.stringify({
+      jsonrpc: "2.0", method: "turn/recoveryUpdated", params: { sessionId: "sess_test", recovery },
+    }) + "\n");
+    assert.deepEqual((await conn.getState()).turnRecovery, recovery);
+    await conn.prompt("/continue");
+    const resumed = fake.requests.find(({ method }) => method === "turn/resume");
+    assert.deepEqual(resumed?.params, {
+      sessionId: "sess_test",
+      expectedTurnId: "paused",
+      recoveryRevision: 3,
+      idempotencyKey: resumed?.params.idempotencyKey,
+    });
+    assert.equal((await conn.getState()).turnRecovery, undefined);
+    assert.equal(fake.requests.some(({ method }) => method === "turn/start"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("a busy code with queue-only wording still accepts the draft", async () => {
+  const { conn, fake } = await bootConnection([(method, _params, _respond, respondError) => {
+    if (method !== "turn/start") return false;
+    respondError("session already has active or queued input", "TurnAlreadyRunning");
+    return true;
+  }]);
+  try {
+    await conn.prompt("queue this text");
+    assert.deepEqual(fake.requests.find(({ method }) => method === "session/queue/push")?.params.input,
+      [{ type: "text", text: "queue this text" }]);
+    assert.equal((await conn.getState()).isStreaming, false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
 test("busy steer uses turn/steer with raw input", async () => {
   const { conn, fake } = await bootConnection();
   conn.pushChunk(
@@ -1105,6 +1269,96 @@ test("clearQueue lists then removes entries", async () => {
     ),
   );
   await conn.dispose();
+});
+
+
+test("native autonomous controls use the persistent goal and never submit unsupported commands", async () => {
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method !== "session/goal/read") return false;
+    respond({ goal: { id: "active", objective: "Review", status: "active" } });
+    return true;
+  }]);
+  try {
+    const commands = await conn.getCommands();
+    assert.ok(commands.some(c => c.name === "autonomous" && c.description?.includes("goal")));
+    await conn.prompt("/autonomous status");
+    await conn.prompt("/autonomous off");
+    await conn.prompt("/autonomous on");
+    await assert.rejects(conn.prompt("/autonomous on --max-turns 1"), /Usage/);
+    await conn.prompt("/rlm-max-depth");
+    await conn.prompt("/fast");
+    assert.deepEqual(fake.requests.filter(r => ["session/goal/pause", "session/goal/resume"].includes(r.method)),
+      ["session/goal/pause", "session/goal/resume"].map(method => ({
+        method, params: { sessionId: "sess_test", expectedGoalId: "active" },
+      })));
+    assert.equal(fake.requests.some(r => r.method === "turn/start"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("failed effort and rename writes retain the previous state without a false success", async () => {
+  const { conn } = await bootConnection([(method, _params, _respond, reject) => {
+    if (method !== "session/metadata/update") return false;
+    reject("Unable to save metadata");
+    return true;
+  }]);
+  try {
+    const { thinkingLevel: previous, sessionName } = await conn.getState();
+    const events: string[] = [];
+    conn.subscribe(event => {
+      if (event.type === "session_event") events.push(event.event.type);
+    });
+    await assert.rejects(conn.setThinkingLevel(previous === "high" ? "medium" : "high"), /save metadata/);
+    await assert.rejects(conn.setSessionName("Unsaved"), /save metadata/);
+    assert.equal((await conn.getState()).sessionName, sessionName);
+    assert.equal(events.includes("session_info_changed"), false);
+    assert.equal((await conn.getState()).thinkingLevel, previous);
+    assert.equal(events.includes("thinking_level_changed"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("scope and tree labels survive refresh without leaking into a new session", async () => {
+  const { conn } = await bootConnection([(method, _params, respond) => {
+    if (method !== "session/tree/read") return false;
+    respond({ tree: [{ entry: { id: "root" }, children: [{ entry: { id: "child" }, children: [] }] }] });
+    return true;
+  }]);
+  try {
+    const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
+    const models = await conn.getAvailableModels();
+    const [model] = models;
+    const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+      connectionModelCatalog: models,
+      uiServices: { settingsManager: { getEnabledModels: () => [model!.provider + "/" + model!.id] } },
+    });
+    const pickerScope = async () => {
+      mode.connectionState = await conn.getState();
+      return mode.getScopedModelState().map(({ model }: { model: { id: string } }) => model.id);
+    };
+    assert.deepEqual(await pickerScope(), [model!.id]);
+    await conn.setScopedModels([]);
+    assert.deepEqual(await pickerScope(), []);
+    await conn.setScopedModels([{ model: model! }]);
+    assert.deepEqual((await conn.getState()).scopedModels, [{ model }]);
+    const selected = await conn.cycleModel();
+    assert.equal(selected?.isScoped, true);
+    assert.equal(selected?.model.id, model!.id);
+    await conn.setSessionEntryLabel("child", "Revisit");
+    const label = async () => (await conn.getSessionTree()).tree[0]!.children[0]!.label;
+    assert.equal(await label(), "Revisit");
+    await conn.setSessionEntryLabel("child", undefined);
+    assert.equal(await label(), undefined);
+    await conn.setSessionEntryLabel("child", "Revisit");
+    await conn.switchSession("sess_other");
+    assert.equal(await label(), undefined);
+    assert.deepEqual((await conn.getState()).scopedModels, []);
+    assert.deepEqual(await pickerScope(), [model!.id]);
+  } finally {
+    await conn.dispose();
+  }
 });
 
 test("cycleModel advances through catalog and metadata/update", async () => {
@@ -2205,6 +2459,87 @@ test("OAuth startup and token sync never configure connections or discover model
     { method: "credential/set", params: { provider: "openai-codex", kind: "oauth", access: "test-access", refresh: "test-refresh", expiresAt: 123 } },
   ]);
   assert.deepEqual(fake.requests.filter(({ method }) => method === "provider/discover" || method === "provider/upsert"), []);
+  await conn.dispose();
+});
+
+test("the picker waits for Native Codex account results and keeps other OAuth discovery", async () => {
+  let published = false;
+  let publish!: () => void;
+  const provider = { id: "openai-codex", credential: "subscription", baseUrl: "https://pinned.example" };
+  const { conn, fake } = await bootConnection([(method, params, respond) => {
+    if (method === "model/catalog/refresh") {
+      publish = () => {
+        published = true;
+        respond({ status: "failed", message: "Public catalog unavailable" });
+      };
+    } else if (method === "credential/list") {
+      respond({ credentials: [
+        { id: "subscription", kind: "oauth" }, { id: "other", kind: "oauth" },
+      ] });
+    } else if (method === "provider/list") {
+      respond({ providers: [
+        { ...provider, models: published ? {
+          current: { origin: "remote" }, hidden: { origin: "remote", enabled: false },
+        } : {} },
+        { id: "other", baseUrl: "https://other.example" },
+      ], connectedProviderIds: [provider.id, "other"], connectionModels: { [provider.id]: {
+        saved: { origin: "remote", requestModel: "saved" }, retired: { origin: "remote" }, disabled: { enabled: false },
+      } } });
+    } else if (method === "model/list") {
+      respond({ models: published ? [
+        { id: "current", provider: provider.id }, { id: "hidden", provider: provider.id },
+        { id: "disabled-directory", provider: provider.id, enabled: false },
+      ] : [] });
+    } else if (method === "provider/discover") {
+      respond({ models: params.providerId === provider.id ? { obsolete: {} } : { another: {} } });
+    } else return false;
+    return true;
+  }]);
+  await conn.completeExplicitOAuthLogin(provider.id, { type: "oauth", access: "test-access" });
+  fake.requests.length = 0;
+  const refreshing = conn.refreshModelCatalog();
+  await new Promise(resolve => setImmediate(resolve));
+  publish();
+  const catalog = await refreshing;
+  assert.deepEqual(fake.requests.filter(({ method }) => ["model/catalog/refresh", "provider/discover", "provider/upsert"].includes(method)), [
+    { method: "model/catalog/refresh", params: { policy: "ifStale" } },
+    { method: "provider/discover", params: { providerId: "other", forceRefresh: true } },
+  ]);
+  assert.deepEqual(catalog.models.map(m => m.provider + "/" + m.id).sort(), [
+    "openai-codex/current", "openai-codex/saved", "other/another",
+  ]);
+  conn.providerLogoutStarted(provider.id);
+  const after = await conn.getModelCatalog();
+  assert.deepEqual(after.models.filter(m => m.provider === provider.id).map(m => m.id), ["saved"]);
+  assert.ok(!after.configuredProviders.includes(provider.id));
+  await conn.dispose();
+});
+
+test("a fresh TUI uses Native account models and saves only selected effort metadata on the trusted route", async () => {
+  const provider = { id: "openai-codex", name: "Codex", baseUrl: "https://pinned.example", wireApis: ["openai_responses"], enabled: true };
+  const levels = ["low", "high", "xhigh"];
+  const effort = { reasoningCapability: { levels }, defaultReasoningEffort: "high" };
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method === "credential/list") {
+      respond({ credentials: [{ id: provider.id, kind: "oauth" }] });
+    } else if (method === "provider/list") {
+      respond({ providers: [{ ...provider, models: {
+        chosen: { origin: "remote", name: "Live", ...effort, baseUrl: "https://untrusted.example", wireApi: "other", requestModel: "wrong" },
+      } }], connectedProviderIds: [provider.id] });
+    } else return false;
+    return true;
+  }]);
+  fake.requests.length = 0;
+  await conn.refreshModelCatalog();
+  await conn.setModel(provider.id, "chosen");
+  assert.deepEqual(fake.requests.filter(({ method }) => ["provider/discover", "provider/upsert"].includes(method)), [{
+    method: "provider/upsert", params: { defaultModel: "openai-codex/chosen", provider: {
+      ...provider,
+      models: { chosen: { origin: "user", baseUrl: provider.baseUrl, wireApi: provider.wireApis[0], requestModel: "chosen", ...effort } },
+      modelOverrides: {},
+    } },
+  }]);
+  assert.deepEqual((await conn.getState()).availableThinkingLevels, levels);
   await conn.dispose();
 });
 

@@ -1,6 +1,9 @@
 use super::super::*;
 use super::image_input::write_data_uri_image_to_temp;
 
+const RECOVERY_REQUIRED: &str =
+    "Continue the previous turn or discard its recovery before starting a new turn.";
+
 /// Immutable admission result, captured before releasing the session gate.
 pub(crate) enum TurnAdmissionSnapshot {
     Started(Box<devo_protocol::native::turn::Turn>),
@@ -126,18 +129,28 @@ impl ServerRuntime {
             })
             .expect("serialize canonical turn/start response");
         }
+        match self.turn_recovery(session_id).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::TurnRecoveryRequired,
+                    RECOVERY_REQUIRED,
+                );
+            }
+            Err(error) => {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::InternalError,
+                    error.to_string(),
+                );
+            }
+        }
 
         let collaboration_mode = match self.session(session_id).await {
             Some(handle) => handle.collaboration_mode().await.unwrap_or_default(),
             None => Default::default(),
         };
-        if let Err(error) = self.cancel_saved_turn(session_id).await {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::InternalError,
-                error.to_string(),
-            );
-        }
         let turn_params = TurnStartParams {
             session_id,
             input,
@@ -156,7 +169,7 @@ impl ServerRuntime {
                 connection_id,
                 request_id.clone(),
                 turn_params,
-                TurnStartQueuePolicy::RejectActive,
+                TurnStartQueuePolicy::NativeStart,
                 Some(
                     params
                         .client_user_message_id
@@ -369,16 +382,42 @@ impl ServerRuntime {
                 "session does not exist",
             );
         };
+        let awaiting_recovery = if reservation.active_turn.is_none()
+            && queue_policy != TurnStartQueuePolicy::RejectActive
+        {
+            match self.turn_recovery(params.session_id).await {
+                Ok(recovery) => recovery.is_some(),
+                Err(error) => {
+                    return self.error_response(
+                        request_id,
+                        ProtocolErrorCode::InternalError,
+                        error.to_string(),
+                    );
+                }
+            }
+        } else {
+            false
+        };
+        if awaiting_recovery && queue_policy == TurnStartQueuePolicy::NativeStart {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::TurnRecoveryRequired,
+                RECOVERY_REQUIRED,
+            );
+        }
         let now = Utc::now();
         let mut cwd_change = None;
-        if reservation.active_turn.is_some()
-            || !reservation
-                .pending_turn_queue
-                .lock()
-                .expect("pending queue mutex poisoned")
-                .is_empty()
+        if awaiting_recovery
+            || reservation.active_turn.is_some()
+            || super::queue_steer::inbox_head_index(
+                &reservation
+                    .pending_turn_queue
+                    .lock()
+                    .expect("pending queue mutex poisoned"),
+            )
+            .is_some()
         {
-            if queue_policy == TurnStartQueuePolicy::RejectActive {
+            if queue_policy != TurnStartQueuePolicy::Queue {
                 return self.error_response(
                     request_id,
                     ProtocolErrorCode::TurnAlreadyRunning,
@@ -579,13 +618,15 @@ impl ServerRuntime {
                 .pending_turn_queue
                 .lock()
                 .expect("pending queue mutex poisoned");
-            if queue.front().is_none_or(|head| head.id != inbox_item.id) {
+            let Some(index) = super::queue_steer::inbox_head_index(&queue)
+                .filter(|&index| queue[index].id == inbox_item.id)
+            else {
                 return self.error_response(
                     request_id,
                     ProtocolErrorCode::TurnAlreadyRunning,
                     "input already admitted or waiting behind older input",
                 );
-            }
+            };
             if !reservation.ephemeral {
                 match self
                     .deps
@@ -609,7 +650,7 @@ impl ServerRuntime {
                     }
                 }
             }
-            queue.pop_front();
+            queue.remove(index);
         }
         session_handle
             .begin_runtime_turn(runtime_turn.clone(), turn_config.clone())
