@@ -77,6 +77,7 @@ export default defineConfig({
 			alias: {
 				"@": path.resolve(__dirname, "src/renderer"),
 				"@devo/ui": path.resolve(__dirname, "packages/ui/src"),
+				"@devo-ai/sdk/v2/skills": path.resolve(__dirname, "packages/devo-ai-sdk/src/v2/skills.ts"),
 				"@devo-ai/sdk/v2/client": sdkClientAlias,
 				"@devo-ai/sdk/v2/protocol-validation": sdkProtocolValidationAlias,
 			},

@@ -23,6 +23,10 @@ export default defineConfig({
 		alias: {
 			"@": __dirname,
 			"@devo/ui": path.resolve(__dirname, "../../packages/ui/src"),
+			"@devo-ai/sdk/v2/skills": path.resolve(
+				__dirname,
+				"../../packages/devo-ai-sdk/src/v2/skills.ts",
+			),
 			"@devo-ai/sdk/v2/client": path.resolve(
 				__dirname,
 				"../../packages/devo-ai-sdk/src/v2/client.ts",

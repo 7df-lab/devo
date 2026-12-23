@@ -19,6 +19,7 @@
 			"@devo/configconv/*": ["./packages/configconv/src/*"],
 			"@devo/ui/*": ["./packages/ui/src/*"],
 			"@devo-ai/sdk/v2/session-projection": ["./packages/devo-ai-sdk/src/v2/session-projection.ts"],
+			"@devo-ai/sdk/v2/skills": ["./packages/devo-ai-sdk/src/v2/skills.ts"],
 			"@devo-ai/sdk/v2/client": ["./packages/devo-ai-sdk/src/v2/client.ts"],
 			"@devo-ai/sdk/v2/protocol-validation": [
 				"./packages/devo-ai-sdk/src/v2/protocol-validation.ts"

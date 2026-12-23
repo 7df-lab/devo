@@ -37,7 +37,13 @@ export default defineConfig({
     },
     react(), tailwindcss(),
   ],
-  resolve: { alias: { '@devo/ui': path('../packages/ui/src'), '@': path('../src/renderer') } },
+  resolve: {
+    alias: {
+      '@devo/ui': path('../packages/ui/src'),
+      '@devo-ai/sdk/v2/skills': path('../packages/devo-ai-sdk/src/v2/skills.ts'),
+      '@': path('../src/renderer'),
+    },
+  },
   server: { host: '127.0.0.1', port: 1421, strictPort: true, fs: { allow: [path('../')] } },
   build: { outDir: 'dist' },
 });

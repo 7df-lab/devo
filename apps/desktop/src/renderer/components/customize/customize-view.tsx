@@ -5,7 +5,7 @@
 
 import { Input } from "@devo/ui/components/input"
 import { cn } from "@devo/ui/lib/utils"
-import { invocableSkills } from "@devo-ai/sdk/v2/client"
+import { invocableSkills } from "@devo-ai/sdk/v2/skills"
 import { useQueryClient } from "@tanstack/react-query"
 import { useAtomValue, useStore } from "jotai"
 import { SearchIcon } from "lucide-react"

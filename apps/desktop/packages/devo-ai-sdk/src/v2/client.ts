@@ -1,5 +1,8 @@
 // @ts-nocheck
 
+import { invocableSkills } from "./skills"
+export { invocableSkills } from "./skills"
+
 import { sessionUsageFromProtocol } from "./native-usage"
 export { sessionUsageFromProtocol, newerSessionUsage, type SessionUsageSummary } from "./native-usage"
 
@@ -582,12 +585,6 @@ type SessionSettingsQueue = {
 }
 
 const SESSION_SETTINGS_RETRY_DELAYS_MS = [250, 1_000, 2_000] as const
-/** Native resolves a name before checking enablement, so disabled duplicates still conflict. */
-export function invocableSkills<T extends { name: string; enabled?: boolean }>(skills: T[]): T[] {
-	const names = new Map<string, number>()
-	for (const skill of skills) names.set(skill.name, (names.get(skill.name) ?? 0) + 1)
-	return skills.filter(skill => skill.enabled !== false && skill.name && names.get(skill.name) === 1)
-}
 
 function customSkills(skills: SkillInfo[], prefix: "delegate-" | "command-") {
 	return invocableSkills(skills).filter(skill => skill.source === "User" && skill.name.startsWith(prefix))
