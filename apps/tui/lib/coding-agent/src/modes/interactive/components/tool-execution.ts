@@ -141,7 +141,7 @@ class PlanCellComponent implements Component {
 			? ` · ${this.entries.length} step${this.entries.length === 1 ? "" : "s"}`
 			: "";
 		const header =
-			`${marker} ${theme.fg("muted", "Plan")}` +
+			`${marker} ${theme.fg("muted", "plan")}` +
 			`${theme.fg("dim", countLabel)}${theme.fg("dim", ` · ${this.executionStatus}`)}`;
 		const lines = [truncateToWidth(` ${header}`, safeWidth, "")];
 

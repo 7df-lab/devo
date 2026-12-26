@@ -563,8 +563,8 @@ async function run() {
         // No chat keyboard event precedes these assertions: boot and background
         // reads must paint the dock after the separate startup trust prompt.
         await waitFor("authoritative zero activity without input", (events, text) =>
-          rpcSucceeded(events, "task/list") && /Subagents 0/.test(text)
-          && /Scheduled 0/.test(text) && /Shells 0/.test(text));
+          rpcSucceeded(events, "task/list") && /subagents 0/.test(text)
+          && /scheduled 0/.test(text) && /shells 0/.test(text));
         const initialReads = records().filter((r) => r.method === "task/list").length;
         await waitFor("automatic activity polling without input", (events) =>
           events.filter((r) => r.method === "task/list").length > initialReads);

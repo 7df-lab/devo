@@ -250,7 +250,7 @@ test("a 9–10 row fullscreen dock keeps the queue above the composer", async ()
       const summary = lines.findIndex(line => line.includes("8 queued · Alt+Up to browse"));
       const cursor = lines.findIndex(line => line.includes(CURSOR_MARKER));
       assert.ok(summary >= 3 && cursor > summary, `queue and cursor at ${rows} rows`);
-      assert.match(stripAnsi(lines.at(-1)!), /Subagents 0 · Scheduled 0 · Shells 0/);
+      assert.match(stripAnsi(lines.at(-1)!), /subagents 0 · scheduled 0 · shells 0/);
       assert.equal(editor.getText(), draft);
     }
     mode.queueSelection.selected = { id: "queue-7", lane: "steering", index: 7 };

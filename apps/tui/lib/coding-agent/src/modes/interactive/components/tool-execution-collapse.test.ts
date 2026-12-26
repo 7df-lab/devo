@@ -70,7 +70,7 @@ test("update_plan renders a dedicated checklist cell", () => {
 	const renderedLines = component.render(80);
 	const rendered = renderedLines.join("\n");
 	const plainLines = renderedLines.map(stripAnsi);
-	assert.match(plainLines[0] ?? "", /^\s✓ Plan · 2 steps · done$/);
+	assert.match(plainLines[0] ?? "", /^\s✓ plan · 2 steps · done$/);
 	assert.match(plainLines[1] ?? "", /^\s{2}✓ Inspect the lifecycle$/);
 	assert.match(plainLines[2] ?? "", /^\s{2}▶ Add a regression test$/);
 	const wrappedLines = component.render(20).map(stripAnsi);

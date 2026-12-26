@@ -16,7 +16,7 @@ function dock() {
 
 test("zero activity appears immediately without keyboard input", () => {
 	const component = dock();
-	assert.match(plain(component.render(80)), /│ Subagents 0 · Scheduled 0 · Shells 0 +│/);
+	assert.match(plain(component.render(80)), /│ subagents 0 · scheduled 0 · shells 0 +│/);
 	assert.equal(component.render(80).length, 3);
 	assert.equal(component.isSelectable(), true);
 });
@@ -25,9 +25,9 @@ test("bottom tray counts only running child agents", () => {
 	const component = dock();
 	component.setOpenable(true);
 	component.setSubagentCounts({ total: 3, running: 1, idle: 1, inactive: 1 });
-	assert.match(plain(component.render(80)), /Subagents 1 · Scheduled/);
+	assert.match(plain(component.render(80)), /subagents 1 · scheduled/);
 	component.setSubagentCounts({ total: 3, running: 0, idle: 2, inactive: 1 });
-	assert.match(plain(component.render(80)), /Subagents 0 · Scheduled/);
+	assert.match(plain(component.render(80)), /subagents 0 · scheduled/);
 	component.focused = true;
 	assert.match(plain(component.render(80)), /Subagents · 0 running +│/);
 	assert.doesNotMatch(plain(component.render(80)), /\bidle\b|\binactive\b/);
@@ -78,7 +78,7 @@ test("unknown or failed sources are not presented as zero or stale successful co
 	component.setShellCounts({ total: 5, running: 2 });
 	component.setShellState("error");
 	component.setScheduledState("unavailable");
-	assert.match(plain(component.render(100)), /Subagents 0 · Scheduled unavailable · Shells error/);
+	assert.match(plain(component.render(100)), /subagents 0 · scheduled unavailable · shells error/);
 	component.focused = true;
 	assert.doesNotMatch(plain(component.render(100)), /persistent|2 running|0 active/);
 	component.setShellState("loading");
@@ -110,7 +110,7 @@ test("picker hides dock and blocks actions without clearing session data", () =>
 	assert.equal(opened, false);
 	pickerOpen = false;
 	assert.match(plain(component.render(80)), /project.*model/);
-	assert.match(plain(component.render(80)), /Scheduled loading/);
+	assert.match(plain(component.render(80)), /scheduled loading/);
 });
 
 test("override label replaces location and takes priority over context in a narrow pane", () => {

@@ -178,9 +178,9 @@ export class SubagentSummaryLine implements Component, Focusable {
 		const scheduledCount = this.scheduledState === "ready" ? String(this.scheduledTasks.total) : this.scheduledState;
 		const shellCount = this.shellState === "ready" ? String(this.shells.running) : this.shellState;
 		const groups = [
-			`Subagents ${this.counts.running}`,
-			`Scheduled ${scheduledCount}`,
-			`Shells ${shellCount}`,
+			`subagents ${this.counts.running}`,
+			`scheduled ${scheduledCount}`,
+			`shells ${shellCount}`,
 		];
 		if (!this.focused) {
 			const coloredGroups = groups.map((group, index) => theme.fg(colors[index]!, group));
