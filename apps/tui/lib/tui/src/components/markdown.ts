@@ -174,6 +174,8 @@ export interface MarkdownOptions {
 	transform?: (markdown: string, availableWidth: number) => string;
 	/** Base URL for relative link targets. Directory URLs must end with a slash. */
 	baseUrl?: string;
+	/** Use source paragraph spacing and code indentation instead of decorative block padding. */
+	preserveSourceSpacing?: boolean;
 }
 
 interface InlineStyleContext {
@@ -272,10 +274,11 @@ export class Markdown implements Component {
 			const token = tokens[i];
 			const nextTokenType = tokens[i + 1]?.type;
 			const useCache = cacheable && i < tokens.length - 1;
-			const key = useCache ? `${width}|${token.type}|${nextTokenType ?? ""}|${token.raw}` : "";
+			const leadingSpace = this.options.preserveSourceSpacing && i === 0 && token.type === "space";
+			const key = useCache ? `${width}|${token.type}|${nextTokenType ?? ""}|${leadingSpace ? "start" : ""}|${token.raw}` : "";
 			let blockLines = useCache ? (nextCache.get(key) ?? this.blockCache.get(key)) : undefined;
 			if (!blockLines) {
-				blockLines = this.renderBlock(token, nextTokenType, width, contentWidth);
+				blockLines = this.renderBlock(token, nextTokenType, width, contentWidth, { leadingSpace });
 			}
 			if (useCache) {
 				nextCache.set(key, blockLines);
@@ -311,8 +314,15 @@ export class Markdown implements Component {
 	}
 
 	/** Render one top-level block: token lines, wrapping, margins, background. */
-	private renderBlock(token: Token, nextTokenType: string | undefined, width: number, contentWidth: number): string[] {
-		const tokenLines = this.renderToken(token, contentWidth, nextTokenType);
+	private renderBlock(
+		token: Token,
+		nextTokenType: string | undefined,
+		width: number,
+		contentWidth: number,
+		{ leadingSpace }: { leadingSpace?: boolean },
+	): string[] {
+		// A leading empty line does not have a preceding text row to terminate.
+		const tokenLines = leadingSpace ? token.raw.split("\n").slice(0, -1) : this.renderToken(token, contentWidth, nextTokenType);
 
 		const leftMargin = " ".repeat(this.paddingX);
 		const rightMargin = " ".repeat(this.paddingX);
@@ -427,6 +437,7 @@ export class Markdown implements Component {
 		styleContext?: InlineStyleContext,
 	): string[] {
 		const lines: string[] = [];
+		if (this.options.preserveSourceSpacing) nextTokenType = undefined;
 
 		switch (token.type) {
 			case "heading": {
@@ -555,7 +566,9 @@ export class Markdown implements Component {
 				break;
 
 			case "space":
-				lines.push("");
+				// The first newline ends the preceding line; the rows between
+				// newlines are the source's blank lines.
+				lines.push(...(this.options.preserveSourceSpacing ? token.raw.split("\n").slice(1, -1) : [""]));
 				break;
 
 			default:
@@ -714,6 +727,12 @@ export class Markdown implements Component {
 			} else {
 				lines.push(indent + this.theme.listBullet(bullet));
 			}
+			if (this.options.preserveSourceSpacing && i + 1 < token.items.length) {
+				// Marked folds the gap into the previous item's raw text (and
+				// may omit some of it from that item's child tokens).
+				const separator = item.raw.match(/\n(?:[ \t]*\n)*$/)?.[0];
+				if (separator) lines.push(...separator.split("\n").slice(1, -1));
+			}
 		}
 
 		return lines;
@@ -726,8 +745,11 @@ export class Markdown implements Component {
 	private renderListItem(tokens: Token[], parentDepth: number, styleContext?: InlineStyleContext): string[] {
 		const lines: string[] = [];
 
-		for (const token of tokens) {
-			if (token.type === "list") {
+		for (const [index, token] of tokens.entries()) {
+			if (token.type === "space" && this.options.preserveSourceSpacing) {
+				// Trailing space belongs to the gap between items, handled by renderList.
+				if (index + 1 < tokens.length) lines.push(...token.raw.split("\n").slice(1, -1));
+			} else if (token.type === "list") {
 				// Nested list - render with one additional indent level
 				// These lines will have their own indent, so we just add them as-is
 				const nestedLines = this.renderList(token as any, parentDepth + 1, styleContext);
@@ -766,11 +788,14 @@ export class Markdown implements Component {
 			return [];
 		}
 
-		const indent = this.theme.codeBlockIndent ?? "  ";
+		const preserveSpacing = this.options.preserveSourceSpacing;
+		const indented = "codeBlockStyle" in token && token.codeBlockStyle === "indented";
+		const code = preserveSpacing && indented ? token.raw.replace(/\n$/, "") : token.text;
+		const indent = preserveSpacing ? "" : (this.theme.codeBlockIndent ?? "  ");
 		const lang = "lang" in token && typeof token.lang === "string" ? token.lang : undefined;
 		const renderedCodeLines = this.theme.highlightCode
-			? this.theme.highlightCode(token.text, lang)
-			: token.text.split("\n").map((codeLine) => this.theme.codeBlock(codeLine));
+			? this.theme.highlightCode(code, lang)
+			: code.split("\n").map((codeLine) => this.theme.codeBlock(codeLine));
 		const codeLines = renderedCodeLines.length > 0 ? renderedCodeLines : [this.theme.codeBlock("")];
 
 		return codeLines.map((codeLine) => `${indent}${codeLine}`);

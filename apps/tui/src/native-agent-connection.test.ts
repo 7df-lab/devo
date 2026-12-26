@@ -2139,6 +2139,43 @@ test("listSavedSessions maps native sessions with the merge key and preview", as
   await conn.dispose();
 });
 
+test("session state uses the matching agent nickname, never a child title or role", async () => {
+  const { conn, fake } = await bootConnection([
+    (method, params, respond) => {
+      if (method === "session/resume") {
+        const id = params.sessionId;
+        respond({ session: {
+          id,
+          createdAt: "2026-01-01T00:00:00Z",
+          ephemeral: false,
+          title: "A mutable session title",
+          ...(id === "sess_root" ? {} : { parent: { kind: "agent", sessionId: "sess_parent", role: "worker" } }),
+        } });
+        return true;
+      }
+      if (method === "agent/list" && params.sessionId === "sess_parent") {
+        respond({ agents: [
+          { item: { type: "subAgent", agentSessionId: "sess_alice", agentNickname: "Alice" } },
+          { item: { type: "subAgent", agentSessionId: "sess_bob", agentNickname: "Bob" } },
+        ] });
+        return true;
+      }
+      return false;
+    },
+  ]);
+  const labels = [(await conn.getState()).agentLabel];
+  for (const id of ["sess_alice", "sess_bob", "sess_unknown", "sess_root"]) {
+    assert.deepEqual(await conn.switchSession(id), { cancelled: false });
+    labels.push((await conn.getState()).agentLabel);
+  }
+  assert.deepEqual(labels, ["main", "Alice", "Bob", undefined, "main"]);
+  assert.deepEqual(fake.requests.filter(({ method }) => method === "agent/list"), [
+    { method: "agent/list", params: { sessionId: "sess_parent" } },
+    { method: "agent/list", params: { sessionId: "sess_parent" } },
+  ]);
+  await conn.dispose();
+});
+
 test("agent/list subAgent state maps terminal statuses, not running", async () => {
   // Native subAgent items carry lifecycle in `state` (the server never sends
   // `status`); a mapping miss used to default terminal agents to "running",

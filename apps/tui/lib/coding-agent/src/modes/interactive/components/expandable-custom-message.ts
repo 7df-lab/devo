@@ -2,9 +2,8 @@ import { Box } from "@earendil-works/pi-tui";
 import { theme } from "../theme/theme.js";
 
 /**
- * Shared skeleton for boxed custom-message cards (compaction, skill,
- * refinement) with a collapsed/expanded state driven by the shared
- * tool-output expansion toggle.
+ * Boxed skill invocation card with a collapsed/expanded state driven by the
+ * shared tool-output expansion toggle.
  */
 export abstract class ExpandableCustomMessageBox extends Box {
 	protected expanded = false;

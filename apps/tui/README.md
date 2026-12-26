@@ -70,6 +70,17 @@ full arguments and readable results beneath it.
 Ctrl+O expands result details: search titles, URLs and snippets, or fetched page
 text. Expanded output is capped to keep large provider responses manageable.
 
+Background shell results, agent messages, refinement outcomes, and successful
+compaction summaries use compact transcript rows. Cycling conversation detail with Ctrl+O keeps the same
+header and adds the full output, message, or summary under a single `╰─` gutter
+in expanded mode. Changing the detail level does not add separators between
+transcript rows. Blank lines in the content remain visible when expanded.
+The `shell` row keeps the exit status and command. The `agent`
+row shows sender → receiver before the preview, shortening the preview first in
+narrow terminals. The `refine` row shows the outcome and change count; expand it
+for the summary, change list, and per-edit diffs when available. Compaction token
+counts and warnings remain visible without expansion.
+
 ## Traces
 
 Native protocol traffic (TUI ↔ server NDJSON) can be recorded for debugging.

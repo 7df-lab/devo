@@ -202,7 +202,7 @@ import {
 	CompactionOutcomeMessageComponent,
 	MalformedCompactionOutcomeMessageComponent,
 } from "./components/compaction-outcome-message.js";
-import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.js";
+import { createCompactionSummaryCell, createNativeHostNotificationCell } from "./components/compact-transcript-cell.js";
 import { ConfigurationMenuComponent, type ConfigurationMenuTab } from "./components/configuration-menu.js";
 import { formatContextTree } from "./components/context-tree-format.js";
 import {
@@ -3077,7 +3077,8 @@ export class InteractiveMode {
 				latestToolCall.arguments,
 				{
 					showImages: this.settingsManager.getShowImages(),
-					shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddToolLeadingSpace,
+					agentLabel: this.connectionState?.agentLabel,
+					shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddLeadingSpace,
 				},
 				toolDefinition,
 				this.ui,
@@ -6581,6 +6582,7 @@ export class InteractiveMode {
 		}
 		if (isAgentSessionMessage(message)) {
 			return new AgentMessageComponent(message, this.getMarkdownThemeWithSettings(), {
+				agentLabel: this.connectionState?.agentLabel,
 				shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddLeadingSpace,
 			});
 		}
@@ -6589,6 +6591,8 @@ export class InteractiveMode {
 		if (isInjectedPromptMessage(message)) {
 			return new InjectedPromptMessageComponent(message, this.getMarkdownThemeWithSettings());
 		}
+		const notification = createNativeHostNotificationCell(message, this.getMarkdownThemeWithSettings(), this.connectionState?.agentLabel);
+		if (notification) return notification;
 		return new CustomMessageComponent(
 			message,
 			this.bindLocalSessionExtensions
@@ -6634,8 +6638,7 @@ export class InteractiveMode {
 				break;
 			}
 			case "compactionSummary": {
-				this.chatContainer.addChild(new Spacer(1));
-				const component = new CompactionSummaryMessageComponent(message, this.getMarkdownThemeWithSettings());
+				const component = createCompactionSummaryCell(message, this.getMarkdownThemeWithSettings());
 				component.setExpanded(this.toolOutputExpanded);
 				this.chatContainer.addChild(component);
 				break;
@@ -6824,7 +6827,8 @@ export class InteractiveMode {
 							content.arguments,
 							{
 								showImages: this.settingsManager.getShowImages(),
-								shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddToolLeadingSpace,
+								agentLabel: this.connectionState?.agentLabel,
+								shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddLeadingSpace,
 								includeImageDimensions: false,
 							},
 							this.getCachedToolDefinition(content.name),

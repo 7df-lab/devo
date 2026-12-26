@@ -1,7 +1,8 @@
 import { stripVTControlCharacters } from "node:util";
+import { NATIVE_AGENT_MESSAGE_CUSTOM_TYPE, type NativeHostCellDisplay } from "@earendil-works/pi-coding-agent/messages";
 
 const HOST_LABELS = new Map([
-  ["agent", "Agent message"],
+  ["agent", NATIVE_AGENT_MESSAGE_CUSTOM_TYPE],
   ["backgroundTask", "Background notification"],
   ["schedule", "Scheduled notification"],
 ]);
@@ -29,7 +30,9 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 /** Interpret known terminal shell results only for host-authored background messages.
  * Leave persisted text, provenance and the model's input unchanged. */
-export function backgroundShellDisplay(origin: Record<string, unknown>, text: string): { summary: string; output: string } | undefined {
+export function backgroundShellDisplay(
+  origin: Record<string, unknown>, text: string,
+): (Extract<NativeHostCellDisplay, { kind: "shell" }> & { output: string }) | undefined {
   if (origin.source !== "backgroundTask" || !text.trimStart().startsWith("{")) return undefined;
   let payload: Record<string, unknown> | undefined;
   try {
@@ -73,6 +76,8 @@ export function backgroundShellDisplay(origin: Record<string, unknown>, text: st
   }
   const errorText = typeof error === "string" ? cleanHostDisplayText(error).trim() : "";
   return {
+    kind: "shell",
+    outcome: state === "canceled" ? "warning" : state === "failed" || (exitLabel && exit !== 0) ? "error" : "success",
     summary: [status, visibleCommand].filter(Boolean).join(" · "),
     output: [visibleOutput, errorText && errorText !== visibleOutput.trim() ? errorText : ""].filter(Boolean).join("\n"),
   };

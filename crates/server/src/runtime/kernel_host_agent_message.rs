@@ -228,7 +228,11 @@ impl ServerRuntime {
                     Ok(mut receipt) => {
                         if let Some(obj) = receipt.as_object_mut() {
                             obj.insert("receiverRole".into(), role.clone().into());
-                            obj.insert("receiverName".into(), name.clone().into());
+                            let resolved_name = matched[0]["sessionName"]
+                                .as_str()
+                                .filter(|name| !name.trim().is_empty())
+                                .unwrap_or(name);
+                            obj.insert("receiverName".into(), resolved_name.into());
                             obj.insert("targetSessionId".into(), to_sid.to_string().into());
                         }
                         super::kernel_host::push_bash_notice(
@@ -311,6 +315,13 @@ impl ServerRuntime {
         });
         if role == "parent" {
             receipt["parentSessionId"] = target.to_string().into();
+        }
+        if matches!(role, "parent" | "self")
+            && let Some(session) = self.session(target).await
+            && let Some(summary) = session.summary().await
+            && let Some(name) = summary.agent_message_label()
+        {
+            receipt["receiverName"] = name.into();
         }
         Ok(receipt)
     }

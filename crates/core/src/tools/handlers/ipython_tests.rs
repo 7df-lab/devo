@@ -8,7 +8,7 @@ use crate::contracts::{ToolAgentScope, ToolBudgets, ToolContext, ToolResultConte
 use crate::tool_handler::ToolHandler;
 use crate::tools::handlers::ipython::{
     IpythonHandler, KernelNamespaceRestoreState, ensure_kernel, ensure_kernel_with_restore_state,
-    kernel_namespace_manifest_path, kernel_namespace_snapshot_path,
+    ensure_kernel_with_skills, kernel_namespace_manifest_path, kernel_namespace_snapshot_path,
 };
 
 fn ctx_with_kernel(kernel: std::sync::Arc<devo_kernel::KernelSession>) -> ToolContext {
@@ -78,6 +78,113 @@ async fn ipython_handler_executes_and_returns_details() {
         }
         other => panic!("unexpected content {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn ipython_projects_only_successful_agent_message_receipts() {
+    use crate::SkillCatalog;
+
+    let home = tempfile::tempdir().expect("skill home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let skills = crate::FileSystemSkillCatalog::with_devo_home(
+        crate::SkillsConfig::default(),
+        home.path().into(),
+        workspace.path().into(),
+        vec![],
+    )
+    .python_skills(Some(workspace.path()))
+    .expect("bundled skill catalog");
+    let (kernel, _, _) = ensure_kernel_with_skills(
+        &None,
+        workspace.path(),
+        None,
+        devo_protocol::CollaborationMode::Build,
+        &skills,
+    )
+    .await
+    .expect("kernel with the bundled skill");
+    kernel
+        .set_host_handler(Some(std::sync::Arc::new(|_, request| {
+            Box::pin(async move {
+                assert_eq!(
+                    request,
+                    json!({
+                        "type": "agent_message.send",
+                        "target": "all",
+                        "message": "Check the result.",
+                    })
+                );
+                json!({
+                    "status": "ok",
+                    "result": {
+                        "receipts": [
+                            {
+                                "status": "ok",
+                                "deliveryStatus": "queued",
+                                "queueItemId": "queue-1",
+                                "targetSessionId": "session-1",
+                                "receiverRole": "child",
+                                "receiverName": "Verifier",
+                            },
+                            {
+                                "targetSessionId": "session-2",
+                                "receiverRole": "sibling",
+                                "error": "session closed",
+                            },
+                            {
+                                "status": "ok",
+                                "deliveryStatus": "delivered",
+                                "queueItemId": "queue-3",
+                                "targetSessionId": "session-3",
+                                "receiverRole": "parent",
+                            },
+                        ],
+                    },
+                })
+            })
+        })))
+        .await;
+    let result = IpythonHandler::new()
+        .handle(
+            ctx_with_kernel(kernel),
+            json!({ "code": concat!(
+                "receipt = await agent_message.send('all', 'Check the result.')\n",
+                "assert all('message' not in item for item in receipt['receipts'])",
+            ) }),
+            None,
+        )
+        .await
+        .expect("execute the bundled agent-message skill");
+    let ToolResultContent::Json(value) = result.content else {
+        panic!("expected structured tool result: {result:?}");
+    };
+    assert_eq!(
+        value["details"]["sentAgentMessages"],
+        json!([
+            {
+                "id": "queue-1",
+                "message": "Check the result.",
+                "deliveryStatus": "queued",
+                "receiverRole": "child",
+                "target": {
+                    "activeSessionId": "session-1",
+                    "sessionId": "session-1",
+                    "sessionName": "Verifier",
+                },
+            },
+            {
+                "id": "queue-3",
+                "message": "Check the result.",
+                "deliveryStatus": "delivered",
+                "receiverRole": "parent",
+                "target": {
+                    "activeSessionId": "session-3",
+                    "sessionId": "session-3",
+                },
+            },
+        ]),
+        "tool result: {value}"
+    );
 }
 
 /// Verifies: namespace survives across two IpythonHandler invocations (cross-turn).

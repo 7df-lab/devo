@@ -349,6 +349,8 @@ export interface AgentConnectionTurnRecovery {
 
 export interface AgentConnectionState {
 	activeSessionId?: string;
+	/** Display identity of the agent whose transcript is open. */
+	agentLabel?: string;
 	cwd: string;
 	model?: AgentConnectionModel;
 	thinkingLevel: ThinkingLevel;

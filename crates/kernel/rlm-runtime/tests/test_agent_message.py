@@ -29,7 +29,9 @@ class AgentMessageTests(unittest.IsolatedAsyncioTestCase):
             "message": "check result", "receiver_role": "self", "receiver_name": None,
         })
         self.assertEqual(emit.call_args.args[0], {
-            "application/vnd.agent-message+json": {**receipt, "receiverRole": "self"},
+            "application/vnd.agent-message+json": {
+                **receipt, "receiverRole": "self", "message": "check result",
+            },
             "text/plain": "Agent message queued",
         })
 

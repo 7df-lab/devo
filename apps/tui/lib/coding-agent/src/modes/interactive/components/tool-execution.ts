@@ -31,6 +31,8 @@ import { expandedToolOutput, formatCollapsedToolPreview, summarizeToolArgs, trun
 export { formatCollapsedToolPreview, summarizeToolArgs } from "./tool-execution-preview.js";
 
 export interface ToolExecutionOptions {
+	/** Display name of the agent running the tool. */
+	agentLabel?: string;
 	showImages?: boolean;
 	/** Whether image metadata may parse dimensions from base64 data. */
 	includeImageDimensions?: boolean;
@@ -201,6 +203,7 @@ export class ToolExecutionComponent extends Container {
 	private showImages: boolean;
 	private includeImageDimensions: boolean;
 	private readonly shouldAddLeadingSpace?: () => boolean;
+	private readonly agentLabel?: string;
 	private isPartial = true;
 	private toolDefinition?: ToolExecutionDefinition;
 	private builtInToolDefinition?: ToolDefinition<any, any>;
@@ -237,6 +240,7 @@ export class ToolExecutionComponent extends Container {
 		this.showImages = options.showImages ?? true;
 		this.includeImageDimensions = options.includeImageDimensions ?? true;
 		this.shouldAddLeadingSpace = options.shouldAddLeadingSpace;
+		this.agentLabel = options.agentLabel;
 		this.ui = ui;
 		this.cwd = cwd;
 
@@ -569,6 +573,7 @@ export class ToolExecutionComponent extends Container {
 					showExpandHint: this.showExpandHint,
 					showImages: this.showImages,
 					cwd: this.cwd,
+					agentLabel: this.agentLabel,
 				};
 				if (!this.ipythonCellComponent) {
 					this.ipythonCellComponent = new IPythonCellComponent(state);

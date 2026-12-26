@@ -56,6 +56,17 @@ impl RuntimeSessionSummary {
         Some(*session_id)
     }
 
+    /// A transcript participant label, distinct from a generated conversation title.
+    pub(crate) fn agent_message_label(&self) -> Option<String> {
+        if self.agent_path.is_some() || self.parent_session_id().is_some() {
+            self.agent_nickname
+                .clone()
+                .or_else(|| self.native.title.clone())
+        } else {
+            Some("main".into())
+        }
+    }
+
     pub(crate) fn model_selection(&self) -> Option<&str> {
         (!self.native.model.provider.is_empty() && self.native.model.provider != "unknown")
             .then_some(self.native.model.provider.as_str())

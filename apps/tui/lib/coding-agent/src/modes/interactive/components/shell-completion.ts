@@ -115,7 +115,7 @@ export class ShellCompletionComponent implements Component {
 	constructor(
 		private readonly message: CustomMessage,
 		private attached = false,
-		private readonly options: { shouldAddLeadingSpace?: (expanded: boolean) => boolean } = {},
+		private readonly options: { shouldAddLeadingSpace?: () => boolean } = {},
 	) {}
 	setAttached(): void {
 		this.attached = true;
@@ -123,8 +123,8 @@ export class ShellCompletionComponent implements Component {
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
 	}
-	isVisible(): boolean {
-		return !this.attached || this.expanded;
+	isAttached(): boolean {
+		return this.attached;
 	}
 	invalidate(): void {}
 	render(width: number): string[] {
@@ -136,7 +136,7 @@ export class ShellCompletionComponent implements Component {
 			? `${label} · pid ${completion?.details.pid} · ${formatShellCompletionTime(this.message.timestamp)}`
 			: `${completion?.details.exitCode ? "✗" : "✓"} ${label}`;
 		const header = truncateToWidth(theme.fg(color, ` ${heading}`), width, "");
-		const leadingSpace = this.options.shouldAddLeadingSpace?.(this.expanded) ?? this.expanded;
+		const leadingSpace = !this.attached && this.options.shouldAddLeadingSpace?.() === true;
 		if (!this.expanded) return leadingSpace ? ["", header] : [header];
 		const raw = completion
 			? shellCompletionText(completion)

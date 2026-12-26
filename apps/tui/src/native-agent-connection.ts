@@ -246,6 +246,8 @@ export class NativeAgentConnection implements AgentConnection {
   private listeners = new Set<AgentConnectionEventListener>();
   private beforeInvalidate = new Set<AgentConnectionBeforeSessionInvalidateListener>();
   private sessionId: string | null = null;
+  private rootSessionId: string | undefined;
+  private readonly agentNicknames = new Map<string, string>();
   private sessionTransitionGeneration = 0;
   private activeSessionId: string | undefined;
   private expectedTurnId: string | null = null;
@@ -1015,6 +1017,9 @@ export class NativeAgentConnection implements AgentConnection {
       followUpMode: this.followUpMode,
       sessionId: this.sessionId ?? "",
       sessionName: this.sessionName,
+      agentLabel: this.sessionId === this.rootSessionId
+        ? "main"
+        : this.agentNicknames.get(this.sessionId ?? ""),
       sessionFile: this.sessionRolloutPath(),
       leafId: null,
       autoCompactionEnabled: this.autoCompactionEnabled,
@@ -1422,13 +1427,28 @@ export class NativeAgentConnection implements AgentConnection {
     return result as never[];
   }
 
+  private async listSubAgentItems(sessionId: string) {
+    const result = (await this.rpc.request("agent/list", { sessionId })) as { agents?: unknown[] };
+    const agents = Array.isArray(result?.agents) ? result.agents : [];
+    return agents.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const envelope = entry as Record<string, unknown>;
+      const item = (envelope.item ?? envelope) as Record<string, unknown>;
+      const type = String(item.type ?? "").toLowerCase();
+      if (type !== "subagent" && type !== "sub_agent") return [];
+      const agentSessionId = String(item.agentSessionId ?? item.agent_session_id ?? "");
+      const nickname = item.agentNickname ?? item.agent_nickname;
+      if (agentSessionId && typeof nickname === "string" && nickname.trim() && nickname !== agentSessionId) {
+        this.agentNicknames.set(agentSessionId, nickname);
+      }
+      return [{ envelope, item, agentSessionId }];
+    });
+  }
+
   async getRlmChildSnapshots() {
     if (!this.sessionId) return [];
     try {
-      const result = (await this.rpc.request("agent/list", {
-        sessionId: this.sessionId,
-      })) as { agents?: unknown[] };
-      const agents = Array.isArray(result?.agents) ? result.agents : [];
+      const agents = await this.listSubAgentItems(this.sessionId);
       const out: Array<{
         id: string;
         parentId?: string;
@@ -1438,13 +1458,7 @@ export class NativeAgentConnection implements AgentConnection {
         sessionDir: string;
         recap?: string;
       }> = [];
-      for (const entry of agents) {
-        if (!entry || typeof entry !== "object") continue;
-        const envelope = entry as Record<string, unknown>;
-        const item = (envelope.item ?? envelope) as Record<string, unknown>;
-        const type = String(item.type ?? "").toLowerCase();
-        if (type !== "subagent" && type !== "sub_agent") continue;
-        const agentSessionId = String(item.agentSessionId ?? item.agent_session_id ?? "");
+      for (const { envelope, item, agentSessionId } of agents) {
         const itemId = String(envelope.id ?? item.id ?? agentSessionId);
         if (!itemId && !agentSessionId) continue;
         // Native subAgent items carry the lifecycle in `state` (completed /
@@ -3402,6 +3416,8 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = id;
+    // session/new creates independent roots only.
+    this.rootSessionId = id;
     this.turnRecovery = undefined;
     this.recoveryRequestPending = false;
     this.activeSessionId = id;
@@ -3462,6 +3478,10 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = resumedSessionId;
+    // A complete Native Session omits parent for independent roots and forks.
+    // Incomplete payloads and children without a known nickname stay unlabeled.
+    this.rootSessionId = session.parent == null &&
+      typeof session.createdAt === "string" && typeof session.ephemeral === "boolean" ? resumedSessionId : undefined;
     this.turnRecovery = undefined;
     this.recoveryRequestPending = false;
     this.goal = emptyGoalState();
@@ -3494,10 +3514,22 @@ export class NativeAgentConnection implements AgentConnection {
     }
     this.setTurnRecovery(parseTurnRecovery(resumed.recovery));
     const historyLoadMode = options?.historyLoadMode ?? "blocking";
-    await this.createSubscription({
-      supplementalRefreshMode: historyLoadMode === "deferred" ? "deferred" : "blocking",
-      transitionGeneration,
-    });
+    const parent = session.parent as { kind?: string; sessionId?: unknown } | undefined;
+    const parentSessionId = parent?.kind === "agent" && typeof parent.sessionId === "string"
+      ? parent.sessionId
+      : undefined;
+    // Child titles and roles may differ from the nickname. The direct parent's
+    // roster identifies this child (and its siblings) by session ID.
+    const agentIdentity = parentSessionId && !this.agentNicknames.has(resumedSessionId)
+      ? this.listSubAgentItems(parentSessionId).catch(() => {})
+      : undefined;
+    await Promise.all([
+      this.createSubscription({
+        supplementalRefreshMode: historyLoadMode === "deferred" ? "deferred" : "blocking",
+        transitionGeneration,
+      }),
+      agentIdentity,
+    ]);
     if (transitionGeneration !== this.sessionTransitionGeneration) return { cancelled: true };
     if (!this.isStreaming) void this.readTurnRecovery().catch(() => {});
     let messages: never[];

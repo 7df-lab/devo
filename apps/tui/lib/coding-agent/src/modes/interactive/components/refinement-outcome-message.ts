@@ -1,10 +1,10 @@
-import { type Component, Spacer, Text } from "@earendil-works/pi-tui";
+import { type Component, Text, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { RefinementOutcomeMessage } from "../../../core/messages.js";
 import type { AppliedRefinementEdit, HarnessEntry } from "../../../core/refinement/refinement.js";
 import { generateDiffString } from "../../../core/tools/edit-diff.js";
 import { theme } from "../theme/theme.js";
+import { CompactTranscriptCell } from "./compact-transcript-cell.js";
 import { renderRichDiff } from "./diff.js";
-import { ExpandableEventMessage } from "./expandable-event-message.js";
 
 type EditFieldKey = (typeof EDIT_FIELDS)[number]["key"];
 
@@ -40,18 +40,16 @@ function editLabel(edit: AppliedRefinementEdit, fallbackScope: "local" | "global
 	return `${theme.fg("success", verb)} ${scope} ${edit.kind} \`${edit.id}\``;
 }
 
-function refinementHeader(message: RefinementOutcomeMessage): string {
+function refinementOutcomeLabel(message: RefinementOutcomeMessage): string {
 	const { edits, rollbackOf } = message.details;
 	const applied = edits.filter((edit) => edit.applied);
-	const operation = rollbackOf ? "Harness rollback" : "Harness refinement";
-	if (edits.length === 0)
-		return `${rollbackOf ? "Harness rollback unchanged" : "Harness unchanged"} · no edits applied`;
-	if (applied.length === 0) return `${operation} failed · 0/${edits.length} edits applied`;
+	if (edits.length === 0) return rollbackOf ? "Rollback unchanged · no edits applied" : "No edits applied";
+	if (applied.length === 0) return `${rollbackOf ? "Rollback failed" : "Failed"} · 0/${edits.length} edits applied`;
 	if (applied.length < edits.length) {
-		return `${rollbackOf ? "Harness partially rolled back" : "Harness partially refined"} · ${applied.length}/${edits.length} edits applied`;
+		return `${rollbackOf ? "Partially rolled back" : "Partially refined"} · ${applied.length}/${edits.length} edits applied`;
 	}
 	if (rollbackOf)
-		return `Harness rollback completed · ${applied.length} edit${applied.length === 1 ? "" : "s"} applied`;
+		return `Rollback completed · ${applied.length} edit${applied.length === 1 ? "" : "s"} applied`;
 	const first = applied[0]!;
 	if (applied.every((edit) => edit.kind === first.kind)) {
 		const kind =
@@ -63,9 +61,9 @@ function refinementHeader(message: RefinementOutcomeMessage): string {
 		const action = applied.every((edit) => edit.action === first.action)
 			? { create: "created", update: "updated", delete: "deleted" }[first.action]
 			: "changed";
-		return `Harness refined · ${applied.length} ${kind} ${action}`;
+		return `Refined · ${applied.length} ${kind} ${action}`;
 	}
-	return `Harness refined · ${applied.length} edits applied`;
+	return `Refined · ${applied.length} edits applied`;
 }
 
 function fieldValueLines(value: unknown): string[] {
@@ -144,94 +142,68 @@ function editFieldRows(edit: AppliedRefinementEdit): EditFieldRows[] {
 	}));
 }
 
+function wrapRefinementText(text: string, width: number): string[] {
+	return wrapTextWithAnsi(text.replace(/\t/g, "   "), width);
+}
+
 /** Expanded fields share the same line gutters and background blocks as file edits. */
 class RefinementEditSection implements Component {
+	private readonly fields: EditFieldRows[];
+
 	constructor(
-		private readonly label: string,
-		private readonly fields: EditFieldRows[] = [],
-	) {}
+		private readonly edit: AppliedRefinementEdit,
+		private readonly scope: "local" | "global",
+	) {
+		this.fields = editFieldRows(edit);
+	}
 
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		if (width < 1) return [];
-		const lines = new Text(this.label, 1, 0).render(width);
+		const lines = new Text(editLabel(this.edit, this.scope), 0, 0).render(width);
 		for (const field of this.fields) {
-			lines.push(...new Text(theme.fg("muted", field.label), 1, 0).render(width));
+			lines.push(...new Text(theme.fg("muted", field.label), 0, 0).render(width));
 			if (field.change) {
 				const { diff } = generateDiffString(
 					field.change.removed.join("\n"),
 					field.change.added.join("\n"),
 					Number.MAX_SAFE_INTEGER,
 				);
-				const inset = width > 1 ? " " : "";
-				for (const row of renderRichDiff(diff, width - inset.length)) lines.push(`${inset}${row}`);
+				lines.push(...renderRichDiff(diff, width));
 			} else {
-				for (const row of new Text(field.value.join("\n"), 1, 0).render(width)) lines.push(row);
+				lines.push(...wrapRefinementText(field.value.join("\n"), width));
 			}
+		}
+		if (this.edit.reason) {
+			lines.push(...new Text(theme.fg("muted", `Reason: ${this.edit.reason}`), 0, 0).render(width));
 		}
 		return lines;
 	}
 }
 
 /** Durable refinement outcome with per-edit details available on demand. */
-export class RefinementOutcomeMessageComponent extends ExpandableEventMessage {
-	private summaryExpanded = false;
-	constructor(private readonly message: RefinementOutcomeMessage) {
-		super();
-		this.updateDisplay();
-	}
-
-	setEditDiffsExpanded(expanded: boolean): void {
-		if (this.summaryExpanded === expanded) return;
-		this.summaryExpanded = expanded;
-		this.updateDisplay();
-	}
-
-	protected updateDisplay(): void {
-		this.clear();
-
-		const { summary, edits, scope, rollbackOf, refinementId } = this.message.details;
-		this.addChild(new Spacer(1));
-		const outcome = refinementHeader(this.message);
-		const header = outcome.startsWith("Harness refined ·") ? "Harness refined" : outcome;
-		this.addChild(new Text(theme.fg("refinementHeader", `◆ ${header}`), 1, 0));
-		this.addSummary(
-			summary.trim() || "No summary was recorded for this harness change.",
-			undefined,
-			"refinementSummary",
+export class RefinementOutcomeMessageComponent extends CompactTranscriptCell {
+	constructor(message: RefinementOutcomeMessage) {
+		const { summary, edits, scope, rollbackOf, refinementId } = message.details;
+		const summaryText = summary || "No summary was recorded for this harness change.";
+		const identity = `Refinement ${refinementId}${rollbackOf ? ` · rollback of ${rollbackOf}` : ""}`;
+		super(
+			{ tone: "refinementHeader", label: "refine", metadata: `${refinementOutcomeLabel(message)} · ${scope}` },
+			[
+				{
+					render: (width) =>
+						wrapRefinementText(summaryText, width).map((line) => theme.fg("refinementSummary", line)),
+					invalidate() {},
+				},
+				new Text(identity, 0, 0),
+				...edits.map((edit) => new RefinementEditSection(edit, scope)),
+			],
 		);
-		if (this.expanded) {
-			this.addChild(new Spacer(1));
-			this.addChild(
-				new Text(
-					theme.fg(
-						"dim",
-						`${outcome} · Refinement ${refinementId} · ${scope}${rollbackOf ? ` · rollback of ${rollbackOf}` : ""}`,
-					),
-					1,
-					0,
-				),
-			);
-
-			for (const edit of edits) {
-				this.addChild(new Spacer(1));
-				this.addChild(new RefinementEditSection(editLabel(edit, scope), editFieldRows(edit)));
-				if (edit.reason) this.addChild(new Text(theme.fg("muted", `Reason: ${edit.reason}`), 1, 0));
-			}
-		}
 	}
 }
 
-export class MalformedRefinementOutcomeMessageComponent extends ExpandableEventMessage {
+export class MalformedRefinementOutcomeMessageComponent extends CompactTranscriptCell {
 	constructor() {
-		super();
-		this.updateDisplay();
-	}
-
-	protected updateDisplay(): void {
-		this.clear();
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("error", "[Malformed refinement outcome message]"), 1, 0));
+		super({ tone: "refinementHeader", label: "refine", metadata: "Malformed refinement outcome message" }, []);
 	}
 }

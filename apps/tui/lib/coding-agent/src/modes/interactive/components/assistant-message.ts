@@ -152,19 +152,15 @@ export class AssistantMessageComponent extends Container {
 			: this.precededByToolActivity;
 	}
 
-	private hasVisibleBody(): boolean {
-		return (this.lastMessage?.content ?? []).some(
-			(content) =>
-				(content?.type === "text" && content.text.trim()) ||
-				(content?.type === "thinking" && !this.hideThinkingBlock && content.thinking.trim()),
-		);
+	private hasTextBody(): boolean {
+		return this.lastMessage?.content.some((content) => content?.type === "text" && !!content.text.trim()) ?? false;
 	}
 
 	/** Mirrors the trailing separator rendered before this message's tool calls. */
 	hasTrailingSpace(): boolean {
 		return (
 			!!this.lastMessage?.content.some((content) => content?.type === "toolCall") &&
-			(this.hasVisibleBody() || this.lastMessage.stopReason === "aborted" || !this.isPrecededByToolActivity())
+			(this.hasTextBody() || this.lastMessage.stopReason === "aborted" || !this.isPrecededByToolActivity())
 		);
 	}
 
@@ -172,9 +168,9 @@ export class AssistantMessageComponent extends Container {
 		const message = this.lastMessage;
 		const hasToolCalls = message?.content.some((content) => content?.type === "toolCall");
 		if (
-			this.hasVisibleBody() ||
+			this.hasTextBody() ||
 			message?.stopReason === "aborted" ||
-			(message?.stopReason === "error" && !hasToolCalls)
+			message?.stopReason === "error"
 		)
 			return "visible";
 		return hasToolCalls ? "tool-only" : "hidden";
@@ -234,7 +230,7 @@ export class AssistantMessageComponent extends Container {
 				content?.type === "text"
 					? content.text.trim()
 					: content?.type === "thinking"
-						? content.thinking.trim()
+						? content.thinking
 						: "";
 			if (this.lastBlockTexts.get(i) !== text) {
 				markdown.setText(text);
@@ -249,13 +245,8 @@ export class AssistantMessageComponent extends Container {
 		this.blockMarkdowns.clear();
 		this.lastBlockTexts.clear();
 
-		const hasVisibleContent = message.content.some(
-			(c) =>
-				(c?.type === "text" && c.text.trim()) ||
-				(c?.type === "thinking" && !this.hideThinkingBlock && c.thinking.trim()),
-		);
-
-		if (hasVisibleContent) {
+		// Thinking is optional detail, not a new transcript boundary.
+		if (this.hasTextBody()) {
 			this.contentContainer.addChild(new Spacer(1));
 		}
 
@@ -288,27 +279,19 @@ export class AssistantMessageComponent extends Container {
 				// Hidden thinking renders nothing at all; the working loader in the
 				// tray is the activity signal while the rows are hidden.
 				if (!this.hideThinkingBlock) {
-					// Add spacing only when another visible assistant content block follows.
-					const hasVisibleContentAfter = message.content
-						.slice(i + 1)
-						.some((c) => (c?.type === "text" && c.text.trim()) || (c?.type === "thinking" && c.thinking.trim()));
-
 					const markdown = new Markdown(
-						content.thinking.trim(),
+						content.thinking,
 						1,
 						0,
 						getThinkingMarkdownTheme(this.markdownTheme),
 						{
 							color: (text: string) => theme.fg("dim", text),
 						},
-						{ baseUrl: this.baseUrl },
+						{ baseUrl: this.baseUrl, preserveSourceSpacing: true },
 					);
 					this.blockMarkdowns.set(i, markdown);
-					this.lastBlockTexts.set(i, content.thinking.trim());
+					this.lastBlockTexts.set(i, content.thinking);
 					this.contentContainer.addChild(markdown);
-					if (hasVisibleContentAfter) {
-						this.contentContainer.addChild(new Spacer(1));
-					}
 				}
 			}
 		}
@@ -331,7 +314,7 @@ export class AssistantMessageComponent extends Container {
 			this.contentContainer.addChild(this.createErrorComponent(errorMsg, "Error"));
 		}
 
-		if (hasToolCalls && (hasVisibleContent || message.stopReason === "aborted" || !this.isPrecededByToolActivity())) {
+		if (this.hasTrailingSpace()) {
 			this.contentContainer.addChild(new Spacer(1));
 		}
 	}

@@ -1,5 +1,6 @@
 //! Session-scoped REPL process and execute/interrupt/shutdown.
 
+mod agent_message_display;
 #[cfg(test)]
 mod inflight_wait_tests;
 #[cfg(test)]
@@ -257,6 +258,8 @@ pub struct CellOutput {
     /// Media attachments from `application/vnd.attachment+json`
     /// (e.g. attach-image skill).
     pub attachments: Vec<CellAttachment>,
+    /// Outbound agent-message display receipts, normalized for tool result details.
+    pub sent_agent_messages: Vec<Value>,
 }
 
 /// One file edit emitted by the kernel edit skill (display MIME).
@@ -1310,6 +1313,12 @@ async fn collect_into_shared(
                 }
                 if let Some(attachment) = parse_attachment_display(&data) {
                     out.output.attachments.push(attachment);
+                }
+                // A send outliving its cell must not be attributed to the next cell.
+                if event_id.as_deref() == Some(id)
+                    && let Some(message) = agent_message_display::parse(&data)
+                {
+                    out.output.sent_agent_messages.push(message);
                 }
             }
             KernelEvent::Stdout { .. }

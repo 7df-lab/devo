@@ -199,7 +199,7 @@ impl ServerRuntime {
                 .await
             && let Some(summary) = sender.summary().await
         {
-            origin.sender_name = summary.agent_nickname.or(summary.native.title);
+            origin.sender_name = summary.agent_message_label();
         }
         let input_text = text;
         let mut metadata = queued_metadata

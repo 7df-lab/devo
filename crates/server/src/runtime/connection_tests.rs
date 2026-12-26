@@ -6816,6 +6816,7 @@ async fn child_agent_message_to_idle_parent_starts_wake_turn() -> Result<()> {
         receipt["parentSessionId"],
         serde_json::json!(parent_session_id.to_string())
     );
+    assert_eq!(receipt["receiverName"], serde_json::json!("main"));
 
     // The wake turn must materialize: the injected user message carries the
     // canonical "Agent message received" envelope, and the turn count grows.

@@ -53,7 +53,6 @@ export class WebToolCellComponent implements Component {
 		const result = truncateExpandedToolOutput(expandedToolOutput(output, details));
 		for (const [text, gutter] of [[input, "╰─ "], [result, " › "]] as const) {
 			if (!text) continue;
-			if (gutter === " › " && input) lines.push("");
 			let first = true;
 			for (const line of text.split("\n")) {
 				const inset = " ".slice(0, Math.max(0, safeWidth - 1));
