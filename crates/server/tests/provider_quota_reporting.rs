@@ -112,10 +112,7 @@ async fn assert_quota_failure(text_before_error: &'static str) -> Result<()> {
     std::fs::write(
         data_root.path().join("auth.json"),
         serde_json::to_vec_pretty(&json!({
-            "version": 1,
-            "credentials": {
-                "test_api_key": { "kind": "api_key", "value": "test-secret" }
-            }
+            "test_api_key": { "type": "api_key", "key": "test-secret" }
         }))?,
     )?;
     // Use a connection route so the provider/authStale path is actually exercised.

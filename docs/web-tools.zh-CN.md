@@ -228,7 +228,9 @@ max_results = 5
 
 `max_results` 优先使用配置值，其次底层输入值，最后默认 5。公开 `rlm.web_search(query)` helper 只有 query 参数；模型工具 schema 也只声明 query。不要期待模型能用任意高级参数覆盖配置。Exa/Tavily 不在此 handler 中统一检查服务上限或提供专用重试/超时配置；HTTP 错误直接返回，不自动换搜索服务。
 
-当前 auth 文件规范是上面的 provider-keyed `{"exa":{"type":"api_key","key":"..."}}`。旧 `version/credentials/kind/value` envelope 可迁移，但不要新建旧格式；读取时 `_api_key` / `_oauth` 后缀会被规范化移除，而本地搜索 resolver 按 `credential` 原字符串查找。因此请使用一致的 `credential="exa"` 与 auth key `exa`，不要照旧例子写 `exa_api_key`。本地搜索路径不会自动读取 `EXA_API_KEY` / `TAVILY_API_KEY` 环境变量，也不会把 auth 值当作环境变量名或 shell 命令执行；这些变量出现在 live test 中不等于运行时配置支持。
+`auth.json` 在顶层存放凭据 id，例如 `{"exa":{"type":"api_key","key":"..."}}`。本地搜索按 `credential` 的原值查找，因此配置里的 `credential = "exa"` 必须与 `auth.json` 的顶层 id `exa` 一致。请用 `exa`，不要用带 `_api_key` 或 `_oauth` 后缀的 id，因为读取时这些后缀会被去掉。旧格式的 `auth.json` 需要在 Devo 启动前手动转换，不会自动迁移。不要输出或分享文件中的密钥。
+
+本地搜索路径不会自动读取 `EXA_API_KEY` / `TAVILY_API_KEY` 环境变量，也不会把 auth 值当作环境变量名或 shell 命令执行；这些变量出现在 live test 中不等于运行时配置支持。
 
 配置多个服务时，可以同时保留不同的 `local_providers.<id>`，通过 `local_provider` 显式选择。不要把模型 API key 当作搜索 key，也不要把不可信镜像地址填入 `base_url`：查询和认证头会发送到该地址。
 

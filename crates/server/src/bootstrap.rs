@@ -240,12 +240,12 @@ pub async fn run_server_process(
     // Existing connection files are kept verbatim; never remove authored
     // routing data or rebind credentials using remote catalog defaults.
 
-    // Migrate legacy auth.json envelope → provider-keyed AuthStorage shape.
+    // Report invalid credentials before the server starts accepting requests.
     let auth_path = resolver
         .user_config_dir()
         .join(devo_core::AUTH_CONFIG_FILE_NAME);
     if let Err(error) = devo_core::read_user_auth_config(&auth_path) {
-        tracing::warn!(error = %error, "failed to migrate user auth.json");
+        tracing::warn!(error = %error, "failed to read user auth.json");
     }
 
     let config_store = Arc::new(std::sync::Mutex::new(AppConfigStore::load(

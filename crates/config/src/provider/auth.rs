@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -7,7 +6,6 @@ use serde_json::Value;
 use crate::ProviderConfigError;
 
 use super::persistence::write_atomic;
-use super::schema::AUTH_CONFIG_VERSION;
 use super::schema::AuthCredentialConfig;
 use super::schema::AuthCredentialKind;
 use super::schema::UserAuthConfigFile;
@@ -32,7 +30,7 @@ pub fn default_provider_credential_id(provider_id: &str) -> String {
     normalize_provider_key(provider_id)
 }
 
-/// Legacy `{provider}_api_key` id kept for migrate-on-read / resolve fallbacks.
+/// Legacy `{provider}_api_key` id retained for provider credential resolution.
 pub fn legacy_provider_api_key_credential_id(provider_id: &str) -> String {
     let normalized = normalize_provider_key(provider_id);
     if normalized.is_empty() || normalized == "provider" {
@@ -191,6 +189,7 @@ pub fn remove_user_auth_credential(
     Ok(removed)
 }
 
+/// Reads current provider-keyed credentials without modifying the file.
 pub fn read_user_auth_config(auth_file: &Path) -> Result<UserAuthConfigFile, ProviderConfigError> {
     if !auth_file.exists() {
         return Ok(UserAuthConfigFile::default());
@@ -201,13 +200,9 @@ pub fn read_user_auth_config(auth_file: &Path) -> Result<UserAuthConfigFile, Pro
         path: auth_file.to_path_buf(),
         source,
     })?;
-    let (auth, migrated) = parse_user_auth_config(&data, auth_file)?;
+    let auth = parse_user_auth_config(&data, auth_file)?;
     for (credential_id, credential) in &auth.credentials {
         validate_auth_credential(credential_id, credential)?;
-    }
-    if migrated {
-        // Rewrite legacy envelope / `*_api_key` keys into the pi provider-keyed shape.
-        write_user_auth_config(auth_file, &auth)?;
     }
     Ok(auth)
 }
@@ -215,7 +210,7 @@ pub fn read_user_auth_config(auth_file: &Path) -> Result<UserAuthConfigFile, Pro
 fn parse_user_auth_config(
     data: &str,
     auth_file: &Path,
-) -> Result<(UserAuthConfigFile, bool), ProviderConfigError> {
+) -> Result<UserAuthConfigFile, ProviderConfigError> {
     let value: Value =
         serde_json::from_str(data).map_err(|error| ProviderConfigError::ParseAuth {
             path: auth_file.to_path_buf(),
@@ -227,65 +222,25 @@ fn parse_user_auth_config(
             message: "auth.json must be a JSON object".to_string(),
         });
     };
-
-    let legacy_envelope = root.contains_key("credentials") || root.contains_key("version");
-    let mut credentials = BTreeMap::new();
-    let mut migrated = legacy_envelope;
-
-    if legacy_envelope {
-        if let Some(version) = root.get("version") {
-            let version = version.as_u64().unwrap_or(0) as u32;
-            if version != 0 && version != AUTH_CONFIG_VERSION {
-                return Err(ProviderConfigError::Validation {
-                    message: format!(
-                        "unsupported auth.json schema version {version} at {}",
-                        auth_file.display()
-                    ),
-                });
-            }
-        }
-        let Some(Value::Object(entries)) = root.get("credentials") else {
-            return Ok((UserAuthConfigFile::default(), legacy_envelope));
-        };
-        for (credential_id, entry) in entries {
-            let credential = parse_credential_value(entry).map_err(|message| {
-                ProviderConfigError::ParseAuth {
-                    path: auth_file.to_path_buf(),
-                    message,
-                }
-            })?;
-            let key = provider_id_from_credential_id(credential_id);
-            if key != *credential_id {
-                migrated = true;
-            }
-            credentials.entry(key).or_insert(credential);
-        }
-    } else {
-        for (provider_id, entry) in root {
-            if provider_id == "version" || provider_id == "credentials" {
-                continue;
-            }
-            let credential = parse_credential_value(&entry).map_err(|message| {
-                ProviderConfigError::ParseAuth {
-                    path: auth_file.to_path_buf(),
-                    message,
-                }
-            })?;
-            let key = provider_id_from_credential_id(&provider_id);
-            if key != provider_id {
-                migrated = true;
-            }
-            credentials.entry(key).or_insert(credential);
-        }
+    if root.contains_key("credentials") || root.contains_key("version") {
+        return Err(ProviderConfigError::ParseAuth {
+            path: auth_file.to_path_buf(),
+            message: "unsupported auth.json format: move entries to the top level, remove the version and credentials wrapper, and use type/key for API keys".to_string(),
+        });
     }
 
-    Ok((
-        UserAuthConfigFile {
-            version: AUTH_CONFIG_VERSION,
-            credentials,
-        },
-        migrated,
-    ))
+    let mut auth = UserAuthConfigFile::default();
+    for (credential_id, entry) in root {
+        let credential =
+            parse_credential_value(&entry).map_err(|message| ProviderConfigError::ParseAuth {
+                path: auth_file.to_path_buf(),
+                message: format!("credential `{credential_id}`: {message}"),
+            })?;
+        auth.credentials
+            .entry(provider_id_from_credential_id(&credential_id))
+            .or_insert(credential);
+    }
+    Ok(auth)
 }
 
 fn parse_credential_value(value: &Value) -> Result<AuthCredentialConfig, String> {
@@ -294,16 +249,14 @@ fn parse_credential_value(value: &Value) -> Result<AuthCredentialConfig, String>
         .ok_or_else(|| "credential entry must be an object".to_string())?;
     let kind = object
         .get("type")
-        .or_else(|| object.get("kind"))
         .and_then(Value::as_str)
-        .ok_or_else(|| "credential missing type/kind".to_string())?;
+        .ok_or_else(|| "credential requires a string `type`".to_string())?;
     match kind {
         "api_key" => {
             let key = object
                 .get("key")
-                .or_else(|| object.get("value"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
+                .ok_or_else(|| "API key credential requires a string `key`".to_string())?
                 .to_string();
             Ok(AuthCredentialConfig {
                 kind: AuthCredentialKind::ApiKey,
@@ -595,30 +548,67 @@ mod tests {
         assert_eq!(auth.credentials["xai"].kind, AuthCredentialKind::Oauth);
     }
 
-    /// Verifies: legacy envelope auth.json migrates to provider-keyed pi shape.
     #[test]
-    fn migrates_legacy_envelope_on_read() {
+    fn rejects_legacy_auth_without_rewriting_the_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(AUTH_CONFIG_FILE_NAME);
-        std::fs::write(
-            &path,
-            r#"{
-              "version": 1,
-              "credentials": {
-                "deepseek_api_key": { "kind": "api_key", "value": "sk-legacy" }
-              }
-            }"#,
-        )
-        .expect("write legacy");
+        let cases = [
+            (
+                r#"{"version":1,"credentials":{"deepseek_api_key":{"kind":"api_key","value":"legacy-fixture"}}}"#,
+                "unsupported auth.json format",
+            ),
+            (
+                r#"{"credentials":{"deepseek":{"type":"api_key","key":"legacy-fixture"}}}"#,
+                "unsupported auth.json format",
+            ),
+            (r#"{"version":1}"#, "unsupported auth.json format"),
+            (
+                r#"{"deepseek":{"kind":"api_key","value":"legacy-fixture"}}"#,
+                "credential requires a string `type`",
+            ),
+            (
+                r#"{"deepseek":{"type":"api_key","value":"legacy-fixture"}}"#,
+                "API key credential requires a string `key`",
+            ),
+            (
+                r#"{"credentials":{},"openai-codex":{"type":"oauth","access":"legacy-fixture"}}"#,
+                "unsupported auth.json format",
+            ),
+        ];
 
-        let auth = read_user_auth_config(&path).expect("read migrates");
-        assert_eq!(auth.credentials["deepseek"].value, "sk-legacy");
+        for (source, expected) in cases {
+            fs::write(&path, source).expect("write legacy auth");
+            let error = read_user_auth_config(&path).expect_err("legacy auth is not supported");
+            let ProviderConfigError::ParseAuth {
+                path: actual_path,
+                message,
+            } = error
+            else {
+                panic!("expected auth parse error, got {error}");
+            };
+            assert_eq!(actual_path, path);
+            assert!(message.contains(expected), "unexpected error: {message}");
+            assert!(!message.contains("legacy-fixture"));
+            assert_eq!(
+                fs::read_to_string(&path).expect("read unchanged auth"),
+                source
+            );
+        }
+    }
 
-        let raw = std::fs::read_to_string(&path).expect("rewritten");
-        assert!(!raw.contains("\"credentials\""));
-        assert!(raw.contains("\"deepseek\""));
-        assert!(raw.contains("\"type\": \"api_key\""));
-        assert!(raw.contains("\"key\": \"sk-legacy\""));
+    #[test]
+    fn reads_current_auth_without_rewriting_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(AUTH_CONFIG_FILE_NAME);
+        let source = r#"{ "shared_api_key": { "type": "api_key", "key": "fixture-key" } }"#;
+        fs::write(&path, source).expect("write current auth");
+
+        let auth = read_user_auth_config(&path).expect("read current auth");
+        assert_eq!(auth.credentials.into_keys().collect::<Vec<_>>(), ["shared"]);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read unchanged auth"),
+            source
+        );
     }
 
     /// Verifies: auth.json is written with mode 0600 on Unix.

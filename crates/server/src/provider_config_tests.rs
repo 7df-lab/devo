@@ -26,7 +26,7 @@ async fn pinned_offline_models_use_distinct_endpoint_and_protocol_routes() {
             }
         }}
     })).unwrap();
-    let auth_json = json!({"pinned": {"kind": "api_key", "value": "fixture-key"}});
+    let auth_json = json!({"pinned": {"type": "api_key", "key": "fixture-key"}});
     std::fs::write(home.path().join("auth.json"), auth_json.to_string()).unwrap();
     let auth: UserAuthConfigFile =
         devo_core::read_user_auth_config(&home.path().join("auth.json")).unwrap();

@@ -34,7 +34,7 @@ DeepSeek 当前 V4 model parameter 是 `deepseek-v4-pro` 和 `deepseek-v4-flash`
       "enabled": true,
       "name": "DeepSeek Anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "anthropic_messages",
       "web_search": {"mode": "provider"},
       "web_fetch": {"mode": "provider"},
@@ -70,7 +70,7 @@ OpenAI-compatible path 可以运行模型请求，但 web search 通常需要额
     "deepseek-openai": {
       "name": "DeepSeek OpenAI Compatible",
       "base_url": "https://api.deepseek.com",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "openai_chat_completions",
       "models": {
         "deepseek-v4-pro": {"name": "DeepSeek V4 Pro", "default_reasoning_effort": "high"}
@@ -89,11 +89,11 @@ local_provider = "exa"
 
 [tools.web_search.local_providers.exa]
 kind = "exa"
-credential = "exa_api_key"
+credential = "exa"
 max_results = 5
 ```
 
-然后将 `exa_api_key` 添加到 `auth.json`。
+然后在 `auth.json` 顶层添加 `exa` 条目，将 `type` 设为 `api_key`，将 `key` 设为你的 Exa API key。
 
 ## 校验清单
 

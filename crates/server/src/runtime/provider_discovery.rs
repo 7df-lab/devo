@@ -696,8 +696,8 @@ mod tests {
         std::fs::write(
             home.path().join(devo_core::AUTH_CONFIG_FILE_NAME),
             serde_json::to_vec(&serde_json::json!({
-                "openai-codex": { "kind": "oauth", "access": "qa-access",
-                    "expiresAt": chrono::Utc::now().timestamp() + 86400, "accountId": "qa-account" }
+                "openai-codex": { "type": "oauth", "access": "qa-access",
+                    "expires": chrono::Utc::now().timestamp() + 86400, "accountId": "qa-account" }
             }))
             .unwrap(),
         )

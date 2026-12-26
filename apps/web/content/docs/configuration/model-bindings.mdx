@@ -68,7 +68,7 @@ Provider credentials use a reference in `providers.json`:
   "provider": {
     "my-provider": {
       "base_url": "https://api.example.com/v1",
-      "credential": "example_api_key"
+      "credential": "my-provider"
     }
   }
 }
@@ -78,12 +78,9 @@ The secret is stored in the user-scoped `auth.json`:
 
 ```json
 {
-  "version": 1,
-  "credentials": {
-    "example_api_key": {
-      "kind": "api_key",
-      "value": "sk-example"
-    }
+  "my-provider": {
+    "type": "api_key",
+    "key": "sk-example"
   }
 }
 ```
@@ -94,7 +91,7 @@ is a JSON object with string keys and values, for example
 `{"X-Organization":"my-team"}`.
 
 If onboarding receives an API key without an explicit credential id, Devo
-generates a stable id from the provider id, such as `deepseek_api_key`.
+generates a stable id from the provider id, such as `deepseek`.
 `env` records names for integrations; the normal provider resolver does not
 automatically read those names as API keys.
 
@@ -108,7 +105,7 @@ Inside a provider record, web capability objects use these forms:
     "local_providers": {
       "exa": {
         "kind": "exa",
-        "credential": "exa_api_key",
+        "credential": "exa",
         "base_url": "https://api.exa.ai/search",
         "max_results": 5
       }
@@ -277,7 +274,7 @@ the root `model` field:
     "example": {
       "name": "Example Gateway",
       "base_url": "https://api.example.com/v1",
-      "credential": "example_api_key",
+      "credential": "example",
       "wire_api": "openai_chat_completions",
       "models": {
         "custom": {

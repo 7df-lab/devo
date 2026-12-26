@@ -18,7 +18,7 @@ credential 引用、支持的 wire API，以及以 provider model name 为键的
     "anthropic": {
       "name": "Anthropic",
       "base_url": "https://api.anthropic.com",
-      "credential": "anthropic_api_key",
+      "credential": "anthropic",
       "wire_api": "anthropic_messages",
       "models": {
         "claude-sonnet": {
@@ -43,7 +43,7 @@ credential 引用、支持的 wire API，以及以 provider model name 为键的
     "openai": {
       "name": "OpenAI",
       "base_url": "https://api.openai.com",
-      "credential": "openai_api_key",
+      "credential": "openai",
       "wire_api": "openai_responses",
       "models": {
         "gpt-5": {"name": "GPT-5"}
@@ -64,7 +64,7 @@ credential 引用、支持的 wire API，以及以 provider model name 为键的
     "gateway": {
       "name": "OpenAI-compatible Gateway",
       "base_url": "https://gateway.example.com/v1",
-      "credential": "gateway_api_key",
+      "credential": "gateway",
       "wire_api": "openai_chat_completions",
       "models": {
         "custom-main": {
@@ -92,7 +92,7 @@ OpenRouter-like provider 通常使用带 provider 前缀的模型名：
     "openrouter": {
       "name": "OpenRouter",
       "base_url": "https://openrouter.ai/api/v1",
-      "credential": "openrouter_api_key",
+      "credential": "openrouter",
       "wire_api": "openai_chat_completions",
       "models": {
         "moonshotai/kimi-k3": {"name": "Kimi K3"}

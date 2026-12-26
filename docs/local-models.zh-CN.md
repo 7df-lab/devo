@@ -149,7 +149,7 @@ model_reasoning_effort_selection = "off"
 }
 ```
 
-这是占位符，不可原样用于需要真实鉴权的服务。不要在 provider JSON 中放 `apiKey`、`api_key`，不要把密钥写在 URL、截图、日志或 git 提交里。旧 `version/credentials/kind/value` envelope 会被兼容读取并迁移，不是新配置的推荐格式。限制 `auth.json` 文件访问权限；不要假设明文文件自动加密。
+这是占位符，不可原样用于需要真实鉴权的服务。不要在 provider JSON 中放 `apiKey`、`api_key`，不要把密钥写在 URL、截图、日志或 git 提交里。如果 `auth.json` 仍使用旧的 `version` / `credentials` 外层或 `kind` / `value` 字段，请在启动 Devo 前转成当前格式；Devo 不会自动迁移。限制 `auth.json` 文件访问权限；不要假设明文文件自动加密。
 
 `credential` 是引用，不是环境变量名。当前 Native 运行时不通过 provider `env` 查找 API key，也不会把 `${MY_KEY}` 展开成密钥；它会按保存的值处理。`headers` 支持字符串映射，但在这里写 Authorization 会把秘密混进普通配置；认证优先使用 `auth.json`。
 

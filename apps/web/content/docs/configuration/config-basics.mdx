@@ -69,18 +69,20 @@ application settings remain in `config.toml`. The migration is idempotent.
 The provider record stores a credential reference in `providers.json`:
 
 ```json
-{"provider":{"deepseek":{"credential":"deepseek_api_key"}}}
+{"provider":{"deepseek":{"credential":"deepseek"}}}
 ```
 
 The actual key is stored in the user-scoped `auth.json`:
 
 ```json
-{"version":1,"credentials":{"deepseek_api_key":{"kind":"api_key","value":"sk-your-key"}}}
+{"deepseek":{"type":"api_key","key":"sk-your-key"}}
 ```
 
-If a legacy provider references a missing credential id, Devo fails provider
-resolution with an error that names `auth.json`. Do not put `apiKey` or
-`api_key` in `providers.json`.
+The TOML migration above does not cover old `auth.json` files. Before starting
+Devo, move their credential entries to the top level and update old field names.
+Devo does not convert those files automatically. If a provider references a
+missing credential id, Devo fails provider resolution with an error that names
+`auth.json`. Do not put `apiKey` or `api_key` in `providers.json`.
 
 ## Inspecting Setup
 
