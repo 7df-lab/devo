@@ -20,6 +20,8 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: mlugg/setup-zig@v2
+        with:
+          use-cache: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild@0.23.0
