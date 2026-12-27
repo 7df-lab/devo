@@ -429,7 +429,7 @@ function Test-DevoBundle {
         $external = Join-Path $Directory "runtime\$kind.external"
         if ([IO.File]::Exists($external)) {
             $executable = [IO.File]::ReadAllText($external).TrimEnd([char[]]"`r`n")
-            if ($executable -notmatch '^(?:[a-zA-Z]:[\\/]|\\\\)' -or -not [IO.File]::Exists($executable)) { return $false }
+            if (-not [IO.Path]::IsPathRooted($executable) -or -not [IO.File]::Exists($executable)) { return $false }
             continue
         }
         $runtimeRoot = Join-Path $Directory "runtime\$kind"
