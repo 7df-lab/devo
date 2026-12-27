@@ -584,7 +584,7 @@ impl ServerRuntime {
         .and_then(|result| result);
         match harness_path {
             Err(error) => Err(error),
-            Ok(path) if pending.rollback_id.is_some() => Ok((path, placeholder_proposal(&pending))),
+            Ok(path) if pending.rollback_id.is_some() => Ok((path, placeholder_proposal(pending))),
             Ok(path) => self
                 .plan_refine_proposal_llm(session_id, pending, &path)
                 .await

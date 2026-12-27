@@ -474,7 +474,7 @@ async fn queued_user_input_runs_while_goal_waits_for_background_work() -> Result
 }
 
 #[tokio::test]
-async fn interrupted_goal_holds_late_results_without_blocking_user_input() -> Result<()> {
+async fn interrupted_goal_keeps_late_results_waiting_until_human_input() -> Result<()> {
     let mut test = WaitingGoal::new().await?;
     let subscribed = test
         .runtime
@@ -511,12 +511,18 @@ async fn interrupted_goal_holds_late_results_without_blocking_user_input() -> Re
     support::collect_until_turn_completed(&mut test.notifications).await?;
     test.finish_work("interrupted-command", "completion after parent interrupt");
     let held = support::wait_for_notification(&mut test.notifications, "queue/updated").await?;
-    assert_eq!(held["params"]["queue"][0]["recoveryRequired"], true);
-    let held_id = held["params"]["queueItemId"].clone();
+    assert_eq!(
+        held["params"]["queue"][0]["preview"],
+        "completion after parent interrupt"
+    );
     test.assert_no_new_turn(/*expected_requests*/ 1).await?;
 
     for (method, key, input) in [
-        ("turn/start", "after-esc", "New user input after Escape"),
+        (
+            "session/queue/push",
+            "after-esc",
+            "New user input after Escape",
+        ),
         (
             "session/queue/push",
             "queued-after-esc",
@@ -545,19 +551,23 @@ async fn interrupted_goal_holds_late_results_without_blocking_user_input() -> Re
     test.finish_turn(/*index*/ 1).await?;
     test.wait_for_turn(/*expected_requests*/ 3, "regular")
         .await?;
+    test.finish_turn(/*index*/ 2).await?;
+    test.wait_for_turn(/*expected_requests*/ 4, "regular")
+        .await?;
     {
         let requests = test.provider.requests.lock().expect("requests");
-        assert!(support::request_contains_text(
+        assert!(support::request_last_message_contains_text(
             &requests[1],
+            "completion after parent interrupt"
+        ));
+        assert!(support::request_last_message_contains_text(
+            &requests[2],
             "New user input after Escape"
         ));
-        assert!(support::request_contains_text(
-            &requests[2],
+        assert!(support::request_last_message_contains_text(
+            &requests[3],
             "Follow-up queued after Escape"
         ));
-        assert!(requests[1..].iter().all(|request| {
-            !support::request_contains_text(request, "completion after parent interrupt")
-        }));
     }
     let queue = test
         .runtime
@@ -574,9 +584,7 @@ async fn interrupted_goal_holds_late_results_without_blocking_user_input() -> Re
     let entries = queue["result"]["entries"]
         .as_array()
         .context("queue entries")?;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["queueItemId"], held_id);
-    assert_eq!(entries[0]["recoveryRequired"], true);
+    assert!(entries.is_empty(), "{queue}");
     test.stop().await
 }
 

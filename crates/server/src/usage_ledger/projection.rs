@@ -87,10 +87,10 @@ impl Projection {
                 // baseline. Later summaries overlap the records and must not
                 // replace it (including a resumed pre-upgrade turn).
                 if let Some(usage) = turn.usage
-                    && !self
+                    && self
                         .fork_created_at
                         .get(&turn.session_id)
-                        .is_some_and(|created| turn.started_at < *created)
+                        .is_none_or(|created| turn.started_at >= *created)
                 {
                     self.remember_legacy(
                         turn.session_id,

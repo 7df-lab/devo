@@ -169,7 +169,7 @@ impl ServerRuntime {
             .resolve_reasoning_effort_selection(turn_config.reasoning_effort_selection.as_deref());
         let request_model = turn_config.provider_request_model(&resolved_request.request_model);
         let now = Utc::now();
-        let native_turn_id = claimed_turn_id.unwrap_or_else(TurnId::new);
+        let native_turn_id = claimed_turn_id.unwrap_or_default();
         let turn_id = native_turn_id;
         let native_session_id = reservation.summary.native.id;
         let runtime_turn = crate::turn::RuntimeTurn {

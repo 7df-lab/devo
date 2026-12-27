@@ -11,6 +11,25 @@ use serde::{Deserialize, Serialize};
 /// execution completes (sender drops after handle() returns).
 pub type ToolProgressSender = tokio::sync::mpsc::UnboundedSender<String>;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolEvent {
+    ToolCallBegin {
+        tool_name: String,
+        call_id: String,
+    },
+    ToolCallEnd {
+        tool_name: String,
+        call_id: String,
+        duration_ms: u64,
+    },
+    ToolProgress {
+        tool_name: String,
+        call_id: String,
+        message: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -121,23 +140,4 @@ mod tests {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolEvent {
-    ToolCallBegin {
-        tool_name: String,
-        call_id: String,
-    },
-    ToolCallEnd {
-        tool_name: String,
-        call_id: String,
-        duration_ms: u64,
-    },
-    ToolProgress {
-        tool_name: String,
-        call_id: String,
-        message: String,
-    },
 }
