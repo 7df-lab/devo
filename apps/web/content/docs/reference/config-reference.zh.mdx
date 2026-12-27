@@ -168,29 +168,37 @@ Local provider fields：
 
 ## `auth.json`
 
-`auth.json` 存储 user-scoped credentials：
+`auth.json` 存储用户级凭据：
 
 ```json
 {
-  "version": 1,
-  "credentials": {
-    "deepseek_api_key": {
-      "kind": "api_key",
-      "value": "sk-your-key"
-    }
+  "deepseek": {
+    "type": "api_key",
+    "key": "sk-your-key"
   }
 }
 ```
 
-Credential fields：
+每个顶层属性都是一个凭据 id。将 `providers.json` 中的 `provider.<id>.credential`
+设置为对应的 id，例如 `"credential": "deepseek"`。
 
-| Field | Type | Meaning |
+| 条目字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `version` | integer | Credential file schema version。当前值为 `1`。 |
-| `credentials.<id>.kind` | `api_key` | Credential kind。 |
-| `credentials.<id>.value` | string | Secret value。 |
+| `type` | `api_key` 或 `oauth` | 必填，凭据类型。 |
+| `key` | 字符串 | `api_key` 必须提供非空密钥。 |
+| `access` | 字符串 | `oauth` 必须提供非空访问令牌。 |
+| `refresh` | 字符串 | 可选，OAuth 刷新令牌。 |
+| `expires` | 整数 | 可选，OAuth 到期时间戳。 |
+| `accountId` | 字符串 | 可选，OAuth 账号 id。 |
+| `enterpriseUrl` | 字符串 | 可选，OAuth 企业 URL。 |
 
-不要提交 `auth.json`。
+如果文件仍使用旧格式，请在启动 Devo 前手动转换。把 `credentials` 中的条目移到顶层，
+删除 `version`，将 `kind` 改为 `type`；对于 API key，将 `value` 改为 `key`。
+对于 OAuth，将 `expires_at`、`account_id`、`enterprise_url` 分别改为 `expires`、
+`accountId`、`enterpriseUrl`。如果更改了凭据 id，请同步更新 `credential` 引用。
+Devo 不会自动迁移旧格式的 `auth.json`。
+
+不要把 `apiKey` 或 `api_key` 写进 `providers.json`。不要输出、分享或提交含有真实密钥的 `auth.json`。
 
 ## Update Checks
 

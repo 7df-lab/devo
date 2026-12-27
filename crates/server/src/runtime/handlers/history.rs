@@ -1,11 +1,8 @@
 //! Handlers for the paged history read methods of the new Native API:
 //! `session/turns/list` and `session/items/list` (01 §4.2, 07).
 //!
-//! The in-memory runtime model does not retain turn records or item
-//! envelopes, so both methods read the session's rollout file through
-//! `devo_core::read_canonical_history` (dual-format, fail-closed). That also
-//! makes cold sessions work without a resume: resolving the rollout path is
-//! enough.
+//! The index points to active JSONL records. A miss uses the same
+//! canonical history selector and cursor semantics for cold sessions.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +35,20 @@ impl ServerRuntime {
                 );
             }
         };
+        let store = self.rollout_store();
+        let paging = params.page.clone();
+        if let Ok(Some(path)) = self.resolve_rollout_path(&params.session_id).await
+            && let Ok(Some(page)) = tokio::task::spawn_blocking(move || {
+                store.projected_turns(&path, params.session_id, &paging)
+            })
+            .await
+        {
+            return serde_json::to_value(SuccessResponse {
+                id: request_id,
+                result: page,
+            })
+            .expect("serialize indexed history page");
+        }
         let history = match self
             .load_canonical_history(&request_id, params.session_id)
             .await
@@ -88,6 +99,20 @@ impl ServerRuntime {
                 );
             }
         };
+        let store = self.rollout_store();
+        let paging = params.page.clone();
+        if let Ok(Some(path)) = self.resolve_rollout_path(&params.session_id).await
+            && let Ok(Some(page)) = tokio::task::spawn_blocking(move || {
+                store.projected_items(&path, params.session_id, params.turn_id, &paging)
+            })
+            .await
+        {
+            return serde_json::to_value(SuccessResponse {
+                id: request_id,
+                result: page,
+            })
+            .expect("serialize indexed history page");
+        }
         let history = match self
             .load_canonical_history(&request_id, params.session_id)
             .await
@@ -187,7 +212,7 @@ impl ServerRuntime {
     }
 }
 
-/// Slices `items` (ascending by position) into one page.
+/// Slices `items` in journal order. A late revision may reuse a position.
 ///
 /// A missing cursor starts forward pagination; a decimal cursor continues
 /// after that position. `tail` starts at the newest page and `before:<position>`
@@ -199,57 +224,54 @@ fn paginate<T: Clone>(
     params: &PageParams,
     position: impl Fn(&T) -> u64,
 ) -> Result<Page<T>, String> {
-    // Native clients can open the recent tail without downloading the full
-    // transcript. Older pages retain chronological order within each page.
-    if params.cursor.as_deref() == Some("tail")
-        || params
-            .cursor
-            .as_deref()
-            .is_some_and(|cursor| cursor.starts_with("before:"))
-    {
-        let before = match params.cursor.as_deref() {
-            Some("tail") => None,
-            Some(cursor) => Some(
-                cursor["before:".len()..]
-                    .parse::<u64>()
-                    .map_err(|_| "malformed cursor".to_string())?,
-            ),
-            None => unreachable!("tail pagination requires a cursor"),
-        };
-        let limit = params
-            .limit
-            .unwrap_or(DEFAULT_PAGE_LIMIT)
-            .clamp(1, MAX_PAGE_LIMIT) as usize;
-        let end = before.map_or(items.len(), |before| {
-            items.partition_point(|item| position(item) < before)
-        });
-        let start = end.saturating_sub(limit);
-        let data = items[start..end].to_vec();
-        let next_cursor = (start > 0).then(|| format!("before:{}", position(&items[start])));
-        return Ok(Page { data, next_cursor });
-    }
-    let after = match &params.cursor {
-        Some(cursor) => cursor
-            .parse::<u64>()
-            .map_err(|_| "malformed cursor".to_string())?,
-        None => 0,
-    };
+    use crate::persistence::HistoryCursor;
+    let cursor = HistoryCursor::parse(params.cursor.as_deref())?;
     let limit = params
         .limit
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .clamp(1, MAX_PAGE_LIMIT) as usize;
-    let data: Vec<T> = items
-        .iter()
-        .filter(|item| position(item) > after)
-        .take(limit)
-        .cloned()
-        .collect();
-    let last_position = data.last().map(&position).unwrap_or(after);
-    let next_cursor = items
-        .iter()
-        .any(|item| position(item) > last_position)
-        .then(|| last_position.to_string());
-    Ok(Page { data, next_cursor })
+    let boundary = |seq, rank: u64| {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| position(item) == seq)
+            .nth(usize::try_from(rank).unwrap_or(usize::MAX))
+            .map(|(index, _)| index)
+    };
+    let (start, end) = match cursor {
+        HistoryCursor::First => (0, limit.min(items.len())),
+        HistoryCursor::Tail => (items.len().saturating_sub(limit), items.len()),
+        HistoryCursor::Before(seq, rank) => {
+            let end = boundary(seq, rank)
+                .unwrap_or_else(|| items.partition_point(|item| position(item) < seq));
+            (end.saturating_sub(limit), end)
+        }
+        HistoryCursor::After(seq, rank) => {
+            let start = boundary(seq, rank).map_or_else(
+                || items.partition_point(|item| position(item) <= seq),
+                |i| i + 1,
+            );
+            (start, (start + limit).min(items.len()))
+        }
+    };
+    let more = if cursor.reverse() {
+        start > 0
+    } else {
+        end < items.len()
+    };
+    let next_cursor = more.then(|| {
+        let index = if cursor.reverse() { start } else { end - 1 };
+        let seq = position(&items[index]);
+        let rank = items[..index]
+            .iter()
+            .filter(|item| position(item) == seq)
+            .count();
+        cursor.next(seq, rank as u64)
+    });
+    Ok(Page {
+        data: items[start..end].to_vec(),
+        next_cursor,
+    })
 }
 
 #[cfg(test)]
@@ -282,6 +304,29 @@ mod tests {
                 next_cursor: None,
             }
         );
+    }
+
+    #[test]
+    fn pagination_preserves_late_events_and_reused_positions() {
+        let items = [1u64, 2, 4, 3, 2, 5];
+        for (start, expected) in [
+            (None, [Some("2"), Some("3"), None]),
+            (Some("tail"), [Some("before:2:1"), Some("before:4"), None]),
+        ] {
+            let mut cursor = start;
+            let mut actual = Vec::new();
+            for next in expected {
+                let page = paginate(&items, &params(cursor, Some(2)), |item| *item).expect("page");
+                assert_eq!(page.next_cursor.as_deref(), next);
+                if start.is_some() {
+                    actual.splice(0..0, page.data);
+                } else {
+                    actual.extend(page.data);
+                }
+                cursor = next;
+            }
+            assert_eq!(actual, items);
+        }
     }
 
     #[test]

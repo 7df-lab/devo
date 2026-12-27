@@ -331,6 +331,9 @@ impl ServerRuntimeDependencies {
 
 /// Mutable per-session runtime state owned by the server.
 pub(crate) struct RuntimeSession {
+    /// Durable leaf folded at restore. New seeds can still read their fork tip.
+    pub(crate) deferred_history: bool,
+    pub(crate) restored_leaf: Option<(Option<devo_protocol::native::ids::ItemId>, u64)>,
     /// Workspace-scoped runtime dependencies resolved when this session was created.
     pub(crate) runtime_context: Arc<SessionRuntimeContext>,
     /// Absolute rollout JSONL path for durable sessions (`None` when ephemeral).

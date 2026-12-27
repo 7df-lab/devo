@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+use super::host_message::HostMessageDelivery;
 use super::ids::ItemId;
 use super::ids::QueueItemId;
 use super::ids::SessionId;
@@ -50,6 +51,11 @@ pub struct TurnSteerParams {
     /// Precondition guard against steering the wrong turn.
     pub expected_turn_id: TurnId,
     pub input: Vec<UserInput>,
+    /// Opt in to an editable `/compact` or `/refine` command. Commands wait
+    /// for the idle FIFO head even when submitted as steering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_command: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_user_message_id: Option<String>,
     pub idempotency_key: String,
@@ -182,6 +188,11 @@ pub struct SessionQueueRetryResult {}
 pub struct SessionQueuePushParams {
     pub session_id: SessionId,
     pub input: Vec<UserInput>,
+    /// Opt in to an editable `/compact` or `/refine` command. Commands wait
+    /// for the idle FIFO head even when submitted as steering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_command: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_user_message_id: Option<String>,
     pub idempotency_key: String,
@@ -220,17 +231,22 @@ pub struct SessionQueueListResult {
     pub entries: Vec<QueueEntry>,
 }
 
-/// Queue entries are pre-items and freely editable; `input` is replaced
-/// wholesale, `queueItemId` is stable.
+/// Patch a queued entry without changing its identity or FIFO position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueueUpdateParams {
     pub session_id: SessionId,
     pub queue_item_id: QueueItemId,
+    /// If present, replaces the input wholesale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<UserInput>>,
+    /// If present, must match the entry's current position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<u32>,
+    /// Change how a queued human message is delivered when it reaches the head.
+    /// This does not promote it or bypass any earlier entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<HostMessageDelivery>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

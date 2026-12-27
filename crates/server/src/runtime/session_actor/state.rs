@@ -72,6 +72,7 @@ impl SessionStreamState {
 /// Durable location is [`Self::rollout_path`]; live metadata is Native
 /// [`RuntimeSessionSummary`]. Legacy `SessionRecord` is not actor-owned.
 pub(crate) struct SessionActorState {
+    pub(crate) deferred_history: bool,
     pub(crate) runtime_context: Arc<SessionRuntimeContext>,
     /// Absolute rollout JSONL path for durable sessions (`None` when ephemeral).
     pub(crate) rollout_path: Option<PathBuf>,
@@ -188,6 +189,7 @@ impl SessionActorState {
             })
             .into_inner();
         let mut state = Self {
+            deferred_history: session.deferred_history,
             runtime_context: session.runtime_context,
             rollout_path: session.rollout_path,
             // Cross-process lock is taken by the loader (session_cache), not
@@ -223,7 +225,10 @@ impl SessionActorState {
             transcript_leaf_id: None,
             leaf_epoch: 0,
         };
-        if let Some(path) = state.rollout_path.as_ref()
+        if let Some((leaf_id, leaf_epoch)) = session.restored_leaf {
+            state.transcript_leaf_id = leaf_id;
+            state.leaf_epoch = leaf_epoch;
+        } else if let Some(path) = state.rollout_path.as_ref()
             && let Ok((leaf_id, leaf_epoch)) =
                 devo_core::read_rollout_session_leaf_for_session(path, &state.summary.session_id())
         {
@@ -239,6 +244,11 @@ impl SessionActorState {
         stream: &SessionStreamState,
     ) -> RuntimeSession {
         RuntimeSession {
+            deferred_history: false,
+            // A live export can be followed by new journal writes before
+            // replace_state (e.g. manual compaction advances the leaf).
+            // Only a fresh durable replay carries an authoritative tip.
+            restored_leaf: None,
             runtime_context: Arc::clone(&self.runtime_context),
             rollout_path: self.rollout_path.clone(),
             summary: self.summary.clone(),

@@ -52,6 +52,11 @@ export async function bundleRuntime(target: string, output: string, rg: string, 
     copyFileSync(join(nodeRoot, platform === "win32" ? "node.exe" : "bin/node"), nodePath);
     copyFileSync(join(nodeRoot, "LICENSE"), join(output, "runtime/node/LICENSE"));
     if (platform !== "win32") chmodSync(nodePath, 0o755);
+    const npmRoot = join(nodeRoot, platform === "win32" ? "node_modules/npm" : "lib/node_modules/npm");
+    cpSync(npmRoot, join(output, "runtime/npm"), { recursive: true });
+    copyFileSync(join(repo, "scripts/runtime/node-global-bootstrap.mjs"), join(output, "runtime/node-global-bootstrap.mjs"));
+    copyFileSync(join(repo, "scripts/runtime/node-global-loader.mjs"), join(output, "runtime/node-global-loader.mjs"));
+    copyFileSync(join(repo, "scripts/runtime/merge-packages.mjs"), join(output, "runtime/merge-packages.mjs"));
     const pythonArchive = await download(source.python, cache);
     run(tar, ["-xf", pythonArchive, "-C", join(output, "runtime")]);
     const site = join(output, "runtime/python-site");
@@ -73,9 +78,12 @@ export async function bundleRuntime(target: string, output: string, rg: string, 
     for (const name of ["README.md", "LICENSE", "install.sh", "install.ps1"]) copyFileSync(join(repo, name), join(output, name));
     const version = JSON.parse(readFileSync(join(repo, "apps/tui/package.json"), "utf8")).version;
     writeFileSync(join(output, "runtime/manifest.json"), JSON.stringify({
-      schema: 1, version, target, runtimeTarget, node: sources.nodeVersion, python: sources.pythonVersion,
+      schema: 1, version, target, runtimeTarget, externalRuntimePaths: true, packageSupport: true,
+      node: sources.nodeVersion, npm: JSON.parse(readFileSync(join(npmRoot, "package.json"), "utf8")).version, python: sources.pythonVersion,
       sources: source, pythonRequirementsSha256: createHash("sha256").update(readFileSync(join(repo, "scripts/runtime/requirements.lock"))).digest("hex"),
     }, null, 2) + "\n");
+    writeFileSync(join(output, "runtime/packages.json"), JSON.stringify({ schema: 1, python: [], node: [] }, null, 2) + "\n");
+    writeFileSync(join(output, "runtime/packages-runtime.json"), JSON.stringify({ schema: 1, node: null, nodeAbi: null, python: null }, null, 2) + "\n");
     console.log(`Complete Devo ${version} bundle: ${output}`);
   } finally {
     rmSync(work, { recursive: true, force: true });

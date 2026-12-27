@@ -43,6 +43,8 @@ export class CustomEditor extends Editor {
 	public onAgentsBack?: () => boolean;
 	/** When set, the returned line is rendered inside the top of the editor box. */
 	public getHeaderLine?: () => string | undefined;
+	/** Intercept the submit key before it clears the editor. Returns true if handled. */
+	public onBeforeSubmit?: () => boolean;
 	/** Row budget for a borderless composer, including its optional header. */
 	public getCompactRows?: () => number | undefined;
 	/** Handler for extension-registered shortcuts. Returns true if handled. */
@@ -159,7 +161,7 @@ export class CustomEditor extends Editor {
 		this.displayedSuggestion = undefined;
 		const suggestion = this.focused && !this.isShowingAutocomplete() && !this.isHistoryNavigationActive()
 			? this.followUp?.text : undefined;
-		if ((this.placeholder || suggestion) && this.getText().length === 0 && lines.length >= 2) {
+		if (headerLine === undefined && (this.placeholder || suggestion) && this.getText().length === 0 && lines.length >= 2) {
 			lines = [lines[0]!, this.renderPlaceholderLine(width, suggestion), ...lines.slice(2)];
 		}
 		if (compactRows !== undefined) {
@@ -274,6 +276,8 @@ export class CustomEditor extends Editor {
 			this.insertTextAtCursor(suggestion);
 			return;
 		}
+
+		if (this.keybindings.matches(data, "tui.input.submit") && this.onBeforeSubmit?.()) return;
 
 		// Pass to parent for editor handling
 		super.handleInput(data);

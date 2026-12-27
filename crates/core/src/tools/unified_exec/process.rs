@@ -497,6 +497,21 @@ fn unified_exec_env(
     if cfg!(windows) {
         env.insert("PYTHONUTF8".to_string(), "1".to_string());
     }
+    if let Some(bundle) = devo_util_paths::runtime::RuntimeBundle::current() {
+        env.retain(|key, _| {
+            !matches!(
+                key.to_ascii_uppercase().as_str(),
+                "NODE_OPTIONS" | "NODE_PATH"
+            )
+        });
+        for (key, value) in bundle.node_environment_overrides(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("NODE_PATH").as_deref(),
+            std::env::var_os("NODE_OPTIONS").as_deref(),
+        ) {
+            env.insert(key, value);
+        }
+    }
     #[cfg(unix)]
     for (key, value) in
         devo_sandbox::proxy_env_for_sandbox_profile(sandbox_profile, sandbox_workspace)

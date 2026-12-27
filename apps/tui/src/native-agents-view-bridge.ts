@@ -288,36 +288,28 @@ export async function fetchAgentRosterSummaries(
   const roots = await listNativeSessionsPaged(client, { cwd: options.cwd });
   const byId = new Map<string, AgentsViewSessionSummary>();
   const childIdsByParent = new Map<string, string[]>();
-  const pending: Array<{
+  const sessions = new Map<string, {
     session: Record<string, unknown>;
     parentSessionId?: string;
     rlmChildId?: string;
-  }> = roots.map((session) => ({ session }));
+  }>();
+  for (const session of roots) {
+    const id = String(session.id ?? "");
+    if (id && !sessions.has(id)) sessions.set(id, { session });
+  }
 
-  const seen = new Set<string>();
-  while (pending.length > 0) {
-    const next = pending.shift()!;
-    const id = String(next.session.id ?? "");
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-
+  // session/list includes children. Map iteration also visits newly discovered
+  // agents outside the list filter, without reading listed sessions again.
+  for (const [id, next] of sessions) {
     const children = await listAgentChildren(client, id);
     const childIds = children.map((c) => c.agentSessionId);
     childIdsByParent.set(id, childIds);
 
-    byId.set(
-      id,
-      mapNativeSessionToSummary(next.session, {
-        fallbackCwd: options.cwd,
-        parentSessionId: next.parentSessionId ?? parentSessionIdFromNative(next.session),
-        rlmChildId: next.rlmChildId,
-        hasRunningRlmChildren: childIds.length > 0,
-      }),
-    );
-
     for (const child of children) {
-      if (seen.has(child.agentSessionId)) continue;
+      const listed = sessions.get(child.agentSessionId);
+      if (listed?.rlmChildId) continue;
       const childSession =
+        listed?.session ??
         (await readSession(client, child.agentSessionId)) ??
         ({
           id: child.agentSessionId,
@@ -331,13 +323,24 @@ export async function fetchAgentRosterSummaries(
           queuedCount: 0,
           flags: [],
         } as Record<string, unknown>);
-      pending.push({
+      sessions.set(child.agentSessionId, {
         session: childSession,
         parentSessionId: child.parentSessionId ?? id,
         // Prefer Native SubAgent item id so agent/cancel can address the child.
         rlmChildId: child.itemId ?? child.role ?? child.agentSessionId,
       });
     }
+  }
+
+  for (const [id, next] of sessions) {
+    byId.set(
+      id,
+      mapNativeSessionToSummary(next.session, {
+        fallbackCwd: options.cwd,
+        parentSessionId: next.parentSessionId ?? parentSessionIdFromNative(next.session),
+        rlmChildId: next.rlmChildId,
+      }),
+    );
   }
 
   // Recompute hasRunningRlmChildren from mapped child activity.

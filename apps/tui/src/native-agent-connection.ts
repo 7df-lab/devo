@@ -1,3 +1,4 @@
+import { readHistoryWindow, transcriptTurnStates } from "./native-history-window.js";
 import { applyInterruptedTurnsToAgentMessages } from "./native-to-pi/interrupted-history.js";
 import { requireSessionWorkspace, type WorkspaceTrust } from "./workspace-trust.js";
 import { textHydrationState } from "./native-to-pi/stream-hydration-state.js";
@@ -33,6 +34,7 @@ import type {
   AgentConnectionNewSessionOptions,
   AgentConnectionPromptOptions,
   AgentConnectionQueueState,
+  AgentConnectionQueuedMessageMutation,
   AgentConnectionResourceSnapshot,
   AgentConnectionSnapshot,
   AgentConnectionState,
@@ -51,7 +53,7 @@ import type {
 } from "@earendil-works/pi-coding-agent/agent-connection";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ContextTreeNode } from "../lib/coding-agent/src/core/context-tree.js";
-import { PERMISSIONS_COMMAND_ENABLED } from "@earendil-works/pi-coding-agent/slash-commands";
+import { parseSlashCommand, PERMISSIONS_COMMAND_ENABLED } from "@earendil-works/pi-coding-agent/slash-commands";
 import type { BashResult } from "../lib/coding-agent/src/core/bash-executor.js";
 import { measureAsync } from "@earendil-works/pi-coding-agent/timings";
 import { StdioJsonRpc, type JsonRpcId } from "./stdio-jsonrpc.js";
@@ -88,7 +90,7 @@ import {
   parsePermissionsSlash,
   parseQueueWireEntries,
   parseTracesSlash,
-  queuePreviewText,
+  projectOrderedQueue,
   queueEditableText,
   queueSelectionText,
   queueWireRevision,
@@ -226,6 +228,13 @@ function emptyContextUsage() {
   return undefined;
 }
 
+function isQueueableSessionCommand(message: string): boolean {
+  const text = message.trim();
+  if (/[\r\n\u2028\u2029]/u.test(text)) return false;
+  const name = parseSlashCommand(text)?.name.toLowerCase();
+  return name === "compact" || name === "refine";
+}
+
 type ConnectOptions = {
   workspaceTrust?: WorkspaceTrust;
   writeLine: (line: string) => void;
@@ -238,7 +247,6 @@ type ConnectOptions = {
 export class NativeAgentConnection implements AgentConnection {
   readonly rpc: StdioJsonRpc;
   readonly serverManagedSettings = true;
-  private readonly modelScopes = new Map<string, AgentConnectionState["scopedModels"]>();
   private readonly sessionTreeLabels = new Map<string, Map<string, string | undefined>>();
   private cwd: string;
   private readonly workspaceTrust?: WorkspaceTrust;
@@ -246,6 +254,8 @@ export class NativeAgentConnection implements AgentConnection {
   private listeners = new Set<AgentConnectionEventListener>();
   private beforeInvalidate = new Set<AgentConnectionBeforeSessionInvalidateListener>();
   private sessionId: string | null = null;
+  private rootSessionId: string | undefined;
+  private readonly agentNicknames = new Map<string, string>();
   private sessionTransitionGeneration = 0;
   private activeSessionId: string | undefined;
   private expectedTurnId: string | null = null;
@@ -257,9 +267,13 @@ export class NativeAgentConnection implements AgentConnection {
   private messages: unknown[] = [];
   private historySnapshotItems = new WeakMap<unknown[], unknown[]>();
   private historySnapshotTurns = new WeakMap<unknown[], unknown[]>();
+  // A fallback can be rendered now, but the next snapshot should retry it.
+  private readonly incompleteHistoryReads = new WeakSet<unknown[]>();
   private sessionHistoryRevision = 0;
   private transcriptNavigationGeneration = 0;
-  private pendingInitialMessages?: { sessionId: string; revision: number; promise: Promise<never[]> };
+  private pendingInitialMessages?: { sessionId: string; revision: number; mode: "paged" | "deferred"; promise: Promise<never[]> };
+  private readonly olderHistory = new WeakMap<unknown[], NonNullable<AgentConnectionSnapshot["loadOlderHistory"]>>();
+  private recoveredText: Array<Record<string, unknown>> = [];
   private streamState: StreamState = createStreamState();
   private readonly providerLogout = new ProviderLogoutState();
   private selectedModel: AgentConnectionModel | undefined;
@@ -340,8 +354,6 @@ export class NativeAgentConnection implements AgentConnection {
   private trafficLog: NativeTrafficLog | undefined;
   private idleWaiters = new Set<() => void>();
   private rosterListeners = new Set<() => void>();
-  /** Optimistic Esc/Ctrl+C already painted abort chrome; skip duplicate on turn/completed. */
-  private localAbortChromePending = false;
   /** True when this turn emitted a file-mutating tool (edit / FileChange). */
   private turnSawFileMutation = false;
 
@@ -516,12 +528,20 @@ export class NativeAgentConnection implements AgentConnection {
       // Historical turn/started without a live registry owner must not
       // resurrect Waiting; busy is seeded from the subscription snapshot.
       if (this.subscriptionReplayDepth === 0) {
+        const turn = p.turn as { id?: string; startedAt?: string } | undefined;
+        // A turn/start response can supply the ID before the corresponding
+        // notification. Don't reopen a turn that Esc has already closed.
+        if (method === "turn/started" && turn?.id && turn.id === this.streamState.abortedTurnId) {
+          this.isStreaming = false;
+          this.resolveIdleWaiters();
+          this.fanoutWatchedSession(method, params);
+          return;
+        }
+        this.streamState.abortedTurnId = undefined;
         this.setTurnRecovery(undefined);
         this.isStreaming = true;
         this.retryAttempt = 0;
-        this.localAbortChromePending = false;
         this.turnSawFileMutation = false;
-        const turn = p.turn as { id?: string; startedAt?: string } | undefined;
         if (turn?.id) {
           this.expectedTurnId = String(turn.id);
           const startedAt = typeof turn.startedAt === "string" ? Date.parse(turn.startedAt) : NaN;
@@ -583,6 +603,7 @@ export class NativeAgentConnection implements AgentConnection {
       // Skip Active promotion during subscription replay (abandoned InProgress).
       if (
         this.subscriptionReplayDepth === 0 &&
+        (!p.activeTurnId || p.activeTurnId !== this.streamState.abortedTurnId) &&
         (String(p.status ?? "").toLowerCase() === "active" || Boolean(p.activeTurnId))
       ) {
         this.isStreaming = true;
@@ -615,18 +636,12 @@ export class NativeAgentConnection implements AgentConnection {
       this.notifyRoster();
     }
 
-    const turnCompletedInterrupted =
-      method === "turn/completed" &&
-      String(((p.turn ?? p) as { status?: string }).status ?? "").toLowerCase() === "interrupted";
-    const turnStatusInterrupted =
-      method === "turn/statusChanged" && String(p.status ?? "").toLowerCase() === "interrupted";
-    const skipDuplicateAbortChrome =
-      this.localAbortChromePending && (turnCompletedInterrupted || turnStatusInterrupted);
-    // StatusChanged can precede completion; retain suppression until the
-    // terminal event. Even a successful completion must retire a raced abort.
-    if (method === "turn/completed") {
-      this.localAbortChromePending = false;
-    }
+    // Esc, statusChanged and completed can all report the same interruption.
+    // Match the turn so a later server-only cancellation remains visible.
+    const interrupted = isTerminalNotification && String(terminalTurn.status).toLowerCase() === "interrupted";
+    const skipDuplicateAbortChrome = interrupted && terminalId != null && this.streamState.abortedTurnId === terminalId;
+    if (interrupted && terminalId) this.streamState.abortedTurnId = terminalId;
+    else if (method === "turn/completed") this.streamState.abortedTurnId = undefined;
 
     // A decided approval item means the permission request was answered —
     // possibly from ANOTHER client. Open dialogs for the same approval must
@@ -687,11 +702,7 @@ export class NativeAgentConnection implements AgentConnection {
       if (ev.type === "workspace_changes_updated") {
         // Ignore workspace wake-ups during local abort, or when this turn has
         // not mutated files (ghost-baseline noise floods dirty checkouts).
-        if (
-          !this.localAbortChromePending &&
-          !skipDuplicateAbortChrome &&
-          this.turnSawFileMutation
-        ) {
+        if (!this.streamState.abortedTurnId && this.turnSawFileMutation) {
           void this.refreshWorkspaceFileChangesRecap(ev as {
             turnId?: unknown;
             scope?: unknown;
@@ -1015,6 +1026,9 @@ export class NativeAgentConnection implements AgentConnection {
       followUpMode: this.followUpMode,
       sessionId: this.sessionId ?? "",
       sessionName: this.sessionName,
+      agentLabel: this.sessionId === this.rootSessionId
+        ? "main"
+        : this.agentNicknames.get(this.sessionId ?? ""),
       sessionFile: this.sessionRolloutPath(),
       leafId: null,
       autoCompactionEnabled: this.autoCompactionEnabled,
@@ -1027,10 +1041,6 @@ export class NativeAgentConnection implements AgentConnection {
       },
       compactionCount: 0,
       goal: this.goal as never,
-      scopedModelsOverridden: this.modelScopes.has(this.sessionId ?? ""),
-      scopedModels: (this.modelScopes.get(this.sessionId ?? "") ?? []).filter(
-        ({ model }) => !this.providerLogout.unavailable(model.provider),
-      ),
       activeToolNames: ["ipython"],
       contextUsage: this.contextUsage as never,
       cumulativeUsage: this.cumulativeUsage,
@@ -1068,6 +1078,7 @@ export class NativeAgentConnection implements AgentConnection {
   private async createSubscription(
     options: {
       supplementalRefreshMode?: "blocking" | "deferred";
+      replay?: "snapshotOnly";
       transitionGeneration?: number;
     } = {},
   ): Promise<void> {
@@ -1092,9 +1103,11 @@ export class NativeAgentConnection implements AgentConnection {
     const result = (await this.rpc.request("subscription/create", {
       selectors: [{ kind: "session", sessionId }],
       includeSnapshot: true,
+      ...(options.replay ? { replay: options.replay } : {}),
       after,
     })) as {
       subscriptionId?: string;
+      recoverySnapshots?: Array<{ item: Record<string, unknown> }>;
       snapshots?: Array<Record<string, unknown>>;
       replay?: Array<Record<string, unknown>>;
       cursors?: Array<{ streamId: string; seq: number }>;
@@ -1151,6 +1164,12 @@ export class NativeAgentConnection implements AgentConnection {
       this.subscriptionReplayDepth -= 1;
     }
 
+    // Snapshot-only subscriptions carry transient text separately from durable
+    // history. Keep it as the birth prefix for live deltas arriving during paging.
+    this.recoveredText = snapshotHasActiveTurn
+      ? runningAssistantItems((result.recoverySnapshots ?? []).map(snapshot => snapshot.item))
+        .filter(item => item.sessionId === sessionId && item.turnId === this.expectedTurnId)
+      : [];
     if (!snapshotHasActiveTurn) {
       this.isStreaming = false;
       this.expectedTurnId = null;
@@ -1300,7 +1319,8 @@ export class NativeAgentConnection implements AgentConnection {
     let messagesPromise: Promise<never[]>;
     if (sessionId && pending?.sessionId === sessionId) {
       messagesPromise = pending.promise.then((messages) => {
-        if (pending.revision === this.sessionHistoryRevision && pending.sessionId === this.sessionId) {
+        if (pending.revision === this.sessionHistoryRevision && pending.sessionId === this.sessionId
+          && !this.incompleteHistoryReads.has(messages)) {
           return messages;
         }
         const currentPending = this.pendingInitialMessages;
@@ -1309,10 +1329,7 @@ export class NativeAgentConnection implements AgentConnection {
         }
         const currentSessionId = this.sessionId;
         if (!currentSessionId) return [];
-        const revision = this.sessionHistoryRevision;
-        const promise = this.getMessages();
-        this.pendingInitialMessages = { sessionId: currentSessionId, revision, promise };
-        return promise;
+        return this.startInitialHistory(currentSessionId, pending.mode);
       });
     } else {
       messagesPromise = this.getMessages();
@@ -1326,7 +1343,18 @@ export class NativeAgentConnection implements AgentConnection {
     if (this.sessionId !== sessionId || this.sessionTransitionGeneration !== transitionGeneration || this.transcriptNavigationGeneration !== navigationGeneration) return this.getInitialSnapshot();
     void this.seedWorkspaceFileChangesRecap();
     const items = this.historySnapshotItems.get(messages) ?? [];
-    const running = runningAssistantItems(items);
+    const turns = this.historySnapshotTurns.get(messages) ?? [];
+    const persistedRunning = runningAssistantItems(items);
+    const completed = textHydrationState(this.streamState).completed;
+    const recovered = this.recoveredText.filter(item => this.isStreaming && item.turnId === this.expectedTurnId
+      && !completed.has(String(item.id))
+      && !items.some(raw => {
+        const row = raw as { id?: string; state?: string };
+        return row?.id === item.id && row.state !== "running" && row.state !== "waiting";
+      }));
+    const running = recovered.length
+      ? runningAssistantItems(normalizeHistoryItems([...persistedRunning, ...recovered]))
+      : persistedRunning;
     const streamingPrefixes = hydrateRunningText(this.streamState, running);
     const runningIds = running.map(item => String(item.id));
     const runningMessages = nativeItemsToAgentMessages(running);
@@ -1334,14 +1362,17 @@ export class NativeAgentConnection implements AgentConnection {
       ...runningMessages[runningMessages.length - 1],
       content: runningMessages.flatMap(message => Array.isArray(message.content) ? message.content : []),
     } : undefined;
-    const transcript = running.length
-      ? applyFailedTurnsToAgentMessages(applyInterruptedTurnsToAgentMessages(nativeItemsToAgentMessages(items.filter(item => !running.includes(item as Record<string, unknown>))), this.historySnapshotTurns.get(messages) ?? []), this.historySnapshotTurns.get(messages) ?? [])
+    const transcript = persistedRunning.length
+      ? applyFailedTurnsToAgentMessages(applyInterruptedTurnsToAgentMessages(
+        nativeItemsToAgentMessages(items.filter(item => !persistedRunning.includes(item as Record<string, unknown>))),
+        turns,
+      ), turns)
       : messages;
     // Message boundaries are not turn boundaries: one running turn can already
     // contain completed reasoning/assistant messages or a later steering input.
     // Recover its clock from the exact active turn, never from the latest message.
     const activeTurn = this.isStreaming && this.expectedTurnId
-      ? (this.historySnapshotTurns.get(messages) ?? []).find(raw => {
+      ? turns.find(raw => {
           const turn = raw as { id?: string; sessionId?: string; status?: string };
           return turn.id === this.expectedTurnId && turn.sessionId === sessionId &&
             ["inprogress", "waitingapproval"].includes(String(turn.status).toLowerCase());
@@ -1356,19 +1387,47 @@ export class NativeAgentConnection implements AgentConnection {
       children: children as never,
       replay: { status: "complete", toSequence: 0 },
       completedItemRevisions: completedItemRevisions(this.historySnapshotItems.get(messages) ?? []),
-      transcriptTurns: Object.fromEntries((this.historySnapshotTurns.get(messages) ?? []).flatMap(raw => {
-        const turn = raw as { id?: string; status?: string };
-        if (!turn.id) return [];
-        const terminal = ["completed", "failed", "interrupted", "cancelled"].includes(String(turn.status).toLowerCase());
-        return [[turn.id, terminal ? "terminal" as const : "started" as const]];
-      })),
+      transcriptTurns: transcriptTurnStates(turns),
+      loadOlderHistory: this.olderHistory.get(messages),
     };
   }
+
+  private startInitialHistory(sessionId: string, mode: "paged" | "deferred") {
+    const revision = this.sessionHistoryRevision;
+    const promise = mode === "paged" ? this.loadLatestHistory(sessionId) : this.getMessages();
+    this.pendingInitialMessages = { sessionId, revision, mode, promise };
+    return promise;
+  }
+
+  private async loadLatestHistory(sessionId: string): Promise<never[]> {
+    const revision = this.sessionHistoryRevision;
+    const navigation = this.transcriptNavigationGeneration;
+    const current = () => !this.disposed && this.sessionId === sessionId && navigation === this.transcriptNavigationGeneration
+      && this.pendingInitialMessages?.revision === revision;
+    try {
+      const page = await readHistoryWindow(this.rpc, sessionId, current);
+      const messages = applyFailedTurnsToAgentMessages(
+        applyInterruptedTurnsToAgentMessages(nativeItemsToAgentMessages(page.items), page.turns), page.turns,
+      );
+      this.historySnapshotItems.set(messages, page.items);
+      this.historySnapshotTurns.set(messages, page.turns);
+      if (!page.complete) this.incompleteHistoryReads.add(messages);
+      if (page.loadOlderHistory) this.olderHistory.set(messages, page.loadOlderHistory);
+      if (current() && revision === this.sessionHistoryRevision) this.messages = messages;
+      return messages as never[];
+    } catch {
+      const fallback = [...this.messages];
+      this.incompleteHistoryReads.add(fallback);
+      return fallback as never[];
+    }
+  }
+
   async getMessages(): Promise<never[]> {
     const sessionId = this.sessionId;
     if (!sessionId) return [...this.messages] as never[];
     const historyRevision = this.sessionHistoryRevision;
     let loadedMessages: unknown[] | undefined;
+    let complete = false;
     try {
       let items: unknown[] = [];
       let cursor: string | undefined;
@@ -1400,6 +1459,7 @@ export class NativeAgentConnection implements AgentConnection {
         } while (turnCursor);
         historyTurns = turns;
         messages = applyFailedTurnsToAgentMessages(applyInterruptedTurnsToAgentMessages(messages, turns), turns);
+        complete = true;
       } catch {
         // best-effort — items alone still restore chat text
       }
@@ -1415,6 +1475,7 @@ export class NativeAgentConnection implements AgentConnection {
     if (this.sessionId !== sessionId) return [...this.messages] as never[];
     const source = loadedMessages ?? this.messages;
     const result = [...source];
+    if (!complete) this.incompleteHistoryReads.add(result);
     const snapshotItems = this.historySnapshotItems.get(source);
     if (snapshotItems) this.historySnapshotItems.set(result, snapshotItems);
     const snapshotTurns = this.historySnapshotTurns.get(source);
@@ -1422,13 +1483,28 @@ export class NativeAgentConnection implements AgentConnection {
     return result as never[];
   }
 
+  private async listSubAgentItems(sessionId: string) {
+    const result = (await this.rpc.request("agent/list", { sessionId })) as { agents?: unknown[] };
+    const agents = Array.isArray(result?.agents) ? result.agents : [];
+    return agents.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const envelope = entry as Record<string, unknown>;
+      const item = (envelope.item ?? envelope) as Record<string, unknown>;
+      const type = String(item.type ?? "").toLowerCase();
+      if (type !== "subagent" && type !== "sub_agent") return [];
+      const agentSessionId = String(item.agentSessionId ?? item.agent_session_id ?? "");
+      const nickname = item.agentNickname ?? item.agent_nickname;
+      if (agentSessionId && typeof nickname === "string" && nickname.trim() && nickname !== agentSessionId) {
+        this.agentNicknames.set(agentSessionId, nickname);
+      }
+      return [{ envelope, item, agentSessionId }];
+    });
+  }
+
   async getRlmChildSnapshots() {
     if (!this.sessionId) return [];
     try {
-      const result = (await this.rpc.request("agent/list", {
-        sessionId: this.sessionId,
-      })) as { agents?: unknown[] };
-      const agents = Array.isArray(result?.agents) ? result.agents : [];
+      const agents = await this.listSubAgentItems(this.sessionId);
       const out: Array<{
         id: string;
         parentId?: string;
@@ -1438,13 +1514,7 @@ export class NativeAgentConnection implements AgentConnection {
         sessionDir: string;
         recap?: string;
       }> = [];
-      for (const entry of agents) {
-        if (!entry || typeof entry !== "object") continue;
-        const envelope = entry as Record<string, unknown>;
-        const item = (envelope.item ?? envelope) as Record<string, unknown>;
-        const type = String(item.type ?? "").toLowerCase();
-        if (type !== "subagent" && type !== "sub_agent") continue;
-        const agentSessionId = String(item.agentSessionId ?? item.agent_session_id ?? "");
+      for (const { envelope, item, agentSessionId } of agents) {
         const itemId = String(envelope.id ?? item.id ?? agentSessionId);
         if (!itemId && !agentSessionId) continue;
         // Native subAgent items carry the lifecycle in `state` (completed /
@@ -1568,8 +1638,8 @@ export class NativeAgentConnection implements AgentConnection {
     return { models, configuredProviders };
   }
 
-  async refreshModelCatalog(): Promise<AgentConnectionModelCatalog> {
-    await this.modelCatalogRefresh.refresh();
+  async refreshModelCatalog(options: { force?: boolean } = {}): Promise<AgentConnectionModelCatalog> {
+    await this.modelCatalogRefresh.refresh(options.force === true);
     const catalog = await this.loadModelCatalog({ discoverSignedIn: true });
     return this.modelCatalogRefresh.refreshFailed ? { ...catalog, refreshFailed: true } : catalog;
   }
@@ -1900,15 +1970,7 @@ export class NativeAgentConnection implements AgentConnection {
       this.queueRevision += 1;
       const entries = Array.isArray(result?.entries) ? result.entries : [];
       this.queueEntries = parseQueueWireEntries(entries);
-      let blocked = false;
-      const ordered = this.queueEntries.map((entry) => {
-        const delivery = entry.delivery ?? "followUp";
-        const text = queueSelectionText(entry);
-        const preview = queuePreviewText(entry);
-        const item = { id: entry.queueItemId, text, ...(text !== preview ? { preview } : {}), ...(queueEditableText(entry) === undefined ? { editable: false } : {}), delivery, blocked: blocked && delivery === "steer", ...(entry.recoveryRequired ? { recoveryRequired: true } : {}) };
-        blocked ||= delivery === "followUp" || entry.recoveryRequired === true;
-        return item;
-      });
+      const ordered = projectOrderedQueue(this.queueEntries);
       this.queue = {
         steering: ordered.filter((item) => item.delivery === "steer").map((item) => item.text),
         followUp: ordered.filter((item) => item.delivery === "followUp").map((item) => item.text),
@@ -1929,30 +1991,43 @@ export class NativeAgentConnection implements AgentConnection {
     lane: "steering" | "followUp",
     index: number,
     expectedText: string,
-    mutation: ({ type: "delete" } | { type: "move"; direction: -1 | 1 } | { type: "replace"; text: string; images?: unknown[]; lane: "steering" | "followUp" }) & { queueItemId?: string },
+    mutation: AgentConnectionQueuedMessageMutation,
   ) {
     // Both modes belong to the durable FIFO. Never mutate local previews.
     if (mutation.type === "move") return "rejected" as const;
     if (mutation.type === "replace" && mutation.lane !== lane) return "rejected" as const;
 
-    try {
-      await this.refreshQueueFromServer();
-    } catch {
-      return "unsupported" as const;
-    }
-    const delivery = lane === "steering" ? "steer" : "followUp";
-    const entry = this.queueEntries.filter((item) => (item.delivery ?? "followUp") === delivery)[index];
-    if (!entry || queueSelectionText(entry) !== expectedText || (mutation.queueItemId && mutation.queueItemId !== entry.queueItemId)) return "rejected" as const;
-    if (mutation.type !== "delete" && queueEditableText(entry) === undefined) return "rejected" as const;
     const sessionId = this.requireSessionId();
+    const generation = this.sessionTransitionGeneration;
+    if (!await this.refreshQueueFromServer(sessionId)) return "rejected" as const;
+    if (this.sessionId !== sessionId || generation !== this.sessionTransitionGeneration) return "rejected" as const;
+    const delivery = lane === "steering" ? "steer" : "followUp";
+    const entry = mutation.queueItemId
+      ? this.queueEntries.find((item) => item.queueItemId === mutation.queueItemId)
+      : this.queueEntries.filter((item) => (item.delivery ?? "followUp") === delivery)[index];
+    if (!entry || (entry.delivery ?? "followUp") !== delivery || queueSelectionText(entry) !== expectedText) return "rejected" as const;
+    if (entry.recoveryRequired) return "rejected" as const;
+    if (mutation.type === "replace" && queueEditableText(entry) === undefined) return "rejected" as const;
+    if (mutation.type === "delivery" && (!mutation.queueItemId || entry.deliveryLocked || entry.origin || !entry.input?.length)) return "rejected" as const;
     try {
       if (mutation.type === "delete") {
         await this.rpc.request("session/queue/remove", {
           sessionId,
           queueItemId: entry.queueItemId,
         });
-        await this.refreshQueueFromServer();
+        await this.refreshQueueFromServer(sessionId);
         return "applied" as const;
+      }
+      if (mutation.type === "delivery") {
+        const result = await this.rpc.request("session/queue/update", {
+          sessionId,
+          queueItemId: entry.queueItemId,
+          delivery: mutation.delivery,
+        }) as { entry?: { queueItemId?: unknown; delivery?: unknown } } | null;
+        await this.refreshQueueFromServer(sessionId);
+        // Older daemons can ignore the additional field and still report success.
+        return result?.entry?.queueItemId === entry.queueItemId && result.entry.delivery === mutation.delivery
+          ? "applied" as const : "unsupported" as const;
       }
       if (mutation.type === "replace") {
         await this.rpc.request("session/queue/update", {
@@ -1960,11 +2035,12 @@ export class NativeAgentConnection implements AgentConnection {
           queueItemId: entry.queueItemId,
           input: promptInput(mutation.text, mutation.images),
         });
-        await this.refreshQueueFromServer();
+        await this.refreshQueueFromServer(sessionId);
         return "applied" as const;
       }
       return "invalid" as const;
     } catch {
+      if (mutation.type === "delivery") await this.refreshQueueFromServer(sessionId);
       return "rejected" as const;
     }
   }
@@ -1976,6 +2052,7 @@ export class NativeAgentConnection implements AgentConnection {
     try {
       const result = (await this.rpc.request("session/queue/list", { sessionId })) as { entries?: unknown };
       for (const entry of parseQueueWireEntries(result?.entries)) {
+        if (entry.recoveryRequired) continue;
         try {
           await this.rpc.request("session/queue/remove", { sessionId, queueItemId: entry.queueItemId });
         } catch (error) {
@@ -2460,6 +2537,16 @@ export class NativeAgentConnection implements AgentConnection {
     if (PERMISSIONS_COMMAND_ENABLED && (await this.tryHandlePermissionsSlash(message))) return;
     if (await this.tryHandleCollaborationModeSlash(message)) return;
     if (await this.tryHandleTracesSlash(message)) return;
+    if ((options.streamingBehavior || options.queueIfBusy) && isQueueableSessionCommand(message)) {
+      // The Native FIFO decides when the command can safely run, even if a
+      // queued successor or recovery isn't reflected in the TUI yet.
+      if (options.streamingBehavior === "steer" && this.isStreaming && this.expectedTurnId) {
+        await this.steer(message);
+      } else {
+        await this.followUp(message);
+      }
+      return;
+    }
     if (await this.tryHandleSessionSlash(message)) return;
     if (await this.tryHandleTurnRecoverySlash(message)) return;
     if (this.turnRecovery && !this.isStreaming) {
@@ -2828,23 +2915,25 @@ export class NativeAgentConnection implements AgentConnection {
     return false;
   }
 
-  async steer(message: string, _images?: unknown[]): Promise<void> {
-    if (this.clearedModelSessions.has(this.sessionId ?? "") || (this.selectedModel && this.providerLogout.unavailable(this.selectedModel.provider))) {
+  async steer(message: string, images?: unknown[]): Promise<void> {
+    const sessionCommand = isQueueableSessionCommand(message);
+    if (!sessionCommand && (this.clearedModelSessions.has(this.sessionId ?? "") || (this.selectedModel && this.providerLogout.unavailable(this.selectedModel.provider)))) {
       throw new Error("No model selected. Sign in with /login or select a model with /model.");
     }
     // resumeIfIdle: no active turn → start one.
     // Busy path: Native turn/steer admits input into the shared FIFO.
     if (!this.isStreaming || !this.expectedTurnId) {
-      await this.startTurn(message, _images);
+      if (sessionCommand) await this.followUp(message);
+      else await this.startTurn(message, images);
       return;
     }
     const sessionId = this.requireSessionId();
     try {
-      const input = promptInput(message, _images);
       await this.rpc.request("turn/steer", {
         sessionId,
         expectedTurnId: this.expectedTurnId,
-        input,
+        input: sessionCommand ? promptInput(message.trim()) : promptInput(message, images),
+        ...(sessionCommand ? { sessionCommand } : {}),
         idempotencyKey: newIdempotencyKey("steer"),
       });
       // Acceptance is not consumption: keep blocked steering in the queue.
@@ -2859,22 +2948,24 @@ export class NativeAgentConnection implements AgentConnection {
         code === "ActiveTurnNotSteerable" ||
         /cannot steer a non-regular turn/i.test(String((error as Error)?.message ?? ""))
       ) {
-        await this.followUp(message, _images);
+        await this.followUp(message, images);
         return;
       }
       throw error;
     }
   }
 
-  async followUp(message: string, _images?: unknown[]): Promise<void> {
-    if (this.clearedModelSessions.has(this.sessionId ?? "") || (this.selectedModel && this.providerLogout.unavailable(this.selectedModel.provider))) {
+  async followUp(message: string, images?: unknown[]): Promise<void> {
+    const sessionCommand = isQueueableSessionCommand(message);
+    if (!sessionCommand && (this.clearedModelSessions.has(this.sessionId ?? "") || (this.selectedModel && this.providerLogout.unavailable(this.selectedModel.provider)))) {
       throw new Error("No model selected. Sign in with /login or select a model with /model.");
     }
     const sessionId = this.requireSessionId();
     try {
       await this.rpc.request("session/queue/push", {
         sessionId,
-        input: promptInput(message, _images),
+        input: sessionCommand ? promptInput(message.trim()) : promptInput(message, images),
+        ...(sessionCommand ? { sessionCommand } : {}),
         idempotencyKey: newIdempotencyKey("queue"),
       });
       await this.refreshQueueFromServer(sessionId);
@@ -2894,12 +2985,13 @@ export class NativeAgentConnection implements AgentConnection {
     // Clear Executing chrome immediately — session/interrupt waits up to 5s for
     // terminal turn status, which left Esc looking like a no-op mid-tool.
     // Esc still probes the server when local activity is stale, but an idle
-    // probe must not manufacture an aborted assistant message. Keep an earlier
-    // abort pending so repeated Esc cannot re-enable duplicate terminal chrome.
+    // probe must not manufacture an aborted assistant message. startTurn
+    // sets isStreaming before admission. Until we know the turn ID, leave
+    // the marker to the server so it follows the admitted user message.
     const hasLiveTurn = this.isStreaming || this.streamState.imAssistantStreamOpen ||
       this.streamState.tools.pendingCalls.size > 0 || this.streamState.tools.startedCalls.size > 0;
-    if (hasLiveTurn) {
-      this.localAbortChromePending = true;
+    if (hasLiveTurn && this.expectedTurnId && this.expectedTurnId !== this.streamState.abortedTurnId) {
+      this.streamState.abortedTurnId = this.expectedTurnId;
       for (const ev of abortUiSessionEvents(this.streamState)) {
         this.emitSessionEvent(ev);
       }
@@ -3078,31 +3170,22 @@ export class NativeAgentConnection implements AgentConnection {
 
   async cycleModel(direction: "forward" | "backward" = "forward") {
     const catalog = await this.getAvailableModels();
-    const scope = this.modelScopes.get(this.requireSessionId());
-    const models = scope?.length
-      ? scope.flatMap(({ model }) => catalog.filter(item => item.provider === model.provider && item.id === model.id))
-      : catalog;
-    if (models.length === 0) return undefined;
-    const currentIdx = models.findIndex(
+    if (catalog.length === 0) return undefined;
+    const currentIdx = catalog.findIndex(
       (m) => m.id === this.model?.id && m.provider === this.model?.provider,
     );
     const base = currentIdx >= 0 ? currentIdx : direction === "forward" ? -1 : 0;
     const nextIdx =
       direction === "backward"
-        ? (base - 1 + models.length) % models.length
-        : (base + 1) % models.length;
-    const next = models[nextIdx]!;
+        ? (base - 1 + catalog.length) % catalog.length
+        : (base + 1) % catalog.length;
+    const next = catalog[nextIdx]!;
     const model = await this.setModel(next.provider, next.id);
     return {
       model,
       thinkingLevel: this.thinkingLevel,
       serviceTier: "default" as const,
-      isScoped: Boolean(scope?.length),
     };
-  }
-
-  async setScopedModels(scope: AgentConnectionState["scopedModels"]): Promise<void> {
-    this.modelScopes.set(this.requireSessionId(), [...scope]);
   }
 
   async setThinkingLevel(level: ThinkingLevel): Promise<void> {
@@ -3402,6 +3485,8 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = id;
+    // session/new creates independent roots only.
+    this.rootSessionId = id;
     this.turnRecovery = undefined;
     this.recoveryRequestPending = false;
     this.activeSessionId = id;
@@ -3409,7 +3494,6 @@ export class NativeAgentConnection implements AgentConnection {
     this.cwd = String(session?.cwd ?? cwd);
     this.messages = [];
     this.streamState = createStreamState();
-    this.localAbortChromePending = false;
     this.queue = { steering: [], followUp: [] };
     this.queueEntries = [];
     this.sessionActions = emptySessionActions();
@@ -3462,6 +3546,10 @@ export class NativeAgentConnection implements AgentConnection {
     this.pendingInitialMessages = undefined;
     this.sessionHistoryRevision += 1;
     this.sessionId = resumedSessionId;
+    // A complete Native Session omits parent for independent roots and forks.
+    // Incomplete payloads and children without a known nickname stay unlabeled.
+    this.rootSessionId = session.parent == null &&
+      typeof session.createdAt === "string" && typeof session.ephemeral === "boolean" ? resumedSessionId : undefined;
     this.turnRecovery = undefined;
     this.recoveryRequestPending = false;
     this.goal = emptyGoalState();
@@ -3472,7 +3560,6 @@ export class NativeAgentConnection implements AgentConnection {
     this.cwd = String(session.cwd ?? session.directory ?? this.cwd);
     this.messages = [];
     this.streamState = createStreamState();
-    this.localAbortChromePending = false;
     // Source-session previews and compaction chrome are invalid immediately,
     // even when the target queue refresh is deferred or fails.
     this.queue = { steering: [], followUp: [] };
@@ -3494,17 +3581,28 @@ export class NativeAgentConnection implements AgentConnection {
     }
     this.setTurnRecovery(parseTurnRecovery(resumed.recovery));
     const historyLoadMode = options?.historyLoadMode ?? "blocking";
-    await this.createSubscription({
-      supplementalRefreshMode: historyLoadMode === "deferred" ? "deferred" : "blocking",
-      transitionGeneration,
-    });
+    const parent = session.parent as { kind?: string; sessionId?: unknown } | undefined;
+    const parentSessionId = parent?.kind === "agent" && typeof parent.sessionId === "string"
+      ? parent.sessionId
+      : undefined;
+    // Child titles and roles may differ from the nickname. The direct parent's
+    // roster identifies this child (and its siblings) by session ID.
+    const agentIdentity = parentSessionId && !this.agentNicknames.has(resumedSessionId)
+      ? this.listSubAgentItems(parentSessionId).catch(() => {})
+      : undefined;
+    await Promise.all([
+      this.createSubscription({
+        supplementalRefreshMode: historyLoadMode === "blocking" ? "blocking" : "deferred",
+        replay: historyLoadMode === "paged" ? "snapshotOnly" : undefined,
+        transitionGeneration,
+      }),
+      agentIdentity,
+    ]);
     if (transitionGeneration !== this.sessionTransitionGeneration) return { cancelled: true };
     if (!this.isStreaming) void this.readTurnRecovery().catch(() => {});
     let messages: never[];
-    if (historyLoadMode === "deferred") {
-      const revision = this.sessionHistoryRevision;
-      const promise = this.getMessages();
-      this.pendingInitialMessages = { sessionId: resumedSessionId, revision, promise };
+    if (historyLoadMode !== "blocking") {
+      const promise = this.startInitialHistory(resumedSessionId, historyLoadMode);
       messages = [...this.messages] as never[];
       void this.refreshContextUsage(resumedSessionId);
       void promise.then(() => this.enrichModelFromCatalog(resumedSessionId)).catch(() => {});
@@ -3642,7 +3740,6 @@ export class NativeAgentConnection implements AgentConnection {
       this.pendingInitialMessages = undefined;
       this.messages = [];
       this.streamState = createStreamState();
-      this.localAbortChromePending = false;
       return {
         cancelled: false as const,
         ...(result?.editorText != null ? { editorText: String(result.editorText) } : {}),

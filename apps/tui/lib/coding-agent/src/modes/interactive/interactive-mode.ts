@@ -123,7 +123,7 @@ import {
 	SESSION_SLASH_COMMAND_CUSTOM_TYPE,
 	SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
 } from "../../core/messages.js";
-import { findExactModelReferenceMatch, resolveModelScopeFromModels } from "../../core/model-resolver.js";
+import { findExactModelReferenceMatch } from "../../core/model-resolver.js";
 import { parseNewSessionCommand } from "../../core/new-session-command.js";
 import { PRIME_INFERENCE_PROVIDER_ID, resolvePrimeAgentTracesBaseUrl } from "../../core/prime-inference-auth.js";
 import { resolvePrimeInferencePostLoginModelAction } from "../../core/prime-inference-model-selection.js";
@@ -202,13 +202,15 @@ import {
 	CompactionOutcomeMessageComponent,
 	MalformedCompactionOutcomeMessageComponent,
 } from "./components/compaction-outcome-message.js";
-import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.js";
+import { createCompactionSummaryCell, createNativeHostNotificationCell } from "./components/compact-transcript-cell.js";
 import { ConfigurationMenuComponent, type ConfigurationMenuTab } from "./components/configuration-menu.js";
 import { formatContextTree } from "./components/context-tree-format.js";
 import {
 	createConversationSpacing,
 	createShellCompletionComponent,
 } from "./components/conversation-components.js";
+import { ConversationContainer } from "./components/conversation-container.js";
+import { attachTranscriptPager } from "./transcript-pager.js";
 import { CountdownTimer } from "./components/countdown-timer.js";
 import { CustomEditor } from "./components/custom-editor.js";
 import { FollowUpSuggestion } from "./follow-up-suggestion.js";
@@ -238,7 +240,6 @@ import {
 	MalformedRefinementOutcomeMessageComponent,
 	RefinementOutcomeMessageComponent,
 } from "./components/refinement-outcome-message.js";
-import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.js";
 import { SettingsSelectorComponent } from "./components/settings-selector.js";
 import { SideQuestionComponent } from "./components/side-question.js";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.js";
@@ -313,7 +314,7 @@ import { setWorkingPulseFrame, WORKING_ICON_INTERVAL_MS } from "./theme/working-
 import { ExpandableText, isExpandable, hasEditDiffsExpansion } from "./expandable-text.js";
 export { ExpandableText } from "./expandable-text.js";
 export { formatQueuedMessagePreview, styleQueuedMessagePreview } from "./queued-preview.js";
-import { QueuedMessagesPreview } from "./queued-preview.js";
+import { QueuedMessagesPreview, queueDeliveryLabel } from "./queued-preview.js";
 
 interface PendingToolCallRenderInput {
 	id: string;
@@ -868,6 +869,7 @@ export class InteractiveMode {
 	private isApplyingQueueSelectionText = false;
 	private queueMutationChain: Promise<void> = Promise.resolve();
 	private pendingQueueEdit: symbol | undefined;
+	private queueFeedback: string | undefined;
 	private pendingQueueMove = false;
 
 	private shutdownRequested = false;
@@ -954,11 +956,19 @@ export class InteractiveMode {
 		this.appTitle = options.appTitle ?? APP_TITLE;
 		this.ui = new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
+		this.ui.addInputListener((data) => {
+			// Inline terminal scrollback does not report scroll position.
+			if (this.ui.onScrollNearTop && !this.ui.isFullscreen() && !this.ui.hasOverlay() &&
+				this.editorContainer.children[0] === this.defaultEditor && this.keybindings.matches(data, "tui.viewport.pageUp")) {
+				this.ui.onScrollNearTop();
+				return { consume: true };
+			}
+		});
 		this.ui.onCopy = (text) => {
 			void this.copyFullscreenSelection(text);
 		};
 		this.headerContainer = new Container();
-		this.chatContainer = new Container();
+		this.chatContainer = new ConversationContainer();
 		this.shortcutGuideContainer = new Container();
 		this.pendingMessagesContainer = new Container();
 		this.statusContainer = new Container();
@@ -991,7 +1001,7 @@ export class InteractiveMode {
 		this.subagentSummaryLine = new SubagentSummaryLine(
 			() => this.getTrayLocationLabel(),
 			() => this.getTrayContextLabel(),
-			() => this.getTrayOverrideLabel(),
+			() => this.getTrayOverrideLabel({ includeQueueFeedback: true }),
 			() => this.isInlinePickerOpen(),
 			() => this.getTrayGoalLabel(),
 		);
@@ -1330,7 +1340,7 @@ export class InteractiveMode {
 						hint("app.editor.external", "for external editor"),
 						hint("app.prompt.stash", "to stash prompt"),
 						rawKeyHint("/", "for commands"),
-						hint("app.message.followUp", "to queue follow-up"),
+						hint("app.message.followUp", "to queue as follow"),
 						hint("app.message.navigateOlder", "to browse queued messages"),
 						hint("app.clipboard.pasteImage", "to paste image"),
 						rawKeyHint("drop files", "to attach"),
@@ -1606,7 +1616,9 @@ export class InteractiveMode {
 			}
 		};
 
-		await this.runStartupOnboarding();
+		if (this.options.forceOnboarding) {
+			await this.runStartupOnboarding();
+		}
 		showDeferredStartupNotifications();
 		showModelFallbackWarning();
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
@@ -2775,15 +2787,6 @@ export class InteractiveMode {
 		return this.connectionState?.contextUsage;
 	}
 
-	private getScopedModelState(): AgentConnectionState["scopedModels"] {
-		const models = this.connectionState?.scopedModels ?? [];
-		if (models.length || this.connectionState?.scopedModelsOverridden !== false || !this.connectionModelCatalog.length) {
-			return models;
-		}
-		const patterns = this.settingsManager.getEnabledModels();
-		return patterns?.length ? resolveModelScopeFromModels(patterns, this.connectionModelCatalog) : models;
-	}
-
 	private async rebindCurrentSession(): Promise<void> {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
@@ -2892,6 +2895,7 @@ export class InteractiveMode {
 		this.pendingMessagesContainer.clear();
 		this.queuedMessagesContainer.clear();
 		this.pendingQueueEdit = undefined;
+		this.queueFeedback = undefined;
 		this.pendingQueueMove = false;
 		// The selection and its stashed draft belong to the previous session;
 		// every editor draft is cleared below, so discard rather than restore.
@@ -2984,6 +2988,7 @@ export class InteractiveMode {
 		await this.renderSessionContext(this.getSessionContextFromConnectionSnapshot(snapshot), {
 			clearChat: true,
 			updateFooter: true,
+			loadOlderHistory: snapshot.loadOlderHistory,
 		});
 		await this.restoreStreamingMessageFromSnapshot(snapshot.streamingMessage);
 		this.updatePendingMessagesDisplay();
@@ -3077,7 +3082,8 @@ export class InteractiveMode {
 				latestToolCall.arguments,
 				{
 					showImages: this.settingsManager.getShowImages(),
-					shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddToolLeadingSpace,
+					agentLabel: this.connectionState?.agentLabel,
+					shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddLeadingSpace,
 				},
 				toolDefinition,
 				this.ui,
@@ -4206,6 +4212,7 @@ export class InteractiveMode {
 
 		this.defaultEditor.onChange = (text: string) => {
 			this.defaultEditor.followUp?.dismiss();
+			if (!this.isApplyingQueueSelectionText && !this.pendingQueueEdit) this.queueFeedback = undefined;
 			if (text.length > 0 && !this.isApplyingQueueSelectionText) {
 				this.latestEditorPromptStash = this.snapshotPromptStashFrom(this.editor, text);
 			}
@@ -4708,18 +4715,32 @@ export class InteractiveMode {
 	}
 
 	private setupEditorSubmitHandler(): void {
+		this.defaultEditor.onBeforeSubmit = () => {
+			if (this.queueSelection?.isStale) return true;
+			const selected = this.queueSelection?.selected;
+			return selected !== undefined && (this.pendingQueueEdit !== undefined || selected.waitingReadOnly === true);
+		};
 		this.defaultEditor.onSubmit = async (text: string) => {
 			const streamingBehavior = this.submittedInputBehavior;
 			this.submittedInputBehavior = "steer";
-			if (this.queueSelection?.isBrowsing && !this.pendingQueueEdit) {
-				const targetLane = streamingBehavior === "followUp" ? "followUp" : "steering";
+			if (this.queueSelection?.isStale) {
+				this.setEditorTextFromQueueSelection(text);
+				return;
+			}
+			const selected = this.queueSelection?.selected;
+			if (selected && (this.pendingQueueEdit || selected.waitingReadOnly)) {
+				this.setEditorTextFromQueueSelection(text);
+				return;
+			}
+			if (selected) {
 				try {
-					if (await this.applyQueueSelection(text, targetLane)) return;
+					await this.applyQueueSelection(text);
 				} catch (error) {
 					this.showError(error instanceof Error ? error.message : String(error));
-					return;
 				}
+				return;
 			}
+			this.queueFeedback = undefined;
 			text = text.trim();
 			if (!text) return;
 			const submissionGeneration = ++this.inputSubmissionGeneration;
@@ -4786,11 +4807,6 @@ export class InteractiveMode {
 				if (commandName === "settings" && !commandArgs) {
 					await this.showSettingsSelector();
 					this.editor.setText("");
-					return;
-				}
-				if (commandName === "scoped-models" && !commandArgs) {
-					this.editor.setText("");
-					await this.showModelsSelector();
 					return;
 				}
 				if (commandName === "model") {
@@ -5715,7 +5731,7 @@ export class InteractiveMode {
 					}
 				}
 				if (event.message.role === "custom") {
-					if (isSessionSlashCommandMessage(event.message) && event.message.details.command.name === "refine") {
+					if (isSessionSlashCommandMessage(event.message) && event.message.details.command.name === "refine" && !event.message.details.queued) {
 						this.startRefineLoader();
 					}
 					// The /refine result row is the user refine's settle edge; refine_complete
@@ -6298,7 +6314,7 @@ export class InteractiveMode {
 	}
 
 	private focusSubagentSummary(): boolean {
-		if (this.isInlinePickerOpen() || !this.subagentSummaryLine.isSelectable() || this.getTrayOverrideLabel())
+		if (this.isInlinePickerOpen() || this.queueSelection.isBrowsing || !this.subagentSummaryLine.isSelectable() || this.getTrayOverrideLabel())
 			return false;
 		this.ui.setFocus(this.subagentSummaryLine);
 		this.ui.requestRender();
@@ -6334,12 +6350,13 @@ export class InteractiveMode {
 		return editorChild !== undefined && editorChild !== this.editor;
 	}
 
-	private getTrayOverrideLabel(): string | undefined {
+	private getTrayOverrideLabel(options?: { includeQueueFeedback: boolean }): string | undefined {
 		if (this.isInlinePickerOpen()) return undefined;
 		if (this.isCtrlCExitHintVisible()) {
 			const clearKey = keyText("app.clear");
 			return clearKey ? `Press ${clearKey} again to exit` : "Press again to exit";
 		}
+		if (options?.includeQueueFeedback && this.queueFeedback) return this.queueFeedback;
 		const text = this.editor.getExpandedText?.() ?? this.editor.getText();
 		if (this.queueSelection.isBrowsing || !this.isAgentStreaming() || !text.trim()) {
 			return undefined;
@@ -6562,7 +6579,7 @@ export class InteractiveMode {
 		}
 	}
 
-	private createDisplayedCustomMessageComponent(message: CustomMessage): Component {
+	private createDisplayedCustomMessageComponent(message: CustomMessage, chat = this.chatContainer): Component {
 		if (isSessionSlashCommandMessage(message)) return new SlashCommandMessageComponent(message.content);
 		if (isSessionSlashCommandResultMessage(message)) return new SlashCommandResultMessageComponent(message);
 		if (
@@ -6581,14 +6598,17 @@ export class InteractiveMode {
 		}
 		if (isAgentSessionMessage(message)) {
 			return new AgentMessageComponent(message, this.getMarkdownThemeWithSettings(), {
-				shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddLeadingSpace,
+				agentLabel: this.connectionState?.agentLabel,
+				shouldAddLeadingSpace: createConversationSpacing(chat.children).shouldAddLeadingSpace,
 			});
 		}
-		const shellCompletion = createShellCompletionComponent(message, this.chatContainer.children);
+		const shellCompletion = createShellCompletionComponent(message, chat.children);
 		if (shellCompletion) return shellCompletion;
 		if (isInjectedPromptMessage(message)) {
 			return new InjectedPromptMessageComponent(message, this.getMarkdownThemeWithSettings());
 		}
+		const notification = createNativeHostNotificationCell(message, this.getMarkdownThemeWithSettings(), this.connectionState?.agentLabel);
+		if (notification) return notification;
 		return new CustomMessageComponent(
 			message,
 			this.bindLocalSessionExtensions
@@ -6598,11 +6618,11 @@ export class InteractiveMode {
 		);
 	}
 
-	private addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }): void {
+	private addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }, chat = this.chatContainer): void {
 		switch (message.role) {
 			case "bashExecution": {
 				const component = new BashExecutionComponent(message.command, this.ui, message.excludeFromContext, {
-					suppressLeadingSpace: this.chatContainer.children.at(-1) instanceof AgentMessageComponent,
+					suppressLeadingSpace: chat.children.at(-1) instanceof AgentMessageComponent,
 				});
 				component.setExpanded(this.toolOutputExpanded);
 				if (message.output) {
@@ -6614,37 +6634,36 @@ export class InteractiveMode {
 					message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 					message.fullOutputPath,
 				);
-				this.chatContainer.addChild(component);
+				chat.addChild(component);
 				break;
 			}
 			case "custom": {
 				if (message.display) {
-					const component = this.createDisplayedCustomMessageComponent(message);
+					const component = this.createDisplayedCustomMessageComponent(message, chat);
 					if (isExpandable(component)) {
 						component.setExpanded(this.toolOutputExpanded);
 					}
 					if (hasEditDiffsExpansion(component)) {
 						component.setEditDiffsExpanded(this.editDiffsExpanded);
 					}
-					if (isSessionSlashCommandMessage(message) && this.chatContainer.children.length > 0) {
-						this.chatContainer.addChild(new Spacer(1));
+					if (isSessionSlashCommandMessage(message) && chat.children.length > 0) {
+						chat.addChild(new Spacer(1));
 					}
-					this.chatContainer.addChild(component);
+					chat.addChild(component);
 				}
 				break;
 			}
 			case "compactionSummary": {
-				this.chatContainer.addChild(new Spacer(1));
-				const component = new CompactionSummaryMessageComponent(message, this.getMarkdownThemeWithSettings());
+				const component = createCompactionSummaryCell(message, this.getMarkdownThemeWithSettings());
 				component.setExpanded(this.toolOutputExpanded);
-				this.chatContainer.addChild(component);
+				chat.addChild(component);
 				break;
 			}
 			case "branchSummary": {
-				this.chatContainer.addChild(new Spacer(1));
+				chat.addChild(new Spacer(1));
 				const component = new BranchSummaryMessageComponent(message, this.getMarkdownThemeWithSettings());
 				component.setExpanded(this.toolOutputExpanded);
-				this.chatContainer.addChild(component);
+				chat.addChild(component);
 				break;
 			}
 			case "user": {
@@ -6652,20 +6671,20 @@ export class InteractiveMode {
 				if (textContent) {
 					const scheduledMessage = this.createLegacyScheduledPromptMessage(message, textContent);
 					if (scheduledMessage) {
-						if (this.chatContainer.children.length > 0) {
-							this.chatContainer.addChild(new Spacer(1));
+						if (chat.children.length > 0) {
+							chat.addChild(new Spacer(1));
 						}
 						const component = new InjectedPromptMessageComponent(
 							scheduledMessage,
 							this.getMarkdownThemeWithSettings(),
 						);
 						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+						chat.addChild(component);
 						break;
 					}
 
-					if (this.chatContainer.children.length > 0) {
-						this.chatContainer.addChild(new Spacer(1));
+					if (chat.children.length > 0) {
+						chat.addChild(new Spacer(1));
 					}
 					const skillBlock = parseSkillBlock(textContent);
 					if (skillBlock) {
@@ -6674,14 +6693,14 @@ export class InteractiveMode {
 							this.getMarkdownThemeWithSettings(),
 						);
 						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+						chat.addChild(component);
 						if (skillBlock.userMessage) {
 							const userComponent = new UserMessageComponent(
 								skillBlock.userMessage,
 								this.getMarkdownThemeWithSettings(),
 								(name) => this.isRecognizedSlashCommand(name),
 							);
-							this.chatContainer.addChild(userComponent);
+							chat.addChild(userComponent);
 						}
 					} else {
 						const userComponent = new UserMessageComponent(
@@ -6689,7 +6708,7 @@ export class InteractiveMode {
 							this.getMarkdownThemeWithSettings(),
 							(name) => this.isRecognizedSlashCommand(name),
 						);
-						this.chatContainer.addChild(userComponent);
+						chat.addChild(userComponent);
 					}
 					if (options?.populateHistory) {
 						this.editor.addToHistory?.(textContent);
@@ -6704,12 +6723,12 @@ export class InteractiveMode {
 					this.getMarkdownThemeWithSettings(),
 					{
 						expanded: this.toolOutputExpanded,
-						precededByToolActivity: createConversationSpacing(this.chatContainer.children).precededByToolActivity,
+						precededByToolActivity: createConversationSpacing(chat.children).precededByToolActivity,
 						mermaidTransform: this.mermaidMarkdownTransform,
 						cwd: this.getCurrentCwd(),
 					},
 				);
-				this.chatContainer.addChild(assistantComponent);
+				chat.addChild(assistantComponent);
 				break;
 			}
 			case "toolResult": {
@@ -6756,15 +6775,22 @@ export class InteractiveMode {
 			populateHistory?: boolean;
 			clearChat?: boolean;
 			limitTranscript?: boolean;
+			historyTarget?: ConversationContainer;
+			restoredTools?: ReadonlyMap<string, ToolExecutionComponent>;
+			loadOlderHistory?: AgentConnectionSnapshot["loadOlderHistory"];
 		} = {},
 	): Promise<void> {
 		const connection = this.agentConnection;
 		const generation = this.sessionEventGeneration;
-		this.resetPendingToolState();
+		const chat = options.historyTarget ?? this.chatContainer;
+		if (!options.historyTarget) {
+			this.ui.onScrollNearTop = undefined;
+			this.resetPendingToolState();
+			this.ipythonToolComponents.clear();
+			this.lateIpythonSentAgentMessages.clear();
+		}
 		const transcriptMessages = this.orderMessagesForTranscript(sessionContext.messages);
 		const messagesToRender = options.limitTranscript ? initialRenderMessages(transcriptMessages) : transcriptMessages;
-		this.ipythonToolComponents.clear();
-		this.lateIpythonSentAgentMessages.clear();
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 		const toolNames: string[] = [];
 		for (const message of messagesToRender) {
@@ -6781,7 +6807,7 @@ export class InteractiveMode {
 		if (!this.isCurrentConnectionGeneration(connection, generation)) return;
 
 		if (options.clearChat) {
-			this.chatContainer.clear();
+			chat.clear();
 		}
 
 		if (options.updateFooter) {
@@ -6798,7 +6824,7 @@ export class InteractiveMode {
 		const renderOptions = { ...options, populateHistory: false };
 
 		if (messagesToRender.length < sessionContext.messages.length) {
-			this.chatContainer.addChild(
+			chat.addChild(
 				new Text(
 					theme.fg(
 						"dim",
@@ -6808,23 +6834,31 @@ export class InteractiveMode {
 					0,
 				),
 			);
-			this.chatContainer.addChild(new Spacer(1));
+			chat.addChild(new Spacer(1));
 		}
 
 		for (const message of messagesToRender) {
 			// Assistant messages need special handling for tool calls
 			if (message.role === "assistant") {
-				this.addMessageToChat(message);
+				this.addMessageToChat(message, undefined, chat);
 				// Render tool call components
 				for (const content of message.content) {
 					if (content.type === "toolCall") {
+						// The live lane can finish during the older read. Keep the original
+						// component even after it leaves the pending-tools map.
+						const restored = options.restoredTools?.get(content.id);
+						if (restored) {
+							chat.addChild(restored);
+							continue;
+						}
 						const component = new ToolExecutionComponent(
 							content.name,
 							content.id,
 							content.arguments,
 							{
 								showImages: this.settingsManager.getShowImages(),
-								shouldAddLeadingSpace: createConversationSpacing(this.chatContainer.children).shouldAddToolLeadingSpace,
+								agentLabel: this.connectionState?.agentLabel,
+								shouldAddLeadingSpace: createConversationSpacing(chat.children).shouldAddLeadingSpace,
 								includeImageDimensions: false,
 							},
 							this.getCachedToolDefinition(content.name),
@@ -6835,9 +6869,9 @@ export class InteractiveMode {
 						component.setArgsComplete();
 						component.setExpanded(this.toolOutputExpanded);
 						component.setEditDiffsExpanded(this.editDiffsExpanded);
-						selectLatestToolExpandHint(this.chatContainer.children, component);
-						this.chatContainer.addChild(component);
-						this.registerIpythonToolComponent(content.name, content.id, component);
+						selectLatestToolExpandHint(chat.children, component);
+						chat.addChild(component);
+						if (!options.historyTarget) this.registerIpythonToolComponent(content.name, content.id, component);
 
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
 							let errorMessage: string;
@@ -6867,10 +6901,23 @@ export class InteractiveMode {
 				}
 			} else {
 				// All other messages use standard rendering
-				this.addMessageToChat(message, renderOptions);
+				this.addMessageToChat(message, renderOptions, chat);
 			}
 		}
 
+		if (options.historyTarget) return;
+		if (options.loadOlderHistory) {
+			attachTranscriptPager(this.ui, chat, options.loadOlderHistory,
+				(window, historyTarget) => this.renderSessionContext(
+					{ ...sessionContext, messages: window.messages },
+					{ historyTarget, restoredTools: renderedPendingTools },
+				),
+				(window) => {
+					this.completedTranscriptItems = { ...window.completedItemRevisions, ...this.completedTranscriptItems };
+					this.transcriptTurns = { ...window.transcriptTurns, ...this.transcriptTurns };
+				},
+			);
+		}
 		this.updateWorkingPulse();
 		for (const [toolCallId, component] of renderedPendingTools) {
 			component.setIncludeImageDimensions(true);
@@ -6899,7 +6946,8 @@ export class InteractiveMode {
 			this.renderSessionContext(context, {
 				updateFooter: true,
 				populateHistory: true,
-				limitTranscript: true,
+				limitTranscript: !snapshot.loadOlderHistory,
+				loadOlderHistory: snapshot.loadOlderHistory,
 			}),
 		);
 		if (!this.isCurrentConnectionGeneration(connection, generation)) return;
@@ -6969,6 +7017,13 @@ export class InteractiveMode {
 		if (this.sideQuestionEvent) {
 			this.clearEscapeRepeat();
 			this.clearSideQuestion({ abort: true });
+			return;
+		}
+		if (this.queueSelection?.isBrowsing) {
+			if (!this.pendingQueueEdit) {
+				this.queueFeedback = undefined;
+				this.clearInputBar();
+			}
 			return;
 		}
 		const action = this.takeEscapeRepeatAction();
@@ -7111,8 +7166,9 @@ export class InteractiveMode {
 		this.unregisterSignalHandlers();
 		this.clearCtrlCExitHint({ render: false });
 
-		// Fetch while the connection is still alive; exit must not fail on a stats error.
-		const sessionStats = await this.agentConnection.getSessionStats().catch(() => undefined);
+		// The loaded window already tells us whether there is a session to
+		// resume. Computing exact /session counts would page the entire journal.
+		const sessionState = this.connectionState;
 
 		// Drain any in-flight Kitty key release events before stopping.
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
@@ -7124,7 +7180,7 @@ export class InteractiveMode {
 		} finally {
 			await this.options.onShutdown?.();
 		}
-		const resumeHint = formatResumeHint(sessionStats);
+		const resumeHint = formatResumeHint(sessionState);
 		if (resumeHint && !this.options.exitAfterOnboarding) {
 			console.log(resumeHint);
 		}
@@ -7332,14 +7388,14 @@ export class InteractiveMode {
 	}
 
 	private async handleFollowUp(): Promise<void> {
-		const editorText = this.editor.getText();
-		const text = (this.editor.getExpandedText?.() ?? editorText).trim();
-		if (this.queueSelection?.isBrowsing && !this.pendingQueueEdit) {
-			await this.applyQueueSelection(text, "followUp").catch((error) =>
-				this.showError(error instanceof Error ? error.message : String(error)),
-			);
+		if (this.queueSelection?.isStale) return;
+		const selected = this.queueSelection?.selected;
+		if (selected) {
+			await this.switchQueueDelivery(selected);
 			return;
 		}
+		const editorText = this.editor.getText();
+		const text = (this.editor.getExpandedText?.() ?? editorText).trim();
 		if (!text || !this.editor.onSubmit) return;
 
 		// Unlike Enter, Alt+Enter does not go through Editor.submitValue(), so
@@ -7363,14 +7419,59 @@ export class InteractiveMode {
 		}
 	}
 
+	private async switchQueueDelivery(selected: QueueSelectionItem): Promise<void> {
+		if (this.pendingQueueEdit || this.pendingQueueMove) return;
+		if (selected.waitingReadOnly) {
+			this.queueFeedback = "Queued input is read-only; nothing changed";
+			this.ui.requestRender();
+			return;
+		}
+		const entry = this.getConnectionQueue().ordered?.find((item) => item.id === selected.id);
+		if (!entry?.id || entry.deliveryLocked || (entry.editable === false && !entry.deliveryEditable)) {
+			this.queueFeedback = "Delivery mode cannot be changed for this queued input";
+			this.ui.requestRender();
+			return;
+		}
+		const delivery = selected.lane === "steering" ? "followUp" : "steer";
+		const label = queueDeliveryLabel(delivery);
+		const token = Symbol("pending-queue-delivery");
+		const connection = this.agentConnection;
+		const sessionGeneration = this.sessionEventGeneration;
+		this.pendingQueueEdit = token;
+		this.queueFeedback = `Switching to ${label}…`;
+		this.ui.requestRender();
+		await this.enqueueQueueMutation(async () => {
+			const isCurrent = () => this.pendingQueueEdit === token && this.isCurrentConnectionGeneration(connection, sessionGeneration);
+			if (!isCurrent()) return;
+			let status: AgentConnectionQueuedMessageMutationStatus = "rejected";
+			try {
+				status = await connection.mutateQueuedMessage(selected.lane, selected.index, selected.text, {
+					type: "delivery", delivery, queueItemId: entry.id,
+				});
+			} catch {
+				// Leave the queued edit and stashed draft intact on transport failure.
+			}
+			// Apply the Native queue snapshot before updating the selection and feedback.
+			await this.sessionEventQueue;
+			if (!isCurrent()) return;
+			this.pendingQueueEdit = undefined;
+			this.refreshQueueSelectionFromState();
+			this.queueFeedback = status === "applied" ? `Delivery switched to ${label}`
+				: status === "unsupported" ? "Switching delivery requires a newer daemon"
+				: "Could not switch queued delivery";
+			this.updatePendingMessagesDisplay();
+			this.ui.requestRender();
+		});
+	}
+
 	private refreshQueueSelectionAt(
 		queue: AgentConnectionQueueState,
 		selected: QueueSelectionItem,
 		index: number,
 	): void {
-		const dropped = this.queueSelection.refreshAt(queue, selected.lane, index, selected.text);
-		if (dropped !== undefined && this.editor.getText() === selected.text) {
-			this.setEditorTextFromQueueSelection(dropped);
+		if (!this.queueSelection.refreshAt(queue, selected.lane, index, selected.text)) {
+			this.queueFeedback = undefined;
+			this.ui.requestRender();
 		}
 	}
 
@@ -7378,6 +7479,7 @@ export class InteractiveMode {
 		if (this.pendingQueueEdit || this.pendingQueueMove) return;
 		const text = this.queueSelection.move(this.getConnectionQueue(), this.editor.getText(), direction);
 		if (text === undefined) return;
+		this.queueFeedback = undefined;
 		this.setEditorTextFromQueueSelection(text);
 		this.ui.requestRender();
 	}
@@ -7451,23 +7553,31 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Applies the edited text to the selected queued message. Returns true when
-	 * the submission was consumed (the caller must not treat it as a new prompt).
-	 * Empty text deletes; otherwise replaces, moving the item to `targetLane`.
+	 * Save or remove the selected queue entry without changing its delivery mode.
 	 */
-	private applyQueueSelection(text: string, targetLane: "steering" | "followUp"): Promise<boolean> {
-		if (this.pendingQueueEdit || !this.queueSelection.selected) return Promise.resolve(false);
-		const selectedEntry = this.getConnectionQueue().ordered?.find((entry) => entry.id === this.queueSelection.selected?.id);
-		if (text.trim() && selectedEntry?.editable === false) {
+	private async applyQueueSelection(text: string): Promise<void> {
+		const selected = this.queueSelection.selected;
+		if (this.pendingQueueEdit || !selected) return;
+		const trimmed = text.trim();
+		const selectedEntry = this.getConnectionQueue().ordered?.find((entry) => entry.id === selected.id);
+		if (trimmed && trimmed === selected.text.trim()) {
+			this.setEditorTextFromQueueSelection(this.queueSelection.reset());
+			this.queueFeedback = "Queued input unchanged";
+			this.ui.requestRender();
+			return;
+		}
+		if (trimmed && selectedEntry?.editable === false) {
 			this.setEditorTextFromQueueSelection(text);
-			this.showStatus("This queued payload is read-only here (attachments, host input, or unavailable full text). Submit empty text to remove it; the original content has not been changed.");
-			return Promise.resolve(true);
+			this.queueFeedback = "Queued input is read-only; nothing changed";
+			this.ui.requestRender();
+			return;
 		}
 		const pendingQueueEdit = Symbol("pending-queue-edit");
 		this.pendingQueueEdit = pendingQueueEdit;
+		this.queueFeedback = trimmed ? "Saving queued edit…" : "Removing queued input…";
+		this.ui.requestRender();
 		const sessionGeneration = this.sessionEventGeneration;
 		const submissionGeneration = this.inputSubmissionGeneration;
-		const trimmed = text.trim();
 		const mutation =
 			trimmed.length === 0
 				? ({ type: "delete" } as const)
@@ -7475,7 +7585,7 @@ export class InteractiveMode {
 						type: "replace",
 						text: trimmed,
 						images: this.collectQueueReplaceImages(trimmed),
-						lane: targetLane,
+						lane: selected.lane,
 					} as const);
 		const editorTextBefore = this.editor.getText();
 		const discardStaleSelection = (): boolean => {
@@ -7491,10 +7601,9 @@ export class InteractiveMode {
 			return true;
 		};
 		return this.enqueueQueueMutation(async () => {
-			if (discardStaleSelection()) return true;
-			const selected = this.queueSelection.selected;
+			if (discardStaleSelection()) return;
 			let status: AgentConnectionQueuedMessageMutationStatus;
-			if (selected) {
+			if (this.queueSelection.selected === selected) {
 				try {
 					status = await this.agentConnection.mutateQueuedMessage(
 						selected.lane,
@@ -7503,7 +7612,8 @@ export class InteractiveMode {
 						{ ...mutation, queueItemId: selected.id },
 					);
 				} catch (error) {
-					if (discardStaleSelection()) return true;
+					if (discardStaleSelection()) return;
+					this.queueFeedback = "Could not save the queued change";
 					// The editor was already cleared by Enter; restore the edit before surfacing the error.
 					const editorUntouched =
 						submissionGeneration === this.inputSubmissionGeneration && this.editor.getText() === editorTextBefore;
@@ -7518,13 +7628,14 @@ export class InteractiveMode {
 			} else {
 				status = "rejected";
 			}
-			if (discardStaleSelection()) return true;
+			if (discardStaleSelection()) return;
 			const editorUntouched =
 				submissionGeneration === this.inputSubmissionGeneration && this.editor.getText() === editorTextBefore;
 			if (status === "applied") {
 				if (trimmed) this.editor.addToHistory?.(trimmed);
 				const draft = this.queueSelection.reset();
 				if (editorUntouched) this.setEditorTextFromQueueSelection(draft);
+				this.queueFeedback = trimmed ? "Queued edit saved" : "Queued input removed";
 			} else {
 				// Enter submissions clear the editor before onSubmit runs; restore the
 				// edit so a failed mutation never swallows it.
@@ -7532,18 +7643,16 @@ export class InteractiveMode {
 				if (!this.queueSelection.isBrowsing) {
 					this.queueSelection.replaceDraft(editorUntouched ? text : this.editor.getText());
 				}
-				if (status === "invalid")
-					this.showStatus("Edited command is not a valid session command; edit kept in the editor");
-				else if (status === "unsupported") this.showStatus("Queue editing requires a newer daemon");
-				else this.showStatus("Queue changed; edit kept in the editor");
+				this.queueFeedback = status === "invalid" ? "Invalid session command; edit kept"
+					: status === "unsupported" ? "Queue editing requires a newer daemon"
+					: "Queue changed; edit kept";
 			}
 			this.updatePendingMessagesDisplay();
 			this.ui.requestRender();
-			return true;
 		}).finally(() => {
 			if (this.pendingQueueEdit === pendingQueueEdit) {
 				this.pendingQueueEdit = undefined;
-				// Queue events were not reconciled while the edit was pending; drop a now-stale selection.
+				// Reconcile queue events that arrived while the edit was pending.
 				this.refreshQueueSelectionFromState();
 			}
 		});
@@ -7573,30 +7682,22 @@ export class InteractiveMode {
 	}
 
 	private getQueueSelectionHeader(): string | undefined {
+		const back = `${this.getAppKeyDisplay("app.input.clear")} back`;
+		if (this.queueSelection.isStale) return theme.fg("warning", `Queue changed · ${back}`);
 		const selected = this.queueSelection.selected;
 		if (!selected) return undefined;
-		const lane = selected.lane === "steering" ? "steering" : "follow-up";
-		const older = this.getAppKeyDisplay("app.message.navigateOlder");
-		const newer = this.getAppKeyDisplay("app.message.navigateNewer");
-		const entryLabel = `${lane} ${selected.index + 1}`;
-		const browse = `${older}/${newer} browse`;
-		const ordered = this.connectionState?.sessionActions.ordered;
-		const entry = ordered?.find((item) => item.id === selected.id);
-		if (entry?.recoveryRequired) {
-			return theme.fg("warning", `Held · review required · ${browse} · ${entry.id}`);
+		const lane = queueDeliveryLabel(selected.lane === "steering" ? "steer" : "followUp");
+		const label = `Queue: ${lane} ${selected.index + 1}`;
+		if (selected.waitingReadOnly) {
+			return theme.fg("accent", `${label} · waiting · read-only · ${back}`);
 		}
-		if (entry?.editable === false) {
-			return theme.fg("dim", `${entryLabel} · read-only · ${browse}`);
-		}
-		const hints = [entryLabel, browse];
-		if (!ordered) {
-			const earlier = this.getAppKeyDisplay("app.message.moveEarlier");
-			const later = this.getAppKeyDisplay("app.message.moveLater");
-			hints.push(`${earlier}/${later} reorder`);
-		}
-		const queue = this.getAppKeyDisplay("app.message.followUp");
-		hints.push("enter steers", `${queue} queues`, "empty deletes");
-		return theme.fg("dim", hints.join(" · "));
+		const submit = this.getEditorKeyDisplay("tui.input.submit");
+		const entry = this.getConnectionQueue().ordered?.find((item) => item.id === selected.id);
+		const action = entry?.editable === false ? "read-only" : `${submit} saves`;
+		const target = selected.lane === "steering" ? "follow" : "steer";
+		const switchHint = entry?.id && !entry.deliveryLocked && (entry.editable !== false || entry.deliveryEditable)
+			? ` · ${this.getAppKeyDisplay("app.message.followUp")} to ${target}` : "";
+		return theme.fg("accent", `${label}${switchHint} · ${action} · ${back} · clear text + ${submit} removes`);
 	}
 
 	private updateEditorBorderColor(): void {
@@ -8152,7 +8253,7 @@ export class InteractiveMode {
 		return this.connectionModelCatalog.filter((model) => this.connectionConfiguredProviders.has(model.provider));
 	}
 
-	private async getConnectionAvailableModels(options: { refreshRemote?: boolean } = {}): Promise<AgentConnectionModel[]> {
+	private async getConnectionAvailableModels(options: { refreshRemote?: boolean; forceRemote?: boolean } = {}): Promise<AgentConnectionModel[]> {
 		const inFlight = this.connectionModelsRefreshInFlight;
 		if (inFlight && inFlight.version === this.connectionModelsRefreshVersion) {
 			if (!options.refreshRemote || inFlight.remote || !this.agentConnection.refreshModelCatalog) {
@@ -8167,7 +8268,7 @@ export class InteractiveMode {
 		const version = this.connectionModelsRefreshVersion;
 		const connection = this.agentConnection;
 		const catalogPromise = options.refreshRemote && connection.refreshModelCatalog
-			? connection.refreshModelCatalog()
+			? connection.refreshModelCatalog({ force: options.forceRemote })
 			: connection.getModelCatalog();
 		const promise = catalogPromise.then((catalog) => {
 			if (version !== this.connectionModelsRefreshVersion) {
@@ -8192,24 +8293,12 @@ export class InteractiveMode {
 		}
 	}
 
-	private async getConnectionModelCatalog(): Promise<AgentConnectionModel[]> {
-		await this.getConnectionAvailableModels();
+	private getCachedModelCandidates(): AgentConnectionModel[] {
 		return [...this.connectionModelCatalog];
 	}
 
-	private getCachedModelCandidates(): AgentConnectionModel[] {
-		const modelsById = new Map<string, AgentConnectionModel>();
-		for (const scoped of this.getScopedModelState()) {
-			modelsById.set(`${scoped.model.provider}/${scoped.model.id}`, scoped.model);
-		}
-		for (const model of this.connectionModelCatalog) {
-			modelsById.set(`${model.provider}/${model.id}`, model);
-		}
-		return [...modelsById.values()];
-	}
-
 	private getModelSelectorRefreshPromise(
-		options: { force?: boolean } = {},
+		options: { force?: boolean; forceRemote?: boolean } = {},
 	): Promise<AgentConnectionModel[]> | undefined {
 		const checkedAt = this.modelPickerCatalogCheckedAt;
 		if (
@@ -8218,7 +8307,10 @@ export class InteractiveMode {
 			checkedAt === undefined ||
 			Date.now() - checkedAt >= MODEL_CATALOG_REFRESH_TTL_MS
 		) {
-			return this.getConnectionAvailableModels({ refreshRemote: true }).then(() => this.getCachedModelCandidates());
+			return this.getConnectionAvailableModels({
+				refreshRemote: true,
+				forceRemote: options.forceRemote,
+			}).then(() => this.getCachedModelCandidates());
 		}
 		return undefined;
 	}
@@ -8251,7 +8343,6 @@ export class InteractiveMode {
 		}
 		this.patchConnectionState({
 			model: state.model,
-			scopedModels: state.scopedModels,
 			serviceTier: state.serviceTier,
 			availableThinkingLevels: state.availableThinkingLevels,
 		});
@@ -8260,10 +8351,6 @@ export class InteractiveMode {
 	}
 
 	private async getModelCandidates(): Promise<AgentConnectionModel[]> {
-		const scopedModels = this.getScopedModelState();
-		if (scopedModels.length > 0) {
-			return scopedModels.map((scoped) => scoped.model);
-		}
 		if (
 			this.connectionModelsFetchedAt > 0 &&
 			Date.now() - this.connectionModelsFetchedAt <= MODEL_CATALOG_REFRESH_TTL_MS
@@ -8276,31 +8363,6 @@ export class InteractiveMode {
 		} catch {
 			return [];
 		}
-	}
-
-	private getScopedModelsFromModelIds(
-		enabledIds: readonly string[],
-		allModels: readonly AgentConnectionModel[],
-	): AgentConnectionState["scopedModels"] {
-		const modelsById = new Map(allModels.map((model) => [`${model.provider}/${model.id}`, model]));
-		const selectedIds = new Set<string>();
-		const scopedModels: AgentConnectionState["scopedModels"] = [];
-
-		for (const id of enabledIds) {
-			if (selectedIds.has(id)) {
-				continue;
-			}
-
-			const model = modelsById.get(id);
-			if (!model) {
-				continue;
-			}
-
-			selectedIds.add(id);
-			scopedModels.push({ model });
-		}
-
-		return scopedModels;
 	}
 
 	private async updateAvailableProviderCount(): Promise<void> {
@@ -8627,16 +8689,21 @@ export class InteractiveMode {
 				if (this.closeConfigurationMenu === finish) this.closeConfigurationMenu = undefined;
 				resolve();
 			};
-			const refreshModels = (force: boolean) => {
-				const refreshPromise = this.getModelSelectorRefreshPromise({ force });
+			const refreshModels = (force: boolean, forceRemote = false) => {
+				const refreshPromise = this.getModelSelectorRefreshPromise({ force, forceRemote });
 				if (!refreshPromise) return;
+				menu.setModelCatalogRefreshStatus("loading");
 				void refreshPromise
 					.then((models) => {
 						if (settled) return;
+						const loginProviders = authFlows.getLoginProviderOptions();
 						menu.updateModels(this.getCurrentModel(), models, this.connectionConfiguredProviders);
-						menu.refreshAuthentication(authFlows.getLoginProviderOptions());
+						menu.refreshAuthentication(loginProviders);
+						menu.setModelCatalogRefreshStatus(this.modelPickerRefreshFailed ? "failed" : "ready");
 					})
-					.catch(() => undefined);
+					.catch(() => {
+						if (!settled) menu.setModelCatalogRefreshStatus("failed");
+					});
 			};
 			const authenticate = (provider: AuthSelectorProvider, tab: "providers" | "mcp-connections") => {
 				if (settled || busy) return;
@@ -8696,11 +8763,14 @@ export class InteractiveMode {
 					})),
 				modelRegistry: this.modelRegistry,
 				currentModel: this.getCurrentModel(),
-				scopedModels: this.getScopedModelState(),
 				availableModels: modelCatalog,
 				configuredProviders: this.connectionConfiguredProviders,
 				recentModels: this.settingsManager.getRecentModels(),
 				initialModelSearch,
+				onRetryModelCatalog: () => refreshModels(true, true),
+				onProviderTabOpened: () => {
+					refreshModels(true);
+				},
 				getModelRefreshFailed: () => this.modelPickerRefreshFailed,
 				thinkingLevel: this.getCurrentModel()?.reasoning
 					? this.connectionState?.thinkingLevel
@@ -8760,87 +8830,9 @@ export class InteractiveMode {
 			this.editorContainer.addChild(menu);
 			focus();
 			this.ui.requestRender();
-			refreshModels(initialModelSearch !== undefined || modelCatalog.length === 0);
+			refreshModels(initialModelSearch !== undefined || modelCatalog.length === 0 || initialTab === "providers");
 			refreshTimer = setInterval(() => { if (!busy) refreshModels(false); }, MODEL_CATALOG_REFRESH_TTL_MS);
 			refreshTimer.unref();
-		});
-	}
-
-	private async showModelsSelector(): Promise<void> {
-		let allModels: AgentConnectionModel[];
-		try {
-			allModels = await this.getConnectionModelCatalog();
-		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			return;
-		}
-
-		if (allModels.length === 0) {
-			this.showStatus("No models available");
-			return;
-		}
-
-		// Check if session has scoped models (from previous session-only changes or CLI --models)
-		const sessionScopedModels = this.getScopedModelState();
-		const hasSessionScope = sessionScopedModels.length > 0;
-
-		// Build enabled model IDs from session state or settings
-		let currentEnabledIds: string[] | null = null;
-
-		if (hasSessionScope) {
-			// Use current session's scoped models
-			currentEnabledIds = sessionScopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`);
-		} else if (this.connectionState?.scopedModelsOverridden === undefined) {
-			// Connections without explicit scope state rely on the selector to read settings.
-			const patterns = this.settingsManager.getEnabledModels();
-			if (patterns !== undefined && patterns.length > 0) {
-				const scopedModels = resolveModelScopeFromModels(patterns, allModels);
-				currentEnabledIds = scopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`);
-			}
-		}
-
-		// Helper to update session's scoped models (session-only, no persist)
-		const updateSessionModels = async (enabledIds: string[] | null) => {
-			currentEnabledIds = enabledIds === null ? null : [...enabledIds];
-			if (enabledIds && enabledIds.length > 0 && enabledIds.length < allModels.length) {
-				const scopedModels = this.getScopedModelsFromModelIds(enabledIds, allModels);
-				await this.agentConnection.setScopedModels(scopedModels);
-				this.patchConnectionState({ scopedModels, scopedModelsOverridden: true });
-			} else {
-				// All enabled or none enabled = no filter
-				await this.agentConnection.setScopedModels([]);
-				this.patchConnectionState({ scopedModels: [], scopedModelsOverridden: true });
-			}
-			await this.updateAvailableProviderCount();
-			this.ui.requestRender();
-		};
-
-		this.showSelector((done) => {
-			const selector = new ScopedModelsSelectorComponent(
-				{
-					allModels,
-					enabledModelIds: currentEnabledIds,
-				},
-				{
-					onChange: async (enabledIds) => {
-						await updateSessionModels(enabledIds);
-					},
-					onPersist: (enabledIds) => {
-						// Persist to settings
-						const newPatterns =
-							enabledIds === null || enabledIds.length === allModels.length
-								? undefined // All enabled = clear filter
-								: enabledIds;
-						this.settingsManager.setEnabledModels(newPatterns ? [...newPatterns] : undefined);
-						this.showStatus("Model selection saved to settings");
-					},
-					onCancel: () => {
-						done();
-						this.ui.requestRender();
-					},
-				},
-			);
-			return { component: selector, focus: selector };
 		});
 	}
 
@@ -10498,7 +10490,7 @@ ${interrupt ? `| \`${interrupt}\` | Interrupt current operation |\n` : ""}${shor
 | \`${manageScheduledTasks}\` | Manage scheduled tasks |
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${promptStash}\` | Stash or restore draft prompt |
-| \`${followUp}\` | Queue follow-up message |
+| \`${followUp}\` | Queue as follow, or switch delivery while editing a queued message |
 | \`${browseQueue}\` | Browse and edit queued messages |
 | \`${reorderQueue}\` | Reorder the selected queued message |
 | \`${pasteImage}\` | Paste image from clipboard |

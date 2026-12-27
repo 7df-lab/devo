@@ -64,7 +64,7 @@ fetches of `https://models.dev/api.json`; point `catalog.source` at a local
   "provider": {
     "local": {
       "base_url": "http://127.0.0.1:8000/v1",
-      "credential": "local_api_key",
+      "credential": "local",
       "wire_api": "openai_chat_completions",
       "models": {
         "my-model": {"name": "My Model", "context_window": 131072}
@@ -196,7 +196,7 @@ local_provider = "exa"
 
 [tools.web_search.local_providers.exa]
 kind = "exa" # exa or tavily
-credential = "exa_api_key"
+credential = "exa"
 max_results = 5
 
 [updates]
@@ -358,7 +358,7 @@ model reference exposed to users is `provider/model`:
       "enabled": true,
       "name": "Main Provider",
       "base_url": "https://api.example.com/v1",
-      "credential": "main_api_key",
+      "credential": "main",
       "wire_api": "openai_responses",
       "models": {
         "gpt-5.4": {
@@ -454,26 +454,31 @@ build runtime provider settings after loading.
 `providers.json` contains the provider connection and a credential reference:
 
 ```json
-{"provider":{"main":{"credential":"main_api_key"}}}
+{"provider":{"main":{"credential":"main"}}}
 ```
 
 The actual secret is stored in the user-scoped `auth.json`:
 
 ```json
 {
-  "version": 1,
-  "credentials": {
-    "main_api_key": {
-      "kind": "api_key",
-      "value": "secret-value"
-    }
+  "main": {
+    "type": "api_key",
+    "key": "<API key>"
   }
 }
 ```
 
-Do not put `apiKey` or `api_key` in `providers.json`. Reading an existing
-`auth.json` fails if the schema version is unsupported or a credential value is
-empty; a missing file is treated as an empty credential file.
+Each top-level property is a credential id. Keep the provider's `credential`
+reference in sync with that id. Do not put `apiKey` or `api_key` in
+`providers.json`. A missing `auth.json` is treated as an empty credential store;
+a credential entry with an empty API key or OAuth access token is invalid.
+
+If you have an old `auth.json`, convert it before starting Devo. Move entries
+out of `credentials`, remove the old `version` field, and rename `kind` to
+`type` and API key `value` to `key`. For OAuth entries, use `access` and the
+current optional names `expires`, `accountId`, and `enterpriseUrl`. If you
+rename an id, update any `credential` references to match. Devo does not
+convert the file automatically. Do not print or share the file contents.
 
 ## Web Search
 
@@ -567,7 +572,7 @@ A custom model is selected directly through its provider/model reference:
   "provider": {
     "example": {
       "base_url": "https://api.example.com/v1",
-      "credential": "example_api_key",
+      "credential": "example",
       "wire_api": "openai_responses",
       "models": {
         "custom": {

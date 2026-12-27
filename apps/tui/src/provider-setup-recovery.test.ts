@@ -90,6 +90,7 @@ test("the empty model picker leads to OAuth sign-in and refreshes API-key option
   const selected: unknown[] = [];
   let cancelled = false;
   const provider = { id: "openai-codex", name: "Codex Subscription", authType: "oauth" as const };
+  let providerTabOpened = false;
   const menu = new ConfigurationMenuComponent({
     initialTab: "models",
     tui: { requestRender: () => {} } as never,
@@ -98,9 +99,9 @@ test("the empty model picker leads to OAuth sign-in and refreshes API-key option
     providerOptions: [provider],
     currentModel: undefined,
     availableModels: [],
-    scopedModels: [],
     configuredProviders: new Set(),
     requestRender: () => {},
+    onProviderTabOpened: () => { providerTabOpened = true; },
     onSelectProvider: (value) => selected.push(value),
     onSelectModel: () => assert.fail("No model is configured yet"),
     onSelectMcpConnection: () => assert.fail("This is provider setup"),
@@ -109,6 +110,7 @@ test("the empty model picker leads to OAuth sign-in and refreshes API-key option
   assert.match(menu.render(80).join("\n"), /providers/i);
   menu.handleInput("\x0c"); // Ctrl+L: switch from Models to Providers.
   assert.equal(menu.getActiveTab(), "providers");
+  assert.equal(providerTabOpened, true);
   assert.match(menu.render(80).join("\n"), /Codex Subscription/);
   menu.handleInput("\r");
   assert.deepEqual(selected, [provider]);
@@ -120,7 +122,7 @@ test("the empty model picker leads to OAuth sign-in and refreshes API-key option
   assert.equal(cancelled, true);
 });
 
-test("the model picker searches unsigned public models by default even with a saved scope", (t) => {
+test("the model picker searches unsigned public models without a custom model list", (t) => {
   initTheme("dark");
   const previous = getKeybindings();
   setKeybindings(new KeybindingsManager(KEYBINDINGS));
@@ -136,7 +138,6 @@ test("the model picker searches unsigned public models by default even with a sa
     providerOptions: [],
     currentModel: connected,
     availableModels: [connected],
-    scopedModels: [{ model: connected }],
     configuredProviders: new Set(["openai"]),
     initialModelSearch: "deepseek-flash",
     getModelRefreshFailed: () => refreshFailed,
@@ -150,17 +151,74 @@ test("the model picker searches unsigned public models by default even with a sa
   assert.match(render(), /No matching models/);
   refreshFailed = true;
   menu.updateModels(connected, [connected]);
-  assert.match(render(), /retry \/model/i);
+  assert.match(render(), /Model catalog refresh failed/);
   assert.equal(menu.getSearchValue(), "deepseek-flash");
   menu.updateModels(connected, [connected, publicModel]);
   assert.match(render(), /DeepSeek Flash/);
-  assert.doesNotMatch(render(), /retry \/model/i);
+  assert.doesNotMatch(render(), /Model catalog refresh failed/);
   assert.match(render(), /require sign in/);
   assert.equal(menu.getSearchValue(), "deepseek-flash");
   refreshFailed = false;
-  menu.handleInput("\x1bs"); // Alt+S: opt into the scoped list.
-  assert.match(render(), /No matching models/);
-  menu.handleInput("\x1bs");
-  assert.match(render(), /DeepSeek Flash/);
+  assert.doesNotMatch(render(), /all\/scoped|scope:/i);
   menu.handleInput("\r");
+});
+
+test("provider login keeps local options visible and retries the model catalog from the footer", (t) => {
+  initTheme("dark");
+  const previous = getKeybindings();
+  setKeybindings(new KeybindingsManager(KEYBINDINGS));
+  t.after(() => setKeybindings(previous));
+  let retries = 0;
+  const provider = { id: "openai-codex", name: "Codex Subscription", authType: "oauth" as const };
+  let menu: ConfigurationMenuComponent;
+  menu = new ConfigurationMenuComponent({
+    initialTab: "providers",
+    tui: { requestRender: () => {} } as never,
+    authStorage: { get: () => undefined, getAuthStatus: () => ({}) } as never,
+    modelRegistry: { getProviderAuthStatus: () => ({}) } as never,
+    providerOptions: [provider],
+    currentModel: undefined,
+    availableModels: [],
+    configuredProviders: new Set(),
+    requestRender: () => {},
+    onSelectProvider: () => assert.fail("Expected catalog retry before provider selection"),
+    onSelectMcpConnection: () => assert.fail("Expected provider setup"),
+    onSelectModel: () => assert.fail("Expected provider setup"),
+    onRetryModelCatalog: () => {
+      retries++;
+      menu.setModelCatalogRefreshStatus("loading");
+    },
+    onCancel: () => assert.fail("Expected provider setup"),
+  });
+
+  const render = () => menu.render(80).join("\n");
+  assert.match(render(), /Codex Subscription/);
+  assert.match(render(), /Ctrl.L models · Ctrl\+R refresh models/);
+  assert.match(render(), /Enter select/);
+  assert.match(render(), /Esc close/);
+  menu.handleInput("c");
+  menu.handleInput("o");
+  menu.handleInput("d");
+  menu.setModelCatalogRefreshStatus("failed");
+  assert.match(render(), /catalog failed/);
+  assert.match(render(), /Ctrl\+R retry/);
+  assert.match(render(), /Enter select/);
+  assert.match(render(), /Esc close/);
+  assert.doesNotMatch(render(), /provider list.*failed/i);
+  menu.handleInput("\x12"); // Ctrl+R retries without changing the provider search.
+  assert.equal(retries, 1);
+  assert.equal(menu.getSearchValue("providers"), "cod");
+  assert.match(render(), /catalog loading/);
+  assert.match(render(), /Enter select/);
+  assert.match(render(), /Esc close/);
+  menu.setModelCatalogRefreshStatus("failed");
+  menu.handleInput("\x1b[114;5u"); // Kitty CSI-u encoding for Ctrl+R.
+  assert.equal(retries, 2);
+  assert.equal(menu.getSearchValue("providers"), "cod");
+
+  menu.refreshAuthentication([provider, { id: "codex-new", name: "Codex New", authType: "api_key" }]);
+  menu.setModelCatalogRefreshStatus("ready");
+  assert.equal(menu.getSearchValue("providers"), "cod");
+  assert.match(render(), /Codex Subscription/);
+  assert.doesNotMatch(render(), /catalog refresh failed/);
 });

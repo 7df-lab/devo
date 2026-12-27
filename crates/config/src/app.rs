@@ -42,6 +42,7 @@ use crate::remove_user_auth_credential;
 use crate::write_atomic;
 use crate::write_provider_catalog_config;
 
+mod extensions;
 mod mcp_store;
 #[path = "provider_connection.rs"]
 mod provider_connection;
@@ -264,6 +265,7 @@ pub struct AppConfigStore {
     loader: FileSystemAppConfigLoader,
     workspace_root: Option<PathBuf>,
     user_config_file: PathBuf,
+    extension_config_file: PathBuf,
     config: AppConfig,
 }
 
@@ -281,6 +283,7 @@ impl AppConfigStore {
         Ok(Self {
             loader,
             workspace_root: workspace_root.map(Path::to_path_buf),
+            extension_config_file: user_config_file.clone(),
             user_config_file,
             config,
         })
@@ -474,56 +477,6 @@ impl AppConfigStore {
                 CollaborationMode::Plan => "plan".to_string(),
             }),
         );
-
-        let data = toml::to_string_pretty(&document)?;
-        write_atomic(target_config_file, data.as_bytes())?;
-
-        self.config = self
-            .loader
-            .load(self.workspace_root.as_deref())
-            .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(())
-    }
-
-    /// Persists a path-based skill enablement override in the user config.
-    pub fn set_skill_enabled(&mut self, path: PathBuf, enabled: bool) -> anyhow::Result<()> {
-        if path.as_os_str().is_empty() {
-            anyhow::bail!("skill path must not be empty");
-        }
-
-        let target_config_file = self.user_config_file.as_path();
-        if let Some(parent) = target_config_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut document = read_provider_config_document(target_config_file)?;
-        let document = ensure_toml_table(&mut document);
-        let skills = document
-            .entry("skills".to_string())
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        let skills = ensure_toml_table(skills);
-        let config = skills
-            .entry("config".to_string())
-            .or_insert_with(|| toml::Value::Array(Vec::new()));
-        if !config.is_array() {
-            *config = toml::Value::Array(Vec::new());
-        }
-
-        let path_text = path.display().to_string();
-        let entries = config
-            .as_array_mut()
-            .expect("skills.config should be an array after normalization");
-        entries.retain(|entry| {
-            entry
-                .as_table()
-                .and_then(|table| table.get("path"))
-                .and_then(toml::Value::as_str)
-                != Some(path_text.as_str())
-        });
-
-        let mut entry = toml::map::Map::new();
-        entry.insert("path".to_string(), toml::Value::String(path_text));
-        entry.insert("enabled".to_string(), toml::Value::Boolean(enabled));
-        entries.push(toml::Value::Table(entry));
 
         let data = toml::to_string_pretty(&document)?;
         write_atomic(target_config_file, data.as_bytes())?;
@@ -895,7 +848,12 @@ impl AppConfigLoader for FileSystemAppConfigLoader {
             )
             .map_err(|source| AppConfigError::Provider { source })?;
             if project_path.exists() {
-                let project_config = read_config_value(&project_path)?;
+                let mut project_config = read_config_value(&project_path)?;
+                extensions::prepare_project_overlay(
+                    &mut merged,
+                    &mut project_config,
+                    workspace_root,
+                );
                 provider_config.merge_overlay(
                     provider_section_from_value(&project_path, &project_config)?,
                     &project_config,

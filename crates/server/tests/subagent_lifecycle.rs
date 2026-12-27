@@ -930,7 +930,7 @@ async fn ephemeral_deny_all_child_agent_has_no_tools_and_one_turn() -> Result<()
         .as_array()
         .context("child inbox entries")?;
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["recoveryRequired"], true);
+    assert!(entries[0].get("recoveryRequired").is_none(), "{queue}");
     assert_eq!(
         entries[0]["input"],
         serde_json::json!([{"type":"text","text":"try a second turn"}])

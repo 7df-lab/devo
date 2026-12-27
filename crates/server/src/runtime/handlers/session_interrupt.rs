@@ -102,10 +102,11 @@ impl ServerRuntime {
             })?;
             let _guard = handle.lock_state_change().await;
             self.suspend_background_input(session_id);
-            (
-                self.cancel_background_goal_wait(session_id),
-                self.runtime_active_turn_id(session_id).await,
-            )
+            let active_turn_id = self.runtime_active_turn_id(session_id).await;
+            if let Some(turn_id) = active_turn_id {
+                handle.close_queue_steer(turn_id);
+            }
+            (self.cancel_background_goal_wait(session_id), active_turn_id)
         };
         let interrupted_turn = if let Some(turn_id) = active_turn_id {
             let response = self

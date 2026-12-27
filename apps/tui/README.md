@@ -50,12 +50,31 @@ Config/auth: `DEVO_CODING_AGENT_DIR` / `PRIME_AGENT_CODING_AGENT_DIR` → `~/.de
   skills, including commands and delegation templates created in Desktop.
 - Use `/skills disable <name>` and `/skills enable <name>` to change availability.
   The **Built-in skill shortcuts** setting only controls autocomplete.
-- Pick models with `/scoped-models`. Save the list in that selector to reuse
-  it in future sessions. Switch between the full list and your selection
-  with Alt+S in `/model`. Unsaved changes and tree labels belong to the
-  current session while the TUI is running.
+- Pick a model with `/model` or Ctrl+L. The selector searches the available
+  models and saves the selected model as the default.
+- Session tree labels last only while the TUI session is running.
 - Run `/autonomous status` to inspect the current goal. The `on` and `off`
   arguments resume and pause it. Use `/goal <objective>` to start one.
+
+## Queued input
+
+`steer` asks to deliver at a safe point during a turn. `follow` waits for the
+current turn to finish. Neither can jump ahead of earlier queued input. During a
+turn, use Enter to steer or Alt+Enter to queue as follow (default shortcuts).
+
+Press Alt+Up to browse the queue. The input area is labeled **Queue** while
+a queued message is selected. Press Alt+Enter to switch a queued message you
+sent between `follow` and `steer`. This changes its delivery only, not its
+contents or position. A `steer` behind an earlier `follow` still waits its turn.
+Press Enter to save a text edit without changing delivery, or clear the text
+and press Enter to remove an ordinary entry. Press Esc to return to your draft
+without interrupting the turn.
+
+After Stop, waiting messages stay in the queue. Send a new message to wake the
+queue: it goes behind the messages that were already waiting. When you reopen a
+session after a crash, Devo sends messages that were still waiting in order. It
+does not resend the interrupted turn's message. Use `/continue` to resume a
+paused turn, not to resend a queued message.
 
 ## Tool output
 
@@ -69,6 +88,17 @@ Expanded rows retain the same header and show
 full arguments and readable results beneath it.
 Ctrl+O expands result details: search titles, URLs and snippets, or fetched page
 text. Expanded output is capped to keep large provider responses manageable.
+
+Background shell results, agent messages, refinement outcomes, and successful
+compaction summaries use compact transcript rows. Cycling conversation detail with Ctrl+O keeps the same
+header and adds the full output, message, or summary under a single `╰─` gutter
+in expanded mode. Changing the detail level does not add separators between
+transcript rows. Blank lines in the content remain visible when expanded.
+The `shell` row keeps the exit status and command. The `agent`
+row shows sender → receiver before the preview, shortening the preview first in
+narrow terminals. The `refine` row shows the outcome and change count; expand it
+for the summary, change list, and per-edit diffs when available. Compaction token
+counts and warnings remain visible without expansion.
 
 ## Traces
 
@@ -94,6 +124,13 @@ upload-oriented builtin is disabled through `excludedBuiltinCommands` (`src/host
 the command from `src/native-agent-connection.ts` over the `src/native-traffic-log.ts` sink.
 
 ## Transcript navigation
+
+When you run `devo resume <session-id>`, the terminal opens with the latest
+50 transcript items. Scroll up with the wheel or Page Up to fetch earlier
+pages while keeping your place. Ctrl+End returns to live output. In inline
+mode, press Page Up to load an earlier page into terminal scrollback.
+The initial transcript shares the request started during resume. A failed
+history read or a live change can trigger a fresh read.
 
 Tree navigation replaces the visible transcript with the selected active path. Navigating to
 an earlier user message restores that message to an empty editor rather than replaying it twice.

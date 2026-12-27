@@ -113,12 +113,7 @@ impl ServerRuntime {
             else {
                 return Ok(None);
             };
-            let interrupted = self.background_input_suspended(session_id)
-                || item.metadata.as_ref().is_some_and(|metadata| {
-                    metadata.get("ownerInterrupted") == Some(&serde_json::Value::Bool(true))
-                });
-            let held = requires_queue_review(&item);
-            if held && !interrupted {
+            if requires_queue_review(&item) {
                 return Err(());
             }
             if reservation.active_turn.is_some()
@@ -143,7 +138,7 @@ impl ServerRuntime {
                     reservation.latest_turn.as_ref().map(|turn| turn.native.id),
                 )
             });
-            if interrupted || !current || waiting {
+            if !current || waiting {
                 {
                     let mut queue = reservation
                         .pending_turn_queue
@@ -155,16 +150,11 @@ impl ServerRuntime {
                         return Err(());
                     };
                     if !reservation.ephemeral {
-                        let removed = match self.deps.db.remove_pending_by_id(
+                        let removed = self.deps.db.remove_pending_by_id(
                             &session_id,
                             crate::db::QueueType::Turn,
                             &item.id,
-                        ) {
-                            Ok(false) if held => {
-                                self.deps.db.discard_held_queue_steer(&session_id, &item.id)
-                            }
-                            result => result,
-                        };
+                        );
                         if let Err(error) = removed {
                             tracing::warn!(%session_id, %error, "failed to discard obsolete goal input");
                             return Err(());

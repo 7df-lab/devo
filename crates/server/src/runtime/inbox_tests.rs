@@ -136,7 +136,7 @@ async fn followup_head_blocks_later_steer_until_next_turn() -> Result<()> {
 }
 
 #[tokio::test]
-async fn failed_turn_start_persistence_restores_claimed_fifo_barrier() -> Result<()> {
+async fn failed_turn_start_persistence_keeps_uncertain_claim_out_of_waiting_queue() -> Result<()> {
     let home = tempfile::tempdir()?;
     let provider = Arc::new(InboxProvider {
         requests: StdMutex::new(Vec::new()),
@@ -172,7 +172,7 @@ async fn failed_turn_start_persistence_restores_claimed_fifo_barrier() -> Result
         /*session_dir*/ None,
         /*delete_root_tree*/ false,
     )?);
-    let started = runtime.handle_incoming(connection,json!({"id":3,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"must remain visible"}],"idempotencyKey":"failure-input"}})).await.context("failed start")?;
+    let started = runtime.handle_incoming(connection,json!({"id":3,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"uncertain claim"}],"idempotencyKey":"failure-input"}})).await.context("failed start")?;
     assert!(started.get("error").is_some(), "{started}");
     let listed = runtime
         .handle_incoming(
@@ -181,15 +181,8 @@ async fn failed_turn_start_persistence_restores_claimed_fifo_barrier() -> Result
         )
         .await
         .context("queue list")?;
-    assert_eq!(
-        listed["result"]["entries"].as_array().map(Vec::len),
-        Some(1)
-    );
-    assert_eq!(
-        listed["result"]["entries"][0]["recoveryRequired"],
-        json!(true)
-    );
-    let later = runtime.handle_incoming(connection,json!({"id":5,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"cannot overtake"}],"idempotencyKey":"later"}})).await.context("later start")?;
+    assert_eq!(listed["result"]["entries"], json!([]));
+    let later = runtime.handle_incoming(connection,json!({"id":5,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"later independent input"}],"idempotencyKey":"later"}})).await.context("later start")?;
     assert!(later.get("error").is_some(), "{later}");
     assert!(provider.requests.lock().unwrap().is_empty());
     runtime.shutdown().await;
@@ -274,12 +267,7 @@ async fn failed_steer_history_persistence_holds_unconsumed_prefix() -> Result<()
         )
         .await
         .context("list")?;
-    let entries = listed["result"]["entries"].as_array().context("entries")?;
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0]["recoveryRequired"], json!(true), "{listed}");
-    assert_eq!(entries[1]["recoveryRequired"], json!(true), "{listed}");
-    assert_eq!(entries[0]["preview"], "STEER_0");
-    assert_eq!(entries[1]["preview"], "STEER_1");
+    assert_eq!(listed["result"]["entries"], json!([]));
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
     runtime.shutdown().await;
     drain.abort();
@@ -287,7 +275,7 @@ async fn failed_steer_history_persistence_holds_unconsumed_prefix() -> Result<()
 }
 
 #[tokio::test]
-async fn interrupt_between_host_admission_and_drain_keeps_result_held() -> Result<()> {
+async fn stop_between_host_admission_and_drain_keeps_result_waiting() -> Result<()> {
     let home = tempfile::tempdir()?;
     let provider = Arc::new(InboxProvider {
         requests: StdMutex::new(Vec::new()),
@@ -342,22 +330,132 @@ async fn interrupt_between_host_admission_and_drain_keeps_result_held() -> Resul
         .iter()
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].id, item.id);
-    assert_eq!(
-        pending[0].metadata.as_ref().unwrap()["ownerInterrupted"],
-        true
-    );
-    assert!(crate::runtime::handlers::queue_steer::requires_queue_review(&pending[0]));
+    assert_eq!(json!(pending), json!([item]));
     assert!(provider.requests.lock().unwrap().is_empty());
     let retry = runtime.handle_incoming(connection, json!({"id":3,"method":"session/queue/retry","params":{"sessionId":session,"queueItemId":item.id}})).await.context("retry")?;
-    assert!(retry.get("error").is_none(), "{retry}");
+    assert!(retry.get("error").is_some(), "{retry}");
+    assert!(runtime.background_input_suspended(session));
+    let woke = runtime.handle_incoming(connection, json!({"id":4,"method":"session/queue/push","params":{"sessionId":session,"idempotencyKey":"wake","input":[{"type":"text","text":"NEW_HUMAN_INPUT"}]}})).await.context("human wake")?;
+    assert_eq!(woke["result"]["entry"]["position"], 2, "{woke}");
     tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
         .await??
         .forget();
     assert!(!runtime.background_input_suspended(session));
-    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let first = serde_json::to_string(&provider.requests.lock().unwrap()[0])?;
+    assert!(first.contains("completed work") && !first.contains("NEW_HUMAN_INPUT"));
     provider.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
+        .await??
+        .forget();
+    let second = serde_json::to_string(&provider.requests.lock().unwrap()[1])?;
+    assert!(second.contains("NEW_HUMAN_INPUT"));
+    runtime.shutdown().await;
+    drain.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_keeps_human_waiters_and_next_unique_send_appends_then_drains() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let provider = Arc::new(InboxProvider {
+        requests: StdMutex::new(Vec::new()),
+        started: Semaphore::new(/*permits*/ 0),
+        release: Semaphore::new(/*permits*/ 0),
+    });
+    let runtime = crate::test_support::TestRuntime::new(provider.clone())
+        .with_test_model()
+        .runtime(home.path());
+    let (tx, mut rx) = crate::test_outbound_channel(512);
+    let connection = runtime
+        .register_connection(ClientTransportKind::Stdio, tx)
+        .await;
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    runtime.handle_incoming(connection,json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"_meta":{"devo":{"protocol":"native"}},"clientInfo":{"name":"stop-fifo","title":"test","version":"1"}}})).await;
+    let created = runtime.handle_incoming(connection,json!({"id":2,"method":"session/new","params":{"cwd":home.path(),"idempotencyKey":"stop-fifo-session"}})).await.context("new session")?;
+    let session = SessionId::from(
+        created["result"]["session"]["id"]
+            .as_str()
+            .context("session id")?,
+    );
+    let started = runtime.handle_incoming(connection,json!({"id":3,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"INTERRUPTED_ACTIVE"}],"idempotencyKey":"active"}})).await.context("start active turn")?;
+    assert!(started.get("error").is_none(), "{started}");
+    let active = started["result"]["turn"]["id"]
+        .as_str()
+        .context("active turn id")?;
+    let wait_started = || async {
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
+            .await??
+            .forget();
+        Ok::<_, anyhow::Error>(())
+    };
+    wait_started().await?;
+    let push = |request_id, key, text| {
+        runtime.handle_incoming(connection, json!({"id": request_id, "method":"session/queue/push","params":{"sessionId":session,"input":[{"type":"text","text":text}],"idempotencyKey":key}}))
+    };
+    for (request_id, key, text) in [(4, "old-a", "OLDER_A"), (5, "old-b", "OLDER_B")] {
+        let response = push(request_id, key, text).await.context("queue input")?;
+        assert_eq!(response["result"]["outcome"], "queued", "{response}");
+    }
+    let stopped = runtime.handle_incoming(connection, json!({"id":6,"method":"session/interrupt","params":{"scope":{"scope":"session","sessionId":session}}})).await.context("stop active turn")?;
+    assert_eq!(stopped["result"], json!({"interrupted":true}), "{stopped}");
+    let duplicate = push(7, "old-a", "OLDER_A")
+        .await
+        .context("replay duplicate")?;
+    assert_eq!(
+        duplicate["result"]["outcome"], "alreadyAccepted",
+        "{duplicate}"
+    );
+    let rejected = runtime.handle_incoming(connection, json!({"id":8,"method":"session/queue/push","params":{"sessionId":session,"input":[],"idempotencyKey":"empty"}})).await.context("reject empty input")?;
+    assert!(rejected.get("error").is_some(), "{rejected}");
+    runtime.drain_queue_if_idle(session).await;
+    assert!(runtime.background_input_suspended(session));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let listed = runtime
+        .handle_incoming(
+            connection,
+            json!({"id":9,"method":"session/queue/list","params":{"sessionId":session}}),
+        )
+        .await
+        .context("list stopped queue")?;
+    let entries = listed["result"]["entries"]
+        .as_array()
+        .context("waiting entries")?;
+    assert_eq!(
+        entries
+            .iter()
+            .map(|item| (
+                item["preview"].as_str(),
+                item["recoveryRequired"].as_bool().unwrap_or(false)
+            ))
+            .collect::<Vec<_>>(),
+        [(Some("OLDER_A"), false), (Some("OLDER_B"), false)]
+    );
+    let next = push(10, "next", "WAKE_C")
+        .await
+        .context("admit wake input")?;
+    assert_eq!(next["result"]["entry"]["position"], 3, "{next}");
+    for (index, expected, must_not_have) in [
+        (1, "OLDER_A", ["OLDER_B", "WAKE_C"].as_slice()),
+        (2, "OLDER_B", ["WAKE_C"].as_slice()),
+        (3, "WAKE_C", [].as_slice()),
+    ] {
+        wait_started().await?;
+        let request = serde_json::to_string(&provider.requests.lock().unwrap()[index])?;
+        assert!(
+            request.contains(expected) && must_not_have.iter().all(|text| !request.contains(text)),
+            "{request}"
+        );
+        assert_ne!(
+            runtime
+                .runtime_active_turn_id(session)
+                .await
+                .map(|id| id.to_string())
+                .as_deref(),
+            Some(active)
+        );
+        provider.release.add_permits(1);
+    }
+    assert_eq!(provider.requests.lock().unwrap().len(), 4);
     runtime.shutdown().await;
     drain.abort();
     Ok(())

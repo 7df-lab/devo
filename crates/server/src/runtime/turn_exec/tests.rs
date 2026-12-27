@@ -93,6 +93,7 @@ fn context_compaction_failure_closes_item_and_reports_visible_error() {
     assert!(matches!(item, ServerNotification::ItemCompleted { .. }));
     let _ = ServerNotification::ContextCompactionFailed {
         session_id,
+        trigger: None,
         message,
     };
 }

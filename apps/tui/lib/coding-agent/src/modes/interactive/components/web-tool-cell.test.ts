@@ -60,6 +60,26 @@ test("explicit custom web renderers retain their own shell", () => {
 	assert.match(plain(cell.render(100)).join("\n"), /CUSTOM WEB CALL/);
 });
 
+test("web expansion adds no gap before output and keeps literal whitespace", () => {
+	initTheme();
+	const cell = new ToolExecutionComponent("web_fetch", "call", { url: "https://example.test" }, {}, undefined, ui, process.cwd());
+	cell.updateResult({ content: [{ type: "text", text: "First line\n\n  indented line  \nLast line" }], isError: false });
+	const collapsed = cell.render(100);
+
+	cell.setExpanded(true);
+	const expanded = cell.render(100);
+	assert.deepEqual(expanded.slice(0, collapsed.length), collapsed);
+	assert.deepEqual(plain(expanded.slice(collapsed.length)), [
+		" ╰─ url: https://example.test",
+		"  › First line",
+		"    ",
+		"      indented line  ",
+		"    Last line",
+	]);
+	cell.setExpanded(false);
+	assert.deepEqual(cell.render(100), collapsed);
+});
+
 for (const [name, args] of [
 	["web_fetch", { url: "https://doc.rust-lang.org/book/ch17-02-concurrency-with-async.html" }],
 	["web_search", { query: "Rust asynchronous programming documentation and tutorials for beginners" }],

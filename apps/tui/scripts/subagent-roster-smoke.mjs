@@ -75,7 +75,7 @@ export async function checkSubagentRoster({ provider, mux, session, send, waitFo
   await send("ROSTER_ROOT_TASK");
   await waitFor("Python spawn returned while child is held", () => provider.ready("parent") && provider.ready("child"));
   mux(["send-keys", "-t", session, "-l", "roster-render-probe"]);
-  await waitFor("live child count after render barrier", () => screen().includes("roster-render-probe") && /Subagents\s+1\b/.test(screen()));
+  await waitFor("live child count after render barrier", () => screen().includes("roster-render-probe") && /subagents\s+1\b/i.test(screen()));
   if (/\[Agent spawned\]/i.test(screen())) throw new Error("Routine spawn leaked into the parent chat");
   mux(["send-keys", "-t", session, "C-u"]);
   mux(["send-keys", "-t", session, "Down"]);
@@ -101,7 +101,7 @@ export async function checkSubagentRoster({ provider, mux, session, send, waitFo
   }
   const { sessionId, turnId } = envelope(parent);
   mux(["send-keys", "-t", session, "Escape"]);
-  const result = "Steering: roster-worker: ROSTER_CHILD_FINISHED";
+  const result = "steer: roster-worker: ROSTER_CHILD_FINISHED";
   await waitFor("compact child message is visible in the pending queue", () => screen().includes(result));
   if (/\[system\] Child agent/.test(screen())) throw new Error("Raw child completion leaked into the queue preview");
   mux(["resize-window", "-t", session, "-x", "100", "-y", "16"]);
@@ -134,7 +134,7 @@ export async function checkSubagentRoster({ provider, mux, session, send, waitFo
   mux(["send-keys", "-t", session, "-l", "roster-delivery-render-probe"]);
   await waitFor("queue clears when the child message enters the turn", () => {
     const text = screen();
-    return text.includes("roster-delivery-render-probe") && /Subagents\s+0 ·/.test(text) && !text.includes(result);
+    return text.includes("roster-delivery-render-probe") && /subagents\s+0 ·/i.test(text) && !text.includes(result);
   });
   if (/Delivered:|\[Agent (?:spawned|message)\]/i.test(screen())) throw new Error("Unexpected delivery notice in the parent chat");
   if (records().filter(event => event.method === "turn/started" && turn(event)?.sessionId === sessionId).length !== 1) {

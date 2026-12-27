@@ -54,7 +54,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn admission_after_claim_preserves_fifo_on_recovery() {
+    fn admission_after_archiving_ambiguous_claim_preserves_fifo() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("order.db")).unwrap();
         let session = SessionId::new();
@@ -82,15 +82,18 @@ mod tests {
         db.claim_queue_steer(&session, &middle, &TurnId::new())
             .unwrap();
         let last = item("last");
+        let newest = item("newest");
         db.admit_inbox(&session, &last).unwrap();
         db.recover_interrupted_queue_steers(&session).unwrap();
+        assert!(!db.admit_inbox(&session, &middle).unwrap());
+        assert!(db.admit_inbox(&session, &newest).unwrap());
         assert_eq!(
             db.list_pending(&session, QueueType::Turn)
                 .unwrap()
                 .iter()
                 .map(|item| item.id)
                 .collect::<Vec<_>>(),
-            vec![middle.id, last.id]
+            vec![last.id, newest.id]
         );
     }
 

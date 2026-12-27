@@ -39,7 +39,7 @@ resolver = "3"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88.0"
-version = "0.2.26"
+version = "0.2.27"
 
 [workspace.dependencies]
 agent-client-protocol = "0.14.0"
@@ -55,7 +55,6 @@ bm25 = "2.3.2"
 bytes = "1"
 chrono = "0.4.43"
 clap = { version = "4", features = ["derive"] }
-colored = "2"
 crossbeam-channel = "0.5.15"
 derive_more = "2"
 devo-arg0 = { path = "crates/arg0" }

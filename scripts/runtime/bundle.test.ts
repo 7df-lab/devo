@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
 import { bundleRuntime } from "./bundle";
 import { WINDOWS_SANDBOX_HELPERS } from "./backend";
@@ -50,3 +51,37 @@ test("Windows bundle smoke checks require helpers even for cross-target builds",
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("agent Node resolves global CommonJS and ESM packages from its private prefix", () => {
+  const node = Bun.which("node");
+  if (!node) return;
+  const supported = Bun.spawnSync([node, "-p", "Number(process.versions.node.split('.')[0]) >= 22" ]).exitCode === 0;
+  if (!supported) return;
+  const root = mkdtempSync(join(tmpdir(), "devo node global packages "));
+  try {
+    const modules = join(root, "runtime/node/lib/node_modules");
+    const cjs = join(modules, "devo-cjs-probe");
+    const esm = join(modules, "devo-esm-probe");
+    mkdirSync(cjs, { recursive: true });
+    mkdirSync(esm, { recursive: true });
+    writeFileSync(join(cjs, "package.json"), JSON.stringify({ name: "devo-cjs-probe", main: "index.cjs" }));
+    writeFileSync(join(cjs, "index.cjs"), "module.exports = 'cjs-ok';\n");
+    writeFileSync(join(esm, "package.json"), JSON.stringify({ name: "devo-esm-probe", type: "module", exports: "./index.mjs" }));
+    writeFileSync(join(esm, "index.mjs"), "export default 'esm-ok';\n");
+    const bootstrap = join(root, "runtime/node-global-bootstrap.mjs");
+    writeFileSync(bootstrap, readFileSync(join(import.meta.dir, "node-global-bootstrap.mjs")));
+    writeFileSync(join(root, "runtime/node-global-loader.mjs"), readFileSync(join(import.meta.dir, "node-global-loader.mjs")));
+    const script = "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const esm = await import('devo-esm-probe'); if (require('devo-cjs-probe') !== 'cjs-ok' || esm.default !== 'esm-ok') process.exit(1);";
+    const result = Bun.spawnSync([node, "--input-type=module", "-e", script], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        DEVO_NODE_MODULES: modules,
+        NODE_PATH: modules,
+        NODE_OPTIONS: `--import=${pathToFileURL(bootstrap).href}`,
+      },
+    });
+    expect({ exit: result.exitCode, stderr: result.stderr.toString() }).toEqual({ exit: 0, stderr: "" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 30_000);

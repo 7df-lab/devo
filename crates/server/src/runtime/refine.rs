@@ -288,18 +288,8 @@ fn schedule_refine_run_inner(
     }
     // Admission only queues work. Filesystem validation and initialization run
     // on the blocking pool at apply time, never in the actor/host-request path.
-    let proposal_id = format!("refine_{}", Uuid::new_v4());
-    let pending = PendingRefine {
-        proposal_id: proposal_id.clone(),
-        instructions: params.instructions.clone(),
-        global: params.global,
-        rollback_id: params.rollback_id.clone(),
-        trajectory_item_ids: params.trajectory_item_ids.clone(),
-        trajectory_evidence,
-        requested_at: Utc::now(),
-        autonomous,
-        prepared: None,
-    };
+    let pending = PendingRefine::from_request(params, autonomous, trajectory_evidence);
+    let proposal_id = pending.proposal_id.clone();
     PENDING_REFINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -316,6 +306,27 @@ fn schedule_refine_run_inner(
 }
 
 /// Build a no-op proposal placeholder used when instructions are absent.
+impl PendingRefine {
+    pub(super) fn from_request(
+        params: &SessionRefineRunParams,
+        autonomous: bool,
+        trajectory_evidence: Option<serde_json::Value>,
+    ) -> Self {
+        let proposal_id = format!("refine_{}", Uuid::new_v4());
+        Self {
+            proposal_id,
+            instructions: params.instructions.clone(),
+            global: params.global,
+            rollback_id: params.rollback_id.clone(),
+            trajectory_item_ids: params.trajectory_item_ids.clone(),
+            trajectory_evidence,
+            requested_at: Utc::now(),
+            autonomous,
+            prepared: None,
+        }
+    }
+}
+
 pub(crate) fn placeholder_proposal(pending: &PendingRefine) -> RefineProposal {
     RefineProposal {
         id: pending.proposal_id.clone(),
@@ -510,24 +521,7 @@ impl ServerRuntime {
             let prepared = if let Some(prepared) = pending.prepared.take() {
                 prepared
             } else {
-                let target_dir = session_dir.to_path_buf();
-                let target_pending = pending.clone();
-                let harness_path = tokio::task::spawn_blocking(move || {
-                    refine_target_harness_path(&target_dir, &target_pending)
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-                match harness_path {
-                    Err(error) => Err(error),
-                    Ok(path) if pending.rollback_id.is_some() => {
-                        Ok((path, placeholder_proposal(&pending)))
-                    }
-                    Ok(path) => self
-                        .plan_refine_proposal_llm(session_id, &pending, &path)
-                        .await
-                        .map(|proposal| (path, proposal)),
-                }
+                self.prepare_refine(session_id, session_dir, &pending).await
             };
             let handle = self.session(session_id).await?;
             // Never hold admission while waiting for the model. Recheck after
@@ -567,30 +561,66 @@ impl ServerRuntime {
                 }
                 return None;
             }
-            let applied = match prepared {
-                Err(error) => Some(AppliedRefine::failed(&pending, error)),
-                Ok((harness_path, proposal)) => {
-                    let session_dir = session_dir.to_path_buf();
-                    let failed_pending = pending.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        commit_refinement(&session_dir, &harness_path, &pending, proposal)
-                    })
-                    .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => {
-                            Some(AppliedRefine::failed(&failed_pending, error.to_string()))
-                        }
-                    }
-                }
-            };
-            if let Some(applied) = &applied {
-                // Still under the idle admission gate: actor sequence allocation and
-                // the transcript leaf cannot race a new inline turn or MergeTurn.
-                self.persist_applied_refinement(session_id, applied).await;
-            }
+            let applied = self
+                .commit_prepared_refine(session_id, session_dir, pending, prepared)
+                .await;
             return applied;
         }
+    }
+
+    pub(super) async fn prepare_refine(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        session_dir: &Path,
+        pending: &PendingRefine,
+    ) -> Result<(std::path::PathBuf, RefineProposal), String> {
+        let target_dir = session_dir.to_path_buf();
+        let target_pending = pending.clone();
+        let harness_path = tokio::task::spawn_blocking(move || {
+            refine_target_harness_path(&target_dir, &target_pending)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+        match harness_path {
+            Err(error) => Err(error),
+            Ok(path) if pending.rollback_id.is_some() => Ok((path, placeholder_proposal(pending))),
+            Ok(path) => self
+                .plan_refine_proposal_llm(session_id, pending, &path)
+                .await
+                .map(|proposal| (path, proposal)),
+        }
+    }
+
+    /// Called with the idle admission gate held.
+    pub(super) async fn commit_prepared_refine(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        session_dir: &Path,
+        pending: PendingRefine,
+        prepared: Result<(std::path::PathBuf, RefineProposal), String>,
+    ) -> Option<AppliedRefine> {
+        let applied = match prepared {
+            Err(error) => Some(AppliedRefine::failed(&pending, error)),
+            Ok((harness_path, proposal)) => {
+                let session_dir = session_dir.to_path_buf();
+                let failed_pending = pending.clone();
+                match tokio::task::spawn_blocking(move || {
+                    commit_refinement(&session_dir, &harness_path, &pending, proposal)
+                })
+                .await
+                {
+                    Ok(applied) => applied,
+                    Err(error) => Some(AppliedRefine::failed(&failed_pending, error.to_string())),
+                }
+            }
+        };
+        if let Some(applied) = &applied {
+            // Still under the idle admission gate: actor sequence allocation and
+            // the transcript leaf cannot race a new inline turn or MergeTurn.
+            self.persist_applied_refinement(session_id, applied).await;
+        }
+        applied
     }
 }
 
@@ -603,7 +633,7 @@ pub(crate) struct AppliedRefine {
 }
 
 impl AppliedRefine {
-    fn failed(pending: &PendingRefine, error: String) -> Self {
+    pub(super) fn failed(pending: &PendingRefine, error: String) -> Self {
         Self {
             proposal: placeholder_proposal(pending),
             autonomous: pending.autonomous,

@@ -60,30 +60,20 @@ JSON 和凭据成功写入后，provider 所有的旧 TOML 字段才会删除；
 Provider 记录在 `providers.json` 中存放 credential 引用：
 
 ```json
-{"provider":{"deepseek":{"credential":"deepseek_api_key"}}}
-```
-
-旧的 `auth.json` credential 结构仍可用于迁移兼容：
-
-```json
-{"provider":{"deepseek":{"credential":"deepseek_api_key"}}}
+{"provider":{"deepseek":{"credential":"deepseek"}}}
 ```
 
 实际密钥放在用户级 `auth.json`：
 
 ```json
-{"version":1,"credentials":{"deepseek_api_key":{"kind":"api_key","value":"sk-your-key"}}}
+{"deepseek":{"type":"api_key","key":"sk-your-key"}}
 ```
 
-旧 provider 引用了不存在的 credential id 时，Devo 会在解析阶段报错并指出
-`auth.json`。不要把 `apiKey` 或 `api_key` 写进 `providers.json`。
+旧格式的 `auth.json` 不属于上述 TOML 迁移范围。Devo 不会自动转换它；请在启动前将凭据条目移到顶层并更新旧字段名。
+如果 provider 引用了不存在的 credential id，Devo 会在解析阶段报错并指出 `auth.json`。
+不要把 `apiKey` 或 `api_key` 写进 `providers.json`。
 
-## 检查配置
+## Verify your setup
 
-运行：
-
-```bash
-devo doctor
-```
-
-`devo doctor` 会输出 config home、配置状态、provider 状态和模型目录状态。手动编辑配置后应运行它。
+Restart `devo` after editing the configuration. Choose a model with `/model`
+and send a short prompt to check that the provider responds.

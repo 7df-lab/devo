@@ -24,7 +24,7 @@ UI. Keep the id stable when renaming a provider.
       "enabled": true,
       "name": "DeepSeek Anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "anthropic_messages",
       "models": {
         "my-model": {"name": "My Model"}
@@ -160,13 +160,13 @@ onboarding saves the Connection.
 Store the credential reference in the provider record:
 
 ```json
-{"provider":{"deepseek":{"credential":"deepseek_api_key"}}}
+{"provider":{"deepseek":{"credential":"deepseek"}}}
 ```
 
 Store the actual key in the user-scoped `auth.json`:
 
 ```json
-{"version":1,"credentials":{"deepseek_api_key":{"kind":"api_key","value":"sk-your-key"}}}
+{"deepseek":{"type":"api_key","key":"sk-your-key"}}
 ```
 
 Onboarding writes both files for you. Do not put `apiKey`, `api_key`, or a
@@ -199,7 +199,7 @@ local_provider = "exa"
 
 [tools.web_search.local_providers.exa]
 kind = "exa"
-credential = "exa_api_key"
+credential = "exa"
 max_results = 5
 ```
 

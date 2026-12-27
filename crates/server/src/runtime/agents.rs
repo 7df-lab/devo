@@ -44,9 +44,7 @@ impl ServerRuntime {
             ));
         }
 
-        let parent_handle = self.session(parent_session_id).await.ok_or_else(|| {
-            ToolCallError::InvalidInput(format!("session not found: {parent_session_id}"))
-        })?;
+        let parent_handle = self.agent_session_for_action(parent_session_id).await?;
         let parent_snapshot = if let Some(snapshot) = self
             .active_spawn_snapshot_for_session(parent_session_id)
             .await
@@ -319,6 +317,8 @@ impl ServerRuntime {
         summary.session_dir = child_session_dir_path.clone();
         summary.prompt_token_estimate = core_session.prompt_token_estimate;
         let child_session = RuntimeSession {
+            deferred_history: false,
+            restored_leaf: None,
             runtime_context,
             rollout_path,
             summary: summary.clone(),
@@ -579,32 +579,59 @@ impl ServerRuntime {
         let Some(parent_session_id) = summary.parent_session_id() else {
             return;
         };
-        let child_session_id = summary.session_id();
-        if self.child_parent_and_path(child_session_id).await.is_some() {
-            return;
-        }
-        let nickname = summary
-            .agent_nickname
-            .clone()
-            .or_else(|| summary.native.title.clone())
+        self.restore_child_registry_entry(
+            crate::persistence::ChildRegistration {
+                session_id: summary.session_id(),
+                parent_session_id,
+                agent_path: summary.agent_path.clone(),
+                nickname: summary
+                    .agent_nickname
+                    .clone()
+                    .or_else(|| summary.native.title.clone()),
+                role: summary.agent_role.clone(),
+                spawned_at: summary.native.created_at,
+                latest_status: runtime_session
+                    .latest_turn
+                    .as_ref()
+                    .map(|turn| turn.native.status),
+            },
+            summary.session_dir.as_deref(),
+        )
+        .await;
+    }
+
+    /// A cold, finished child still owns its address in the parent roster.
+    pub(super) async fn restore_child_registry_entry(
+        &self,
+        child: crate::persistence::ChildRegistration,
+        session_dir: Option<&std::path::Path>,
+    ) {
+        let parent_session_id = child.parent_session_id;
+        let child_session_id = child.session_id;
+        let nickname = child
+            .nickname
             .unwrap_or_else(|| child_session_id.to_string());
-        let agent_path = if let Some(agent_path) = &summary.agent_path {
-            agent_path.clone()
+        let agent_path = if let Some(agent_path) = child.agent_path {
+            agent_path
         } else {
             let parent_path = self.session_agent_path(parent_session_id).await;
             AgentPath::new(parent_path).join(&nickname).0
         };
-        let status = runtime_session
-            .latest_turn
-            .as_ref()
-            .map(|turn| terminal_subagent_status_from_turn(turn.native.status, false))
+        let status = child
+            .latest_status
+            .map(|status| {
+                terminal_subagent_status_from_turn(status, /*close_requested*/ false)
+            })
             .unwrap_or(SubagentStatus::Running);
-        let session_dir = runtime_session
-            .summary
-            .session_dir
-            .as_ref()
-            .map(|dir| dir.display().to_string());
-        self.register_child_agent(
+        let session_dir = session_dir.map(|dir| dir.display().to_string());
+        // Check and publish under one lock. A concurrent direct resume
+        // may have registered the same child while the journal was read.
+        let mut registries = self.agent_registries.lock().await;
+        let registry = registries.entry(parent_session_id).or_default();
+        if registry.get(&child_session_id).is_some() {
+            return;
+        }
+        registry.register(
             parent_session_id,
             child_session_id,
             SubagentMetadata {
@@ -612,19 +639,15 @@ impl ServerRuntime {
                 parent_session_id,
                 agent_path,
                 nickname,
-                role: summary
-                    .agent_role
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string()),
+                role: child.role.unwrap_or_else(|| "default".to_string()),
                 status,
-                spawned_at: summary.native.created_at,
+                spawned_at: child.spawned_at,
                 closed_at: None,
                 last_task_message: None,
                 close_requested: false,
                 session_dir,
             },
-        )
-        .await;
+        );
     }
 
     pub(in crate::runtime) async fn set_agent_status(
@@ -809,12 +832,35 @@ impl ServerRuntime {
             .to_agent_info())
     }
 
+    /// Resume can publish a finished child in the roster without starting
+    /// its actor. Only an action on that specific agent needs its queue and
+    /// turn state. Do not admit arbitrary unloaded session IDs as parents.
+    async fn agent_session_for_action(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> Result<SessionHandle, ToolCallError> {
+        if let Some(handle) = self.session(session_id).await {
+            return Ok(handle);
+        }
+        if self.child_parent_and_path(session_id).await.is_none() {
+            return Err(ToolCallError::InvalidInput(format!(
+                "session not found: {session_id}"
+            )));
+        }
+        self.get_or_load_parent_session(session_id)
+            .await
+            .map_err(|error| {
+                ToolCallError::InternalError(format!("restore child {session_id}: {error}"))
+            })
+    }
+
     async fn resolve_agent_route(
-        &self,
+        self: &Arc<Self>,
         from_session_id: SessionId,
         target: &str,
     ) -> Result<AgentRoute, ToolCallError> {
         let child = self.resolve_child_agent(from_session_id, target).await?;
+        self.agent_session_for_action(child.session_id).await?;
         Ok(AgentRoute {
             to_session_id: child.session_id,
         })

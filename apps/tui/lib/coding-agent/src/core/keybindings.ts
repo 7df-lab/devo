@@ -18,7 +18,6 @@ export interface AppKeybindings {
 	"app.exit": true;
 	"app.suspend": true;
 	"app.model.select": true;
-	"app.model.toggleScope": true;
 	"app.tools.expand": true;
 	"app.subagents.focus": true;
 	// Existing user keymap IDs remain stable for backwards compatibility.
@@ -83,7 +82,6 @@ export const KEYBINDINGS = {
 		description: "Suspend to background",
 	},
 	"app.model.select": { defaultKeys: "ctrl+l", description: "Open model selector" },
-	"app.model.toggleScope": { defaultKeys: "alt+s", description: "Toggle model selector scope" },
 	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Cycle conversation detail", defaultKeyScope: "editor" },
 	"app.subagents.focus": {
 		defaultKeys: "alt+a",
@@ -107,7 +105,7 @@ export const KEYBINDINGS = {
 	},
 	"app.message.followUp": {
 		defaultKeys: "alt+enter",
-		description: "Queue follow-up message",
+		description: "Queue follow-up message or switch queued delivery",
 	},
 	"app.message.navigateOlder": {
 		defaultKeys: "alt+up",

@@ -65,7 +65,7 @@ test("an exact provider/model route wins over another provider's matching model 
   }));
   let selected: string | undefined;
   const selector = new ModelSelectorComponent(
-    {requestRender(){}} as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()), [],
+    {requestRender(){}} as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()),
     model => {selected=model.provider;}, () => {}, "deepseek/deepseek-v4-flash",
     {availableModels:models as never,configuredProviders:new Set(),inline:true,getRows:()=>30},
   );
@@ -87,7 +87,7 @@ test("explicit nested routes override sign-in priority while short names keep it
   const selected: string[] = [];
   for (const query of ["north-east/org/model-v1", "NORTH-EAST/org/model-v1", "model-v1", "org/model-v1"]) {
     const selector = new ModelSelectorComponent(
-      { requestRender() {} } as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()), [],
+      { requestRender() {} } as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()),
       model => { selected.push(model.provider); }, () => {}, query,
       { availableModels: models as never, configuredProviders: new Set(["northeast"]), inline: true, getRows: () => 30 },
     );
@@ -105,7 +105,7 @@ test("a catalog refresh prefers a newly available route unless the user navigate
   const selected: string[] = [];
   for (const navigate of [false, true]) {
     const selector = new ModelSelectorComponent(
-      { requestRender() {} } as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()), [],
+      { requestRender() {} } as never, undefined, ModelRegistry.inMemory(AuthStorage.inMemory()),
       model => { selected.push(model.provider); }, () => {}, "vendor/model",
       { availableModels: models.slice(0, 2) as never, configuredProviders: new Set(["alpha", "beta"]), inline: true },
     );

@@ -112,18 +112,21 @@ try {
   const chat = (mode as unknown as { chatContainer: { render(width: number): string[] } }).chatContainer;
   const rows = chat.render(100).join("\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   if (outputPath) fs.writeFileSync(outputPath, rows);
+  const successHeader = `✓ compaction · ${(12000).toLocaleString()} → ${(3000).toLocaleString()} tokens`;
   if (scenario === "skipped") {
     assert.equal((rows.match(/Session is too short to compact/g) ?? []).length, 1, rows);
-    assert.doesNotMatch(rows, /Compaction · completed|Compaction finished/);
+    assert.ok(!rows.includes(successHeader), rows);
+    assert.doesNotMatch(rows, /Compaction finished/);
   } else if (scenario === "error") {
     assert.equal((rows.match(/cannot compact while a turn is active or queued/g) ?? []).length, 1, rows);
-    assert.doesNotMatch(rows, /Compaction · completed|Compaction finished/);
+    assert.ok(!rows.includes(successHeader), rows);
+    assert.doesNotMatch(rows, /Compaction finished/);
   } else {
-    assert.equal((rows.match(/Compaction · completed/g) ?? []).length, 1, rows);
+    assert.equal(rows.split(successHeader).length - 1, 1, rows);
     assert.doesNotMatch(rows, /Compaction finished\./);
     if (scenario === "queued") {
       assert.equal((rows.match(/这确实是一个方向/g) ?? []).length, 1, rows);
-      assert.ok(rows.indexOf("Compaction · completed") < rows.indexOf("这确实是一个方向"), rows);
+      assert.ok(rows.indexOf(successHeader) < rows.indexOf("这确实是一个方向"), rows);
     }
   }
 } catch (error) {

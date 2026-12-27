@@ -70,7 +70,7 @@ test("update_plan renders a dedicated checklist cell", () => {
 	const renderedLines = component.render(80);
 	const rendered = renderedLines.join("\n");
 	const plainLines = renderedLines.map(stripAnsi);
-	assert.match(plainLines[0] ?? "", /^\s✓ Plan · 2 steps · done$/);
+	assert.match(plainLines[0] ?? "", /^\s✓ plan · 2 steps · done$/);
 	assert.match(plainLines[1] ?? "", /^\s{2}✓ Inspect the lifecycle$/);
 	assert.match(plainLines[2] ?? "", /^\s{2}▶ Add a regression test$/);
 	const wrappedLines = component.render(20).map(stripAnsi);
@@ -104,4 +104,55 @@ test("consecutive Python calls render as compact adjacent rows", () => {
 	assert.equal(renderedRows.length, 3);
 	assert.equal(renderedRows.some((line) => line.trim() === ""), false);
 	assert.ok(renderedRows.every((line) => line.includes("✓")));
+});
+
+test("Python agent message receipts show outgoing routes without replacing the Python row", () => {
+	initTheme();
+	const ui = { requestRender() {} } as unknown as TUI;
+	const cell = new ToolExecutionComponent(
+		"ipython",
+		"python-message",
+		{ code: "await send_review()" },
+		{ agentLabel: "Implementer" },
+		undefined,
+		ui,
+		process.cwd(),
+	);
+	cell.markExecutionStarted();
+	cell.updateResult({
+		content: [{ type: "text", text: "{'id': 'message-1'}" }],
+		details: {
+			result: "{'id': 'message-1'}",
+			sentAgentMessages: [
+				{
+					id: "message-1",
+					message: "Review ready.\nSecond paragraph.",
+					deliveryStatus: "queued",
+					receiverRole: "child",
+					target: { activeSessionId: "active-id", sessionId: "target-id", sessionName: "Reviewer" },
+				},
+				{
+					id: "message-2",
+					message: "All done.",
+					deliveryStatus: "delivered",
+					receiverRole: "parent",
+					target: { activeSessionId: "active-parent-id", sessionId: "parent-id" },
+				},
+			],
+		},
+		isError: false,
+	});
+	const collapsed = cell.render(80).map(stripAnsi);
+	assert.match(collapsed[0] ?? "", /^ ✓ python · await send_review\(\)/);
+	assert.deepEqual(collapsed.slice(1), [
+		" ◆ agent · Implementer → Reviewer · queued · Review ready. Second paragraph.",
+		" ◆ agent · Implementer → parent agent · All done.",
+	]);
+	cell.setExpanded(true);
+	const expanded = cell.render(80).map(stripAnsi);
+	assert.equal(expanded[0], collapsed[0]);
+	assert.ok(expanded.includes(" ╰─ Review ready."));
+	assert.ok(expanded.every((line) => line.trim()), "expansion inserts no decorative blank rows");
+	assert.ok(expanded.includes("    Second paragraph."));
+	assert.doesNotMatch(expanded.join("\n"), /'id': 'message-1'/);
 });

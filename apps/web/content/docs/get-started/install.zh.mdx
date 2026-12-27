@@ -26,7 +26,9 @@ Unix 安装器支持：
 | `--version <version>` | 固定 Devo 版本，而不是安装最新 release。 |
 | `--binary <path>` | 安装本地 `devo` 二进制，而不是下载 release archive。 |
 | `--install-dir <dir>` | 安装到自定义目录。 |
-| `--offline` | 从 `install.sh` 旁边的文件离线安装。 |
+| `--offline` | 从 `install.sh` 旁边的文件离线安装或升级。 |
+| `--offline-packages <dir>` | 应用单独准备的离线 Python/Node 包更新目录。 |
+| `--yes` | 确认当前安装目录，用于自动化安装或升级。 |
 | `--no-modify-path` | 不更新 shell profile。 |
 
 常用环境变量：
@@ -35,7 +37,7 @@ Unix 安装器支持：
 | --- | --- |
 | `VERSION` | 等同于 `--version`。 |
 | `DEVO_INSTALL_DIR` | 等同于 `--install-dir`。 |
-| `DEVO_SKIP_RG_INSTALL=1` | 跳过内置 `rg` sidecar 安装。 |
+| `DEVO_NO_MODIFY_PATH=1` | 不更新 shell profile。 |
 
 ## Windows
 
@@ -80,12 +82,127 @@ devo upgrade
 
 Linux 和 macOS 上，`devo upgrade` 会下载并运行 `install.sh`。Windows 上，它会启动一个独立的 PowerShell 安装器，因为 Windows 不能在当前进程仍持有 `devo.exe` 时替换该文件。
 
-## Install Without Internet Access
+## 离线安装、升级和包更新
 
-Download the complete CLI archive for the destination OS/architecture and
-`SHA256SUMS.txt` from the same release on a connected computer. Verify its SHA-256
-and transfer the files. Extract the full archive and run its `devo` executable
-directly, or run the included installer from the extracted directory:
+完整终端归档包含 devo、ripgrep、TUI、Node.js、CPython、npm 和应用依赖。断网电脑不需要系统级 Python、pip、Node.js、npm、Rust 或 Bun。Linux 仍要求 glibc 2.28 或更高版本。
+
+### 下载准备工具
+
+在联网电脑上打开 [GitHub Releases](https://github.com/7df-lab/devo/releases)，选择提供 `presets.json` 的发行版。将预设文件和同一版本的两个脚本放在同一目录，无需克隆仓库。脚本需要 Python 3.9 或更高版本。准备基础安装包或只使用 `--packages` 时，可以省略 `presets.json`。
+
+按提示输入带 `v` 前缀的版本标签。每个安装包都要指定一个新目录。以下示例准备 x64 Linux 的基础安装包，macOS 用户请按下表替换目标平台。
+
+```bash
+mkdir devo-offline-tools && cd devo-offline-tools
+printf 'devo 版本标签（含 v）> '
+read -r version
+for file in prepare_offline.py offline_packages.py presets.json; do
+    curl -fLO "https://github.com/7df-lab/devo/releases/download/$version/$file"
+done
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-offline
+```
+
+Windows 用户请在 PowerShell 中运行以下命令。后续示例中的 `python3` 可替换为 `py -3`。
+
+```powershell
+$version = Read-Host 'devo 版本标签（含 v）'
+New-Item -ItemType Directory devo-offline-tools
+Set-Location devo-offline-tools
+foreach ($file in 'prepare_offline.py', 'offline_packages.py', 'presets.json') {
+    Invoke-WebRequest "https://github.com/7df-lab/devo/releases/download/$version/$file" -OutFile $file
+}
+py -3 .\prepare_offline.py $version x86_64-pc-windows-msvc devo-offline
+```
+
+| 目标平台 | x64 | ARM64 |
+| --- | --- | --- |
+| Linux | `x86_64-linux-musl` | `aarch64-linux-musl` |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` |
+
+### 选择依赖预设
+
+在工具目录中执行以下命令即可离线列出和查看预设，无需提供版本号、目标平台或输出目录。
+
+```bash
+python3 prepare_offline.py --list-presets
+python3 prepare_offline.py --show-preset engineering
+```
+
+| 预设 | 使用场景 |
+| --- | --- |
+| `pdf` | 提取表格、合并 PDF、生成报告 |
+| `word` | 读写 Word 文档、填充模板 |
+| `excel` | 读写和分析电子表格 |
+| `ppt` | 创建和编辑 PowerPoint 演示文稿 |
+| `office` | 包含 `pdf`、`word`、`excel` 和 `ppt` |
+| `data-analysis` | 数据分析、统计和图表绘制 |
+| `browser` | 使用 Python 自动操作浏览器并解析网页 |
+| `network` | 通过 HTTP、WebSocket 或 ZeroMQ 调用接口和收发消息 |
+| `security` | 离线分析抓包文件、取证文件和日志，检查证书、监控系统并生成报告 |
+| `communication` | 数字通信系统建模和串口通信 |
+| `space` | 卫星轨道和天文坐标计算 |
+| `telemetry` | 解析二进制遥测数据和 CCSDS 数据包 |
+| `simulation` | 控制系统建模与仿真 |
+| `engineering` | 包含 `communication`、`space`、`telemetry` 和 `simulation` |
+| `development` | Python 测试、代码检查、Git 操作和进程管理 |
+| `node-development` | 编译、运行和格式化 TypeScript |
+| `node-office` | 使用 Node.js 生成 Excel 和 PowerPoint 文件 |
+| `node-browser` | 使用 Node.js 自动操作浏览器并解析网页 |
+| `all` | 包含其他所有 Python 和 Node.js 预设 |
+
+用逗号分隔多个预设，或重复指定 `--preset`。运行命令会检查平台兼容性、解析传递依赖并准备安装包。
+
+```bash
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-with-presets --preset office --preset data-analysis
+```
+
+**请另行准备外部资源。** Playwright 需要匹配版本的浏览器二进制文件，Linux 还可能需要额外的共享库。生成 PDF 和图表时，目标系统需具备所需字体。天文计算可能需要星历文件、地球定向参数和时间基准数据。GitPython 需要 Git 可执行文件。请在断网前备齐所需文件。
+
+### 准备安全分析离线包
+
+```bash
+python3 prepare_offline.py --show-preset security
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-security --preset security
+```
+
+`--show-preset` 显示当前电脑对应的版本。脚本会根据内置运行时选择匹配的 `cryptography` 和 `pyOpenSSL` 版本。可以搭配 `--packages packages.json` 自定义依赖，或用 `--packages-only` 更新已有安装。
+
+使用 `security` 或 `all` 时，请另行准备以下资源。
+
+- 在离线目标电脑上将 TShark 加入 `PATH`，供 PyShark 读取抓包文件。为 python-magic 安装与目标架构匹配的 libmagic 动态库及其 `magic.mgc` 数据库。如果脚本在准备电脑上找不到这些工具，会显示警告。请在目标电脑上运行 `tshark --version`，并在安装后的 Python 运行时中执行 `import magic; print(magic.from_buffer(b"hello"))` 进行验证。
+- 在联网电脑上允许 pip 从源码构建 `hexdump` 和 `unicodecsv`。对于 CPython 3.13，Intel Mac 上的 `cbor2==6.3.0` 和 Windows ARM64 上的 `yara-python==4.5.4` 缺少预编译 wheel。请提供兼容的 wheel，或在本机用 Rust 构建 cbor2、用 C 编译工具链构建 yara-python。macOS 15 之前的系统可能还需要在本机编译 pySigma 依赖的 `google-re2`。
+
+### 添加自定义包或覆盖版本
+
+在 `packages.json` 中指定精确版本。可以单独使用自定义清单，也可以搭配预设。
+
+```json
+{
+  "python": ["humanize==4.12.3"],
+  "node": ["is-number@7.0.0"]
+}
+```
+
+```bash
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-custom --packages packages.json
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-combined --preset office,engineering --packages packages.json
+```
+
+脚本分别合并 Python 和 Node.js 依赖并去重。预设之间的版本冲突会导致准备失败。`--packages` 指定的版本优先于预设，脚本会显示覆盖详情。更换包版本时，请检查它与 devo 自带依赖的兼容性。
+
+完整归档中的 `runtime/packages.json` 或依赖更新包中的 `packages.json` 会记录所选预设、直接依赖和实际打包的传递依赖版本。如需完全复用同一批文件，请保留生成的安装包。
+
+### 检查兼容性
+
+- 准备额外依赖时，联网电脑与目标电脑的操作系统和 CPU 架构必须一致。若自带的 Python 没有 pip，请用带 pip 的 CPython 3.13 运行脚本（`python3.13` 或 `py -3.13`）。
+- 使用自定义运行环境时，在联网电脑上将 `DEVO_PYTHON` 和 `DEVO_NODE` 设为对应的本地可执行文件路径。请使用 CPython 3.13，并确保 Node.js 的主版本和模块 ABI 与目标环境一致。devo 自带 Node.js 24。
+- 在上述六种目标平台上，`telemetry`、`engineering` 和 `all` 包含的 `ccsdspy==2.1.0` 只提供源码包。请允许 pip 在联网电脑上下载构建依赖。
+- 在 Windows ARM64 上，`space`、`engineering` 和 `all` 中的 Astropy 依赖 `pyerfa`。该包缺少兼容 CPython 3.13 的 wheel，可能需要本地编译工具。如果构建失败，请检查出错的包名和平台，选择兼容的版本或缩小预设范围，并在目标电脑上验证。
+
+### 离线安装或升级
+
+将包含归档、校验文件和安装脚本的整个输出目录传输到目标电脑，在该目录中执行对应系统的命令。
 
 ```bash
 sh ./install.sh --offline
@@ -95,27 +212,31 @@ sh ./install.sh --offline
 .\install.ps1 -Offline
 ```
 
-The archive includes ripgrep and all TUI/Python dependencies. First launch does
-not download runtimes or run package managers. Re-running the installer repairs
-the original incomplete v0.2.0 installation. Close running Devo instances before
-upgrading on Windows. Provider settings and sessions stay in your Devo home.
+升级前，请核对安装器显示的安装目录、运行环境和包目录。Python 包位于 `runtime/python-site`。Node.js 包位于 `runtime/node` 下的 npm 全局目录，供智能体启动的 Node.js 程序通过 CommonJS 和 ESM 加载。
 
-Cloud models still require connectivity. Offline inference requires a compatible
-local endpoint with model weights already downloaded, or an accessible LAN
-before disconnecting. Disable catalog/update refreshes in `config.toml`:
+### 单独离线更新包
 
-```toml
-[updates]
-enabled = false
-check_on_startup = false
+请使用与现有安装相同的 devo 版本和目标平台。准备脚本仍会下载并验证完整归档，但只需把依赖更新包传输到离线电脑。
 
-[catalog]
-offline = true
-refresh_on_startup = false
+> 更新包未列出的已有依赖会保留。清单中选择的依赖及其传递依赖可更新同名已有包。
+
+```bash
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-package-update --preset office,space --packages packages.json --packages-only
 ```
 
-These flags do not block provider, tool or MCP traffic. Use `devo doctor` to check
-the private runtimes and Python dependencies.
+将更新包复制到离线电脑，在**更新包目录内**打开终端。使用随包提供的安装脚本，在 Linux 或 macOS 上执行第一条命令，在 Windows PowerShell 中执行第二条。
+
+```bash
+sh ./install.sh --offline-packages .
+```
+
+```powershell
+.\install.ps1 -OfflinePackages $PWD.Path
+```
+
+安装程序会要求确认安装目录，并在应用更新前检查更新包、运行时兼容性和包清单。
+
+云端模型仍需要网络。完全断网时，请提前准备可访问的本地模型或局域网模型，并按需关闭目录和更新检查。
 
 ## 验证
 
@@ -123,7 +244,6 @@ the private runtimes and Python dependencies.
 
 ```bash
 devo --version
-devo doctor
 ```
 
 如果找不到 `devo`，把安装目录加入 `PATH` 后重新打开终端。如果仓库搜索出现 `rg` 错误，重新运行安装器，或把 `rg` 安装到 `devo` 二进制旁边。

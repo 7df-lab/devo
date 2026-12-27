@@ -51,6 +51,14 @@ export const ASYNC_BASH_COMPLETION_CUSTOM_TYPE = "async_bash_completion";
 export const ASYNC_BASH_COMPLETION_PREVIEW_LABEL = "Background command finished";
 /** Display-only custom message projected from a Native shell result. */
 export const NATIVE_SHELL_COMPLETION_CUSTOM_TYPE = "Background shell";
+export const NATIVE_AGENT_MESSAGE_CUSTOM_TYPE = "Agent message";
+export const NATIVE_REFINEMENT_CUSTOM_TYPE = "Refinement";
+
+/** Display metadata for Native transcript notifications; not written to the session journal. */
+export type NativeHostCellDisplay =
+	| { kind: "agent"; sender?: string }
+	| { kind: "shell"; summary: string; outcome: "success" | "error" | "warning" }
+	| { kind: "refine"; outcome: "applied" | "not-applied"; changes: string[]; refinementId?: string };
 
 /**
  * Names and other metadata interpolated into a `[<kind> ...]` header line must not
@@ -63,6 +71,8 @@ export function sanitizeMessageHeaderValue(value: string): string {
 
 export interface SessionSlashCommandDetails {
 	command: SessionSlashCommand;
+	/** Native queue execution supplies its own outcome rather than the local command loader. */
+	queued?: boolean;
 	commandEntryId?: string;
 }
 

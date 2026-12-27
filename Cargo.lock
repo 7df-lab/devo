@@ -896,16 +896,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
-name = "colored"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
-dependencies = [
- "lazy_static",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "combine"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1375,7 +1365,7 @@ checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 
 [[package]]
 name = "devo-arg0"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -1395,13 +1385,12 @@ dependencies = [
 
 [[package]]
 name = "devo-cli"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
  "clap",
- "colored",
  "devo-arg0",
  "devo-core",
  "devo-harness",
@@ -1411,9 +1400,11 @@ dependencies = [
  "devo-provider",
  "devo-safety",
  "devo-server",
+ "devo-skills",
  "devo-tasks",
  "devo-util-paths",
  "devo-windows-sandbox",
+ "fs2",
  "futures",
  "libc",
  "pretty_assertions",
@@ -1425,11 +1416,12 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
 name = "devo-client"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1447,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "devo-config"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "devo-protocol",
@@ -1464,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "devo-core"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1516,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "devo-execpolicy"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -1533,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "devo-file-search"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -1549,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "devo-harness"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "chrono",
  "fs2",
@@ -1563,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "devo-kernel"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "devo-util-paths",
@@ -1583,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "devo-keyring-store"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "keyring",
  "tracing",
@@ -1591,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "devo-linux-sandbox"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -1603,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "devo-mcp"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1619,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "devo-network-proxy"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "pretty_assertions",
@@ -1631,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "devo-protocol"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "agent-client-protocol",
  "chrono",
@@ -1650,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "devo-provider"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1673,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "devo-rmcp-client"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "axum",
@@ -1708,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "devo-safety"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "async-trait",
  "devo-config",
@@ -1728,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "devo-sandbox"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1754,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "devo-sandbox-network-proxy"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "devo-sandbox",
@@ -1766,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "devo-server"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1817,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "devo-skills"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "chrono",
  "include_dir",
@@ -1834,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "devo-stress-tools"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1849,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "devo-tasks"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1865,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "devo-tools"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "async-trait",
  "devo-kernel",
@@ -1885,14 +1877,14 @@ dependencies = [
 
 [[package]]
 name = "devo-util-fuzzy"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "pretty_assertions",
 ]
 
 [[package]]
 name = "devo-util-git"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "assert_matches",
  "devo-util-paths",
@@ -1910,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "devo-util-paths"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "dirs",
  "pretty_assertions",
@@ -1919,11 +1911,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "url",
 ]
 
 [[package]]
 name = "devo-util-process"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "devo-sandbox",
@@ -1941,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "devo-util-shell-command"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1961,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "devo-web-mcp"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "devo-core",
  "devo-network-proxy",
@@ -1977,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "devo-windows-sandbox"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

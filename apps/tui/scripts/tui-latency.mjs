@@ -72,7 +72,7 @@ try {
     const accepted = performance.now();
     keys("Down", "Enter"); // Only our empty, newly-created workspace.
     const initial = await wait("initial session and chrome", state => sessionResult(state.records, "session/new")
-      && state.text.includes("Subagents") && state.text.includes("Scheduled") && state.text.includes("Shells"));
+      && /subagents 0/i.test(state.text) && /scheduled 0/i.test(state.text) && /shells 0/i.test(state.text));
     const original = sessionResult(initial.records, "session/new");
     let marker = await probe("START");
     sample.accepted_to_editable_ms = performance.now() - accepted;

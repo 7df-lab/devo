@@ -1,4 +1,4 @@
-//! User-facing CLI entrypoint for interactive, prompt, diagnostic, upgrade,
+//! User-facing CLI entrypoint for interactive, prompt, extension management, upgrade,
 //! and hidden server process modes.
 //!
 //! This binary owns command-line parsing, startup update checks, logging
@@ -11,6 +11,7 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::builder::PossibleValuesParser;
 use clap::builder::TypedValueParser as _;
+use clap::error::ErrorKind;
 use devo_core::AppConfig;
 use devo_core::AppConfigLoader;
 use devo_core::FileSystemAppConfigLoader;
@@ -31,20 +32,25 @@ use tracing_subscriber::filter::LevelFilter;
 mod agent_command;
 mod app_exit;
 mod daemon_command;
-mod doctor_command;
+mod extension_scope;
 mod mcp_command;
 mod prompt_command;
 mod prompt_host;
 mod prompt_session;
+mod skill_command;
+mod uninstall_command;
 mod upgrade_command;
 
 use agent_command::run_agent;
 use app_exit::AppExit;
-use doctor_command::run_doctor;
+use extension_scope::ExtensionScopeArgs;
 use mcp_command::McpCommand;
 use mcp_command::run_mcp;
 use prompt_command::PromptOutputFormat;
 use prompt_command::run_prompt;
+use skill_command::SkillCommand;
+use uninstall_command::UninstallOptions;
+use uninstall_command::run_uninstall;
 use upgrade_command::run_upgrade;
 
 /// Top-level `devo` command that dispatches to interactive agent mode or one
@@ -67,17 +73,29 @@ struct Cli {
             .try_map(|level| level.parse::<LevelFilter>())
     )]
     log_level: Option<LevelFilter>,
+}
 
-    /// Start with full-access permissions, skipping approval prompts.
-    #[arg(
-        long = "dangerously-skip-permissions",
-        visible_alias = "yolo",
-        global = true
-    )]
-    dangerously_skip_permissions: bool,
+impl Cli {
+    fn validate_extension_scope(&self) -> Result<()> {
+        match &self.command {
+            Some(Command::Mcp { scope, .. }) | Some(Command::Skill { scope, .. }) => {
+                scope.resolve().map(|_| ())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn main() -> Result<()> {
+    // Uninstall must run before arg0 creates files in Devo home.
+    if std::env::args_os().skip(1).any(|arg| arg == "uninstall")
+        && let Ok(Cli {
+            command: Some(Command::Uninstall(options)),
+            ..
+        }) = Cli::try_parse()
+    {
+        return run_uninstall(&options);
+    }
     devo_arg0::run_as_with_early_dispatch(
         |_paths| async {
             let result = run_cli().await;
@@ -171,6 +189,9 @@ fn exit_messages(exit: &AppExit, color_enabled: bool) -> Vec<String> {
 
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    if let Err(error) = cli.validate_extension_scope() {
+        clap::Error::raw(ErrorKind::ArgumentConflict, error.to_string()).exit();
+    }
     let log_level = cli.log_level.map(|level| level.to_string());
 
     match &cli.command {
@@ -192,15 +213,12 @@ async fn run_cli() -> Result<()> {
             )
             .await
         }
-        Some(Command::Doctor) => {
-            let _logging = install_logging(&cli)?;
-            run_doctor().await
-        }
-        Some(Command::Mcp { command }) => {
-            let _logging = install_logging(&cli)?;
-            run_mcp(command)
+        Some(Command::Mcp { scope, command }) => run_mcp(scope.resolve()?, command),
+        Some(Command::Skill { scope, command }) => {
+            skill_command::run_skill(scope.resolve()?, command)
         }
         Some(Command::Upgrade) => run_upgrade(),
+        Some(Command::Uninstall(options)) => run_uninstall(options),
         Some(Command::Daemon { command }) => {
             let _logging = install_server_logging(&cli)?;
             daemon_command::run_daemon(command).await
@@ -208,12 +226,7 @@ async fn run_cli() -> Result<()> {
         Some(Command::Resume { session_id }) => {
             maybe_print_startup_update(&cli).await;
             let _logging = install_logging(&cli)?;
-            let exit = run_agent(
-                log_level.as_deref(),
-                Some(*session_id),
-                cli.dangerously_skip_permissions,
-            )
-            .await?;
+            let exit = run_agent(log_level.as_deref(), Some(*session_id)).await?;
             for line in exit_messages(&exit, /*color_enabled*/ true) {
                 println!("{line}");
             }
@@ -242,12 +255,7 @@ async fn run_cli() -> Result<()> {
                 );
             }
             tracing::info!("launching InteractiveMode client (product TUI)");
-            let exit = run_agent(
-                log_level.as_deref(),
-                /*initial_session_id*/ None,
-                cli.dangerously_skip_permissions,
-            )
-            .await?;
+            let exit = run_agent(log_level.as_deref(), /*initial_session_id*/ None).await?;
             let exit_lines = exit_messages(&exit, /*color_enabled*/ true);
             tracing::info!(
                 line_count = exit_lines.len(),
@@ -318,9 +326,10 @@ fn server_process_args_from_cli(cli: &Cli) -> Option<ServerProcessArgs> {
         }),
         Some(Command::Resume { .. })
         | Some(Command::Prompt { .. })
-        | Some(Command::Doctor)
+        | Some(Command::Skill { .. })
         | Some(Command::Mcp { .. })
         | Some(Command::Upgrade)
+        | Some(Command::Uninstall(_))
         | Some(Command::Daemon { .. })
         | None => None,
     }
@@ -353,15 +362,24 @@ enum Command {
         /// The prompt text to send to the model.
         input: String,
     },
-    /// Diagnose configuration, provider connectivity, and system health.
-    Doctor,
-    /// Manage MCP server entries in the user config.
+    /// Manage locally installed skills.
+    Skill {
+        #[command(flatten)]
+        scope: ExtensionScopeArgs,
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
+    /// Manage MCP servers.
     Mcp {
+        #[command(flatten)]
+        scope: ExtensionScopeArgs,
         #[command(subcommand)]
         command: McpCommand,
     },
     /// Upgrade Devo to the latest released version.
     Upgrade,
+    /// Remove this Devo installation and its user data.
+    Uninstall(UninstallOptions),
     /// Start the runtime server process.
     #[command(hide = true)]
     Server {
@@ -386,9 +404,10 @@ fn startup_workspace_root(cli: &Cli) -> Option<std::path::PathBuf> {
     match cli.command {
         None | Some(Command::Resume { .. }) => None,
         Some(Command::Prompt { .. })
-        | Some(Command::Doctor)
+        | Some(Command::Skill { .. })
         | Some(Command::Mcp { .. })
         | Some(Command::Upgrade)
+        | Some(Command::Uninstall(_))
         | Some(Command::Daemon { .. })
         | Some(Command::Server { .. }) => std::env::current_dir().ok(),
     }
@@ -501,30 +520,13 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_dangerously_skip_permissions_flag() {
-        let cli = Cli::try_parse_from(["devo", "--dangerously-skip-permissions"])
-            .expect("parse dangerously-skip-permissions");
-
-        assert!(cli.command.is_none());
-        assert!(cli.dangerously_skip_permissions);
-    }
-
-    #[test]
-    fn cli_parses_yolo_alias_for_dangerously_skip_permissions() {
-        let cli = Cli::try_parse_from(["devo", "--yolo"]).expect("parse yolo");
-
-        assert!(cli.command.is_none());
-        assert!(cli.dangerously_skip_permissions);
-    }
-
-    #[test]
-    fn cli_parses_yolo_alias_on_resume_subcommand() {
-        let session_id = SessionId::new();
-        let cli = Cli::try_parse_from(["devo", "resume", session_id.as_ref(), "--yolo"])
-            .expect("parse resume with yolo");
-
-        assert!(matches!(cli.command, Some(Command::Resume { .. })));
-        assert!(cli.dangerously_skip_permissions);
+    fn removed_commands_and_flags_are_rejected() {
+        assert!(Cli::try_parse_from(["devo", "doctor"]).is_err());
+        let id = SessionId::new();
+        for flag in ["--dangerously-skip-permissions", "--yolo"] {
+            assert!(Cli::try_parse_from(["devo", flag]).is_err());
+            assert!(Cli::try_parse_from(["devo", "resume", id.as_ref(), flag]).is_err());
+        }
     }
 
     #[test]
@@ -547,7 +549,6 @@ mod tests {
                 command: None,
                 model: None,
                 log_level: Some(level),
-                dangerously_skip_permissions: false,
             };
 
             assert_eq!(
@@ -570,7 +571,6 @@ mod tests {
                 command: None,
                 model: None,
                 log_level: None,
-                dangerously_skip_permissions: false,
             },
             Cli {
                 command: Some(Command::Prompt {
@@ -581,7 +581,6 @@ mod tests {
                 }),
                 model: None,
                 log_level: None,
-                dangerously_skip_permissions: false,
             },
         ] {
             assert_eq!(
@@ -592,13 +591,8 @@ mod tests {
     }
 
     #[test]
-    fn startup_update_check_scope_skips_server_and_doctor() {
-        let doctor = Cli {
-            command: Some(Command::Doctor),
-            model: None,
-            log_level: None,
-            dangerously_skip_permissions: false,
-        };
+    fn startup_update_check_scope_skips_server_and_mcp() {
+        let mcp = Cli::try_parse_from(["devo", "mcp", "list"]).expect("parse mcp");
         let server = Cli {
             command: Some(Command::Server {
                 transport: devo_server::ServerTransportMode::Config,
@@ -608,11 +602,10 @@ mod tests {
             }),
             model: None,
             log_level: None,
-            dangerously_skip_permissions: false,
         };
 
         assert_eq!(
-            matches!(doctor.command, None | Some(Command::Prompt { .. })),
+            matches!(mcp.command, None | Some(Command::Prompt { .. })),
             false
         );
         assert_eq!(
@@ -697,6 +690,7 @@ mod tests {
 
         match cli.command {
             Some(Command::Mcp {
+                scope: _,
                 command:
                     McpCommand::Add {
                         name,
@@ -735,6 +729,7 @@ mod tests {
         .expect("parse mcp add http");
         match http.command {
             Some(Command::Mcp {
+                scope: _,
                 command:
                     McpCommand::Add {
                         name,
@@ -762,6 +757,7 @@ mod tests {
         .expect("parse mcp add sse");
         match sse.command {
             Some(Command::Mcp {
+                scope: _,
                 command:
                     McpCommand::Add {
                         name,
@@ -791,24 +787,28 @@ mod tests {
                 (
                     "list",
                     Some(Command::Mcp {
+                        scope: _,
                         command: McpCommand::List,
                     }),
                 ) => {}
                 (
                     "remove",
                     Some(Command::Mcp {
+                        scope: _,
                         command: McpCommand::Remove { name },
                     }),
                 ) => assert_eq!(name, "time"),
                 (
                     "enable",
                     Some(Command::Mcp {
+                        scope: _,
                         command: McpCommand::Enable { name },
                     }),
                 ) => assert_eq!(name, "time"),
                 (
                     "disable",
                     Some(Command::Mcp {
+                        scope: _,
                         command: McpCommand::Disable { name },
                     }),
                 ) => assert_eq!(name, "time"),
@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn server_process_args_from_cli_skips_non_server_command() {
-        let cli = Cli::try_parse_from(["devo", "doctor"]).expect("parse doctor");
+        let cli = Cli::try_parse_from(["devo", "mcp", "list"]).expect("parse mcp");
 
         assert_eq!(super::server_process_args_from_cli(&cli), None);
     }
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn noninteractive_startup_keeps_workspace_configuration() {
-        for args in [vec!["devo", "doctor"], vec!["devo", "prompt", "hello"]] {
+        for args in [vec!["devo", "upgrade"], vec!["devo", "prompt", "hello"]] {
             let cli = Cli::try_parse_from(args).expect("parse noninteractive");
             assert_eq!(
                 super::startup_workspace_root(&cli),

@@ -641,6 +641,27 @@ test("provider/authStale projects auth_stale", () => {
   );
 });
 
+test("queued maintenance echoes the command and exposes manual compaction failures", () => {
+  const state = createStreamState();
+  const [event] = nativeNotificationToPiEvents("queue/sessionCommandStarted", {
+    sessionId: "s1", queueItemId: "q1", text: "/REFINE keep rules",
+  }, state);
+  assert.equal(event?.type, "message_start");
+  const message = event?.message as { customType: string; details: unknown };
+  assert.equal(message.customType, "session_slash_command");
+  assert.deepEqual(message.details, {
+    command: { name: "refine", args: "keep rules", text: "/REFINE keep rules" },
+    commandEntryId: "q1", queued: true,
+  });
+  const [failure] = nativeNotificationToPiEvents("context/compactionFailed", {
+    sessionId: "s1", trigger: "manual", message: "Could not start queued compaction",
+  }, state);
+  assert.deepEqual(failure, {
+    type: "compaction_end", reason: "manual", result: undefined, aborted: false,
+    willRetry: false, errorMessage: "Could not start queued compaction", errorSeverity: "error",
+  });
+});
+
 test("queue/updated projects session_action_update from Native queue entries", () => {
   const state = createStreamState();
   const events = nativeNotificationToPiEvents(

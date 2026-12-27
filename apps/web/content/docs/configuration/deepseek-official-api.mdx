@@ -38,7 +38,7 @@ API:
       "enabled": true,
       "name": "DeepSeek Anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "anthropic_messages",
       "web_search": {"mode": "provider"},
       "web_fetch": {"mode": "provider"},
@@ -86,7 +86,7 @@ DeepSeek path:
     "deepseek-openai": {
       "name": "DeepSeek OpenAI Compatible",
       "base_url": "https://api.deepseek.com",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "openai_chat_completions",
       "models": {
         "deepseek-v4-pro": {
@@ -108,21 +108,16 @@ local_provider = "exa"
 
 [tools.web_search.local_providers.exa]
 kind = "exa"
-credential = "exa_api_key"
+credential = "exa"
 max_results = 5
 ```
 
-Then add `exa_api_key` to `auth.json`.
+Then add an `exa` entry to the top level of `auth.json` with `type` set to
+`api_key` and `key` set to your Exa API key.
 
 ## Validation Checklist
 
-Run:
-
-```bash
-devo doctor
-```
-
-Then start Devo and ask a read-only first prompt:
+Start `devo`, select the model with `/model` and send a read-only prompt.
 
 ```text
 Explain the project structure. Do not edit files yet.

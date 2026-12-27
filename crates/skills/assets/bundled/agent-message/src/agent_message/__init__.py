@@ -66,25 +66,33 @@ async def send(
     receipts = receipt.get("receipts") if isinstance(receipt, dict) else None
     if isinstance(receipts, list):
         for item in receipts:
-            if isinstance(item, dict) and "deliveryStatus" in item:
-                _emit_sent_message(item)
+            _emit_sent_message(item, payload["message"])
     else:
-        _emit_sent_message(receipt, receiver_role)
+        _emit_sent_message(receipt, payload["message"], receiver_role)
     return receipt
 
 
-def _emit_sent_message(receipt: dict[str, Any], receiver_role: str | None = None) -> None:
+def _emit_sent_message(
+    receipt: Any, message: str, receiver_role: str | None = None
+) -> None:
+    if not isinstance(receipt, dict):
+        return
+    status = receipt.get("deliveryStatus")
+    if (
+        status not in ("queued", "accepted", "delivered")
+        or receipt.get("status", "ok") != "ok"
+        or receipt.get("error") is not None
+    ):
+        return
     try:
         from rlm import emit
 
         label = (
-            "Agent message queued"
-            if receipt.get("deliveryStatus") in ("queued", "accepted")
-            else "Agent message sent"
+            "Agent message queued" if status in ("queued", "accepted") else "Agent message sent"
         )
-        display_receipt = dict(receipt)
-        if receiver_role in ("parent", "sibling", "child", "self"):
-            display_receipt["receiverRole"] = receiver_role
+        display_receipt = {**receipt, "message": message}
+        if receiver_role is not None:
+            display_receipt.setdefault("receiverRole", receiver_role)
         emit(
             {
                 _MESSAGE_DISPLAY_MIME: display_receipt,

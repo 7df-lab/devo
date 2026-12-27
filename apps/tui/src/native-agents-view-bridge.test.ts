@@ -50,7 +50,7 @@ function childSession(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function createFakeClient(): NativeRosterClient & {
+function createFakeClient(listed: Record<string, unknown>[] = [rootSession()]): NativeRosterClient & {
   requests: Array<{ method: string; params: unknown }>;
   notify: (method: string, params?: unknown) => void;
 } {
@@ -73,7 +73,7 @@ function createFakeClient(): NativeRosterClient & {
       requests.push({ method, params });
       if (method === "session/list") {
         return {
-          data: [rootSession()],
+          data: listed,
           nextCursor: null,
         };
       }
@@ -161,6 +161,16 @@ test("mapNativeSessionToSummary fills SessionSummary defaults and parent pointer
     taskState: undefined,
     lastActivityAt: "2026-01-01T01:30:00.000Z",
   });
+});
+
+test("roster reuses listed children in either order and preserves cancellation ids", async () => {
+  const expected = await fetchAgentRosterSummaries(createFakeClient(), { cwd: "/repo" });
+  for (const listed of [[rootSession(), childSession()], [childSession(), rootSession()]]) {
+    const client = createFakeClient(listed);
+    const summaries = await fetchAgentRosterSummaries(client, { cwd: "/repo" });
+    assert.deepEqual(client.requests.filter((r) => r.method === "session/read"), []);
+    assert.deepEqual(new Map(summaries.map((s) => [s.id, s])), new Map(expected.map((s) => [s.id, s])));
+  }
 });
 
 test("fetchAgentRosterSummaries nests agent/list children under session/list roots", async () => {

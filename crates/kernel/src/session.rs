@@ -1,5 +1,6 @@
 //! Session-scoped REPL process and execute/interrupt/shutdown.
 
+mod agent_message_display;
 #[cfg(test)]
 mod inflight_wait_tests;
 #[cfg(test)]
@@ -175,11 +176,13 @@ impl KernelSessionConfig {
 
         let (python, python_path_entries, extra_env) =
             if let Some(bundle) = RuntimeBundle::current() {
-                (
-                    bundle.python,
-                    vec![bundle.python_site],
-                    vec![("PYTHONNOUSERSITE".to_string(), "1".to_string())],
-                )
+                let mut extra_env = vec![("PYTHONNOUSERSITE".to_string(), "1".to_string())];
+                extra_env.extend(bundle.node_environment_overrides(
+                    std::env::var_os("PATH").as_deref(),
+                    std::env::var_os("NODE_PATH").as_deref(),
+                    std::env::var_os("NODE_OPTIONS").as_deref(),
+                ));
+                (bundle.python, vec![bundle.python_site], extra_env)
             } else {
                 let override_source = std::env::var_os("DEVO_RLM_RUNTIME_SRC")
                     .map(PathBuf::from)
@@ -257,6 +260,8 @@ pub struct CellOutput {
     /// Media attachments from `application/vnd.attachment+json`
     /// (e.g. attach-image skill).
     pub attachments: Vec<CellAttachment>,
+    /// Outbound agent-message display receipts, normalized for tool result details.
+    pub sent_agent_messages: Vec<Value>,
 }
 
 /// One file edit emitted by the kernel edit skill (display MIME).
@@ -1310,6 +1315,12 @@ async fn collect_into_shared(
                 }
                 if let Some(attachment) = parse_attachment_display(&data) {
                     out.output.attachments.push(attachment);
+                }
+                // A send outliving its cell must not be attributed to the next cell.
+                if event_id.as_deref() == Some(id)
+                    && let Some(message) = agent_message_display::parse(&data)
+                {
+                    out.output.sent_agent_messages.push(message);
                 }
             }
             KernelEvent::Stdout { .. }

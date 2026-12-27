@@ -130,7 +130,7 @@ mod tests {
         let auth_path = home.path().join("auth.json");
         let login = |account: &str| {
             std::fs::write(&auth_path, json!({"work": {
-                "kind": "oauth", "access": "fixture", "accountId": account, "expiresAt": 4_102_444_800_i64,
+                "type": "oauth", "access": "fixture", "accountId": account, "expires": 4_102_444_800_i64,
             }}).to_string()).unwrap();
         };
         login("first");

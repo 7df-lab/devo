@@ -103,7 +103,7 @@ fn retract_pending_preserves_fifo_and_claimed_items_are_not_retracted() {
             .iter()
             .map(|i| i.id)
             .collect::<Vec<_>>(),
-        vec![first.id, last.id]
+        vec![last.id]
     );
 }
 

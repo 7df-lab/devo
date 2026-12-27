@@ -266,7 +266,7 @@ impl ToolHandler for IpythonHandler {
                                     });
                                 }
                             });
-                            let provisional = json!({
+                            let mut provisional = json!({
                                 "content": [{
                                     "type": "text",
                                     "text": format!(
@@ -284,6 +284,10 @@ impl ToolHandler for IpythonHandler {
                                     "rationale": decision.rationale,
                                 }
                             });
+                            if !snapshot.sent_agent_messages.is_empty() {
+                                provisional["details"]["sentAgentMessages"] =
+                                    json!(snapshot.sent_agent_messages);
+                            }
                             return Ok(ToolResult::success(
                                 ToolResultContent::Json(provisional),
                                 "ipython backgrounded",
@@ -352,6 +356,9 @@ fn build_ipython_result(
                 })
                 .collect::<Vec<_>>()
         );
+    }
+    if !output.sent_agent_messages.is_empty() {
+        details["sentAgentMessages"] = json!(output.sent_agent_messages);
     }
     if let Some(ename) = output.error_name.as_ref() {
         details["errorEname"] = json!(ename);

@@ -1,12 +1,20 @@
 ---
 name: devo-delivery
-description: Deliver a Devo feature, bug fix, UX improvement or engineering change from a plain-language request through design, implementation, independent verification and repair. Respect requests limited to discussion, planning, investigation or review.
+description: Structured delivery for nontrivial devo features, behavior changes, UX improvements, and high-risk engineering work. Do not use for simple, localized changes. Respect requests limited to discussion, planning, investigation or review.
 ---
 
-# Devo delivery
+# devo delivery
 
 Follow the user's explicit language preference for conversation and progress updates. Otherwise use the primary natural language of their latest message. Write code, docs, skills and other project artifacts in English. Preserve localized content and user data.
 The lead owns the outcome. Briefly state the intended change and how to check it, then keep moving without routine sign-offs. Update the criteria when the user steers the work and recheck the affected paths.
+
+## When to use this skill
+
+Use this workflow for work that needs design across multiple parts of devo, changes user-visible behavior, has meaningful risk, or needs coordinated implementation and independent verification.
+
+Handle simple, localized tasks directly without invoking this workflow. Examples include a typo or wording fix, a small documentation addition, a catalog or preset entry, and an obvious one-file correction with a clear expected result. Make the change, do a proportionate check when useful, and report it. Do not require journey analysis, delegation, regression planning, or a full delivery record for these tasks.
+
+If a small-looking change reveals broader behavior or risk while investigating, switch to this workflow for the remaining work.
 
 ## Design from the user journey
 

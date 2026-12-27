@@ -4,7 +4,7 @@ import { startSubagentRosterProvider, checkSubagentRoster } from "./subagent-ros
 import { createRefineSmokeProvider } from "./refine-smoke-provider.mjs";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -40,7 +40,7 @@ async function run() {
   if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Invalid DEVO_TUI_TEST_TIMEOUT_MS");
   if (mux(["has-session", "-t", session], false).status === 0) throw new Error(`Session already exists: ${session}`);
 
-  const home = mkdtempSync(join(tmpdir(), "devo-tui-smoke-"));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "devo-tui-smoke-")));
   const trace = join(home, "protocol.ndjsonl");
   const sourceHome = process.env.DEVO_HOME || join(homedir(), ".devo");
   let abortServer;
@@ -210,7 +210,7 @@ async function run() {
     // The isolated test home has no saved approvals; admit only this test repo.
     await waitFor("workspace trust", (_events, text) => text.includes("Trust this workspace?"));
     mux(["send-keys", "-t", session, "Down", "Enter"]);
-    await waitFor("ready chat chrome", (events, text) => rpcSucceeded(events, "session/new") && text.includes("Subagents") && text.includes("Scheduled") && text.includes("Shells"));
+    await waitFor("ready chat chrome", (events, text) => rpcSucceeded(events, "session/new") && /subagents/i.test(text) && /scheduled/i.test(text) && /shells/i.test(text));
     console.log("=== boot ===\n" + pane);
     switch (scenario) {
       case "T1": break;
@@ -259,15 +259,20 @@ async function run() {
       case "refine": {
         const completed = (events, type) => events.some(r => r.method === "item/completed" && r.payload?.params?.item?.item?.type === type);
         await send("/refine");
-        await waitFor("idle refine no-op", (events, text) => refineProvider.calls === 1 && completed(events, "refinement") && text.includes("no changes needed"));
+        await waitFor("idle refine no-op", (events, text) => refineProvider.calls === 1 && completed(events, "refinement") && /no changes needed/i.test(text));
         const failedStart = records().length;
         await send("/refine");
-        await waitFor("refine failure visible", (events, text) => refineProvider.calls === 2 && completed(events.slice(failedStart), "warning") && text.includes("INVALID_REQUEST_ERROR"));
+        await waitFor("refine failure visible", (events, text) => refineProvider.calls === 2 && events.slice(failedStart).some(r => r.method === "item/completed" && r.payload?.params?.item?.item?.code === "refinement_not_applied") && text.includes("Not applied"));
         await send("Hold this turn for deferred refine.");
         await waitFor("held active turn", events => refineProvider.turnStarted && events.some(r => r.method === "turn/started"));
         const queuedStart = records().length;
         await send("/refine");
-        await waitFor("deferred refine admitted", events => rpcSucceeded(events.slice(queuedStart), "session/refine/run"));
+        await waitFor("deferred refine admitted", events => {
+          const recent = events.slice(queuedStart);
+          return (rpcSucceeded(recent, "turn/steer") || rpcSucceeded(recent, "session/queue/push"))
+            && recent.some(r => r.method === "queue/updated" && r.payload?.params?.queue?.some(
+              entry => entry.deliveryLocked && entry.input?.some(part => part.text === "/refine")));
+        });
         if (refineProvider.calls !== 2) throw new Error("Refine ran before the current turn ended");
         refineProvider.releaseTurn();
         await waitFor("deferred refine result", events => refineProvider.calls === 3 && completed(events.slice(queuedStart), "refinement"));
@@ -405,6 +410,10 @@ async function run() {
         await waitFor("own turn interrupted and live abort visible", events => events.some(event => event.method === "turn/completed"
           && event.payload?.params?.turn?.id === original.id && event.payload.params.turn.status === "interrupted")
           && screen().includes("Operation aborted"));
+        const live = screen();
+        if (live.match(/Operation aborted/g)?.length !== 1 || live.match(/ABORT_PARTIAL_MARKER/g)?.length !== 1) {
+          throw new Error(`Expected a single live abort and partial reply: ${live}`);
+        }
         const cloneStart = records().length;
         await send("/clone");
         await waitFor("clone clears original UI", events => rpcSucceeded(events.slice(cloneStart), "session/fork") && screen().includes("Cloned to new session"));
@@ -563,8 +572,8 @@ async function run() {
         // No chat keyboard event precedes these assertions: boot and background
         // reads must paint the dock after the separate startup trust prompt.
         await waitFor("authoritative zero activity without input", (events, text) =>
-          rpcSucceeded(events, "task/list") && /Subagents 0/.test(text)
-          && /Scheduled 0/.test(text) && /Shells 0/.test(text));
+          rpcSucceeded(events, "task/list") && /subagents 0/.test(text)
+          && /scheduled 0/.test(text) && /shells 0/.test(text));
         const initialReads = records().filter((r) => r.method === "task/list").length;
         await waitFor("automatic activity polling without input", (events) =>
           events.filter((r) => r.method === "task/list").length > initialReads);
@@ -720,7 +729,7 @@ async function run() {
     steeringServer?.closeAllConnections();
     steeringServer?.close();
     // The target is our own mkdtemp child, never the source credential folder.
-    if (dirname(home) !== resolve(tmpdir())) throw new Error("Unexpected smoke home location");
+    if (dirname(home) !== realpathSync(tmpdir())) throw new Error("Unexpected smoke home location");
     // The killed product can flush session files for a few beats after
     // kill-session; a cleanup race must never fail a passing run, so retry
     // briefly and then leave the temp dir to the OS.

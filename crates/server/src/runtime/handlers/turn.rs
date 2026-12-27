@@ -405,9 +405,24 @@ impl ServerRuntime {
                 RECOVERY_REQUIRED,
             );
         }
+        let turn_limit_reached = reservation.max_turns.is_some_and(|limit| {
+            limit == 0
+                || reservation
+                    .latest_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.native.sequence >= limit)
+        });
+        if turn_limit_reached && queue_policy != TurnStartQueuePolicy::Queue {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::InvalidParams,
+                "agent turn limit reached",
+            );
+        }
         let now = Utc::now();
         let mut cwd_change = None;
         if awaiting_recovery
+            || turn_limit_reached
             || reservation.active_turn.is_some()
             || super::queue_steer::inbox_head_index(
                 &reservation
@@ -453,18 +468,21 @@ impl ServerRuntime {
             );
             item.assign_client_identity();
             let queued_input_id = item.id;
-            if let Err(error) = self.persist_inbox_item(
+            let admitted = match self.persist_human_inbox_item(
                 params.session_id,
                 reservation.ephemeral,
                 &reservation.pending_turn_queue,
                 &item,
             ) {
-                return self.error_response(
-                    request_id,
-                    ProtocolErrorCode::InternalError,
-                    format!("failed to persist inbox input: {error}"),
-                );
-            }
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    return self.error_response(
+                        request_id,
+                        ProtocolErrorCode::InternalError,
+                        format!("failed to persist inbox input: {error}"),
+                    );
+                }
+            };
             let queue_len_after = {
                 let queue = reservation
                     .pending_turn_queue
@@ -484,15 +502,15 @@ impl ServerRuntime {
                 active_kind = ?reservation.active_turn.as_ref().map(|turn| turn.native.kind),
                 "queued follow-up input while turn active"
             );
-            let sid = params.session_id;
-            // The gate-free enqueue can race the post-turn drain: if the
-            // active turn ended between the snapshot and this push and the
-            // followup chain already found an empty queue, the entry would
-            // strand. Kick an idle-only drain; it no-ops otherwise.
-            let runtime = Arc::clone(self);
-            tokio::spawn(async move {
-                runtime.drain_queue_if_idle(sid).await;
-            });
+            if admitted {
+                let sid = params.session_id;
+                // An idle FIFO can be waiting for this send; if still active,
+                // post-turn scheduling will drain it instead.
+                let runtime = Arc::clone(self);
+                tokio::spawn(async move {
+                    runtime.drain_queue_if_idle(sid).await;
+                });
+            }
             return serde_json::to_value(SuccessResponse {
                 id: request_id,
                 result: TurnStartResult::Queued {
@@ -601,17 +619,27 @@ impl ServerRuntime {
             now,
         );
         inbox_item.assign_client_identity();
-        if let Err(error) = self.persist_inbox_item(
+        match self.persist_human_inbox_item(
             params.session_id,
             reservation.ephemeral,
             &reservation.pending_turn_queue,
             &inbox_item,
         ) {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::InternalError,
-                format!("inbox admission failed: {error}"),
-            );
+            Ok(true) => {}
+            Ok(false) => {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::TurnAlreadyRunning,
+                    "input already admitted",
+                );
+            }
+            Err(error) => {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::InternalError,
+                    format!("inbox admission failed: {error}"),
+                );
+            }
         }
         {
             let mut queue = reservation
@@ -631,7 +659,7 @@ impl ServerRuntime {
                 match self
                     .deps
                     .db
-                    .claim_queue_steer(&params.session_id, &inbox_item, &turn_id)
+                    .claim_queue_turn(&params.session_id, &inbox_item, &turn_id)
                 {
                     Ok(true) => {}
                     Ok(false) => {
@@ -655,6 +683,26 @@ impl ServerRuntime {
         session_handle
             .begin_runtime_turn(runtime_turn.clone(), turn_config.clone())
             .await;
+        if let Some(persistence) = session_handle.turn_persistence_snapshot().await
+            && persistence.rollout_path.is_some()
+            && let Err(error) = self
+                .persist_turn_line_deduped(params.session_id, &runtime_turn)
+                .await
+        {
+            self.restore_claimed_inbox_head_locked(params.session_id, inbox_item.clone(), turn_id)
+                .await;
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::InternalError,
+                format!("failed to persist turn start: {error}"),
+            );
+        }
+        self.register_active_runtime_turn_execution(
+            params.session_id,
+            runtime_turn.clone(),
+            connection_id,
+        )
+        .await;
         drop(state_change_guard);
         if let Some((old_cwd, new_cwd)) = cwd_change {
             self.run_session_hook(
@@ -672,20 +720,6 @@ impl ServerRuntime {
                 ]),
             )
             .await;
-        }
-        if let Some(persistence) = session_handle.turn_persistence_snapshot().await
-            && persistence.rollout_path.is_some()
-            && let Err(error) = self
-                .persist_turn_line_deduped(params.session_id, &runtime_turn)
-                .await
-        {
-            self.restore_claimed_inbox_head(params.session_id, inbox_item.clone(), turn_id)
-                .await;
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::InternalError,
-                format!("failed to persist turn start: {error}"),
-            );
         }
 
         if let Some(spawn) = session_handle.spawn_snapshot().await {
@@ -736,11 +770,8 @@ impl ServerRuntime {
         let session_id = params.session_id;
         self.add_active_turn_user_text(session_id, turn_id, display_input.clone())
             .await;
-        self.spawn_active_runtime_turn_task(
-            params.session_id,
-            runtime_turn.clone(),
-            connection_id,
-            async move {
+        drop(
+            self.spawn_registered_active_turn_task(params.session_id, async move {
                 runtime
                     .execute_turn(ExecuteTurnRequest {
                         session_id,
@@ -757,9 +788,9 @@ impl ServerRuntime {
                         user_message_already_emitted: true,
                     })
                     .await;
-            },
-        )
-        .await;
+            })
+            .await,
+        );
 
         tracing::info!(
             session_id = %params.session_id,

@@ -590,22 +590,22 @@ async fn schedule_outbox_preserves_uncertain_claim_after_restart_without_duplica
     restarted.dispatch_due_schedule_jobs().await?;
     assert_eq!(
         scheduled_message_count(&restarted, session_id, &client_user_message_id).await?,
-        1,
-        "restart recovers the same uncertain claim instead of re-admitting it"
+        0,
+        "restart must not make the uncertain claim runnable"
     );
-    let recovered = restarted
-        .deps
-        .db
-        .list_pending(&session_id, crate::db::QueueType::Turn)?;
-    let held = recovered
-        .iter()
-        .find(|item| item.id == queued_item.id)
-        .context("original claim recovered")?;
-    assert!(crate::runtime::handlers::queue_steer::requires_queue_review(held));
+    assert_eq!(
+        restarted
+            .deps
+            .db
+            .inbox_receipt(&session_id, &queued_item.admission_key())?
+            .map(|(id, _)| id),
+        Some(queued_item.id),
+        "the occurrence identity stays accepted after archiving the claim"
+    );
     restarted.dispatch_due_schedule_jobs().await?;
     assert_eq!(
         scheduled_message_count(&restarted, session_id, &client_user_message_id).await?,
-        1,
+        0,
         "repeated wake must not duplicate an accepted occurrence"
     );
 

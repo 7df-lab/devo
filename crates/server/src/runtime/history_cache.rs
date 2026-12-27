@@ -8,30 +8,25 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
 
+use crate::persistence::{JournalStamp as FileVersion, journal_stamp};
 use anyhow::Context;
-use devo_core::{CanonicalHistory, read_canonical_history_for_session};
+use devo_core::{CanonicalHistory, read_sized_history_for_session};
 use devo_protocol::native::ids::SessionId;
 use tokio::sync::Mutex;
 
-// Charge retained entries by journal bytes, not projected heap usage. A single
+// Charge only rows contributing to the session projection. A single
 // journal may use the whole budget: a smaller per-entry cap makes every page
 // reparse otherwise cacheable histories. This is not a strict RSS bound.
 const MAX_TOTAL_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileVersion {
-    len: u64,
-    modified: SystemTime,
-}
 
 struct CacheEntry {
     path: PathBuf,
     version: FileVersion,
     history: Arc<CanonicalHistory>,
     last_used: u64,
+    charge: u64,
 }
 
 #[derive(Default)]
@@ -56,8 +51,8 @@ impl HistoryCache {
         session_id: SessionId,
         path: PathBuf,
     ) -> anyhow::Result<Arc<CanonicalHistory>> {
-        let version = file_version(&path)?;
-        if let Some(version) = version
+        let version = journal_stamp(&path);
+        if version.cacheable()
             && let Some(history) = self.cached(session_id, &path, version).await
         {
             return Ok(history);
@@ -65,8 +60,8 @@ impl HistoryCache {
 
         let flight = self.load_gate(session_id).await;
         let _guard = flight.lock().await;
-        let version = file_version(&path)?;
-        if let Some(version) = version
+        let version = journal_stamp(&path);
+        if version.cacheable()
             && let Some(history) = self.cached(session_id, &path, version).await
         {
             return Ok(history);
@@ -76,24 +71,22 @@ impl HistoryCache {
         self.parse_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let read_path = path.clone();
-        let history = tokio::task::spawn_blocking(move || {
-            read_canonical_history_for_session(&read_path, &session_id)
+        let (history, charge) = tokio::task::spawn_blocking(move || {
+            read_sized_history_for_session(&read_path, &session_id)
         })
         .await
         .context("join canonical history read")??;
         let history = Arc::new(history);
 
-        if let Some(version) = version
-            && version.len <= MAX_TOTAL_CACHE_BYTES
-            && file_version(&path).is_ok_and(|after| after == Some(version))
+        if version.cacheable() && charge <= MAX_TOTAL_CACHE_BYTES && journal_stamp(&path) == version
         {
-            self.insert(session_id, path, version, Arc::clone(&history))
+            self.insert(session_id, path, version, charge, Arc::clone(&history))
                 .await;
         }
         Ok(history)
     }
 
-    async fn cached(
+    pub(super) async fn cached(
         &self,
         session_id: SessionId,
         path: &Path,
@@ -126,13 +119,14 @@ impl HistoryCache {
         session_id: SessionId,
         path: PathBuf,
         version: FileVersion,
+        charge: u64,
         history: Arc<CanonicalHistory>,
     ) {
         let mut state = self.state.lock().await;
         remove_entry(&mut state, session_id);
         while !state.entries.is_empty()
             && (state.entries.len() >= MAX_CACHE_ENTRIES
-                || state.total_bytes.saturating_add(version.len) > MAX_TOTAL_CACHE_BYTES)
+                || state.total_bytes.saturating_add(charge) > MAX_TOTAL_CACHE_BYTES)
         {
             let Some(oldest) = state
                 .entries
@@ -146,7 +140,7 @@ impl HistoryCache {
         }
         state.clock = state.clock.wrapping_add(1);
         let last_used = state.clock;
-        state.total_bytes = state.total_bytes.saturating_add(version.len);
+        state.total_bytes = state.total_bytes.saturating_add(charge);
         state.entries.insert(
             session_id,
             CacheEntry {
@@ -154,6 +148,7 @@ impl HistoryCache {
                 version,
                 history,
                 last_used,
+                charge,
             },
         );
     }
@@ -164,17 +159,9 @@ impl HistoryCache {
     }
 }
 
-fn file_version(path: &Path) -> anyhow::Result<Option<FileVersion>> {
-    let metadata = std::fs::metadata(path).context("stat canonical history")?;
-    Ok(metadata.modified().ok().map(|modified| FileVersion {
-        len: metadata.len(),
-        modified,
-    }))
-}
-
 fn remove_entry(state: &mut CacheState, session_id: SessionId) {
     if let Some(entry) = state.entries.remove(&session_id) {
-        state.total_bytes = state.total_bytes.saturating_sub(entry.version.len);
+        state.total_bytes = state.total_bytes.saturating_sub(entry.charge);
     }
 }
 

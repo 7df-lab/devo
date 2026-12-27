@@ -375,13 +375,34 @@ async fn steering_an_approval_parked_turn_waits_for_explicit_interrupt() -> Resu
         .context("explicit interrupt")?;
     assert!(interrupted.get("error").is_none(), "{interrupted}");
 
+    // Stop leaves the FIFO waiting until a new human admission wakes it.
+    let wake = runtime
+        .handle_incoming(
+            connection_id,
+            json!({
+                "id": 7, "method": "session/queue/push", "params": {
+                    "sessionId": session_id, "input": [{"type": "text", "text": "Continue."}],
+                    "idempotencyKey": "wake-after-stop"
+                }
+            }),
+        )
+        .await
+        .context("wake queued input")?;
+    assert!(wake.get("error").is_none(), "{wake}");
+
     // The steered message runs as a fresh turn once the parked turn unwinds.
-    let seen = collect_until(&mut notifications_rx, |value| {
+    let mut seen = collect_until(&mut notifications_rx, |value| {
         value.get("method").and_then(serde_json::Value::as_str) == Some("turn/completed")
             && value["params"]["turn"]["id"] != serde_json::json!(parked_turn_id)
             && value["params"]["turn"]["status"] == serde_json::json!("completed")
     })
     .await?;
+    seen.extend(
+        collect_until(&mut notifications_rx, |value| {
+            value["method"] == "turn/completed" && value["params"]["turn"]["status"] == "completed"
+        })
+        .await?,
+    );
     let cancelled = seen.iter().any(has_cancelled_approval_item);
     assert!(
         cancelled,
@@ -468,12 +489,32 @@ async fn turn_start_on_approval_parked_session_queues_until_explicit_interrupt()
         .await
         .context("explicit interrupt")?;
     assert!(interrupted.get("error").is_none(), "{interrupted}");
-    let seen = collect_until(&mut notifications_rx, |value| {
+
+    let wake = runtime
+        .handle_incoming(
+            connection_id,
+            json!({
+                "id": 7, "method": "session/queue/push", "params": {
+                    "sessionId": session_id, "input": [{"type": "text", "text": "Continue."}],
+                    "idempotencyKey": "wake-after-stop"
+                }
+            }),
+        )
+        .await
+        .context("wake queued input")?;
+    assert!(wake.get("error").is_none(), "{wake}");
+    let mut seen = collect_until(&mut notifications_rx, |value| {
         value["method"] == "turn/completed"
             && value["params"]["turn"]["id"] != json!(parked_turn_id)
             && value["params"]["turn"]["status"] == json!("completed")
     })
     .await?;
+    seen.extend(
+        collect_until(&mut notifications_rx, |value| {
+            value["method"] == "turn/completed" && value["params"]["turn"]["status"] == "completed"
+        })
+        .await?,
+    );
     let cancelled = seen.iter().any(has_cancelled_approval_item);
     assert!(
         cancelled,
@@ -618,35 +659,18 @@ async fn restored_approval_releases_admission_before_draining_queued_input() -> 
             }),
         )
         .await
-        .context("held original input")?;
+        .context("queue after restored approval")?;
     let entries = listed["result"]["entries"]
         .as_array()
         .context("queue entries")?;
-    assert_eq!(entries.len(), 2, "{listed}");
-    assert_eq!(entries[0]["recoveryRequired"], true);
-    assert_eq!(
-        provider
-            .scripted
-            .stream_requests
-            .lock()
-            .expect("requests")
-            .len(),
-        2
+    // The follow-up may already be draining when the list is read.
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["preview"] == "after restored approval"),
+        "{listed}"
     );
-    // Approval resumes the existing checkpoint, not the original user input.
-    // The uncertain admission remains held until explicitly discarded: it
-    // must not be inferred consumed merely from a matching message bubble.
-    let removed = restarted
-        .handle_incoming(
-            connection,
-            json!({
-                "id": 23, "method": "session/queue/remove",
-                "params": {"sessionId": session, "queueItemId": entries[0]["queueItemId"]}
-            }),
-        )
-        .await
-        .context("discard already handled original input")?;
-    assert!(removed.get("error").is_none(), "{removed}");
+    // The original checkpoint resumes without replaying its admission.
     let seen = collect_until(&mut events, |event| {
         event["method"] == "turn/completed"
             && event["params"]["turn"]["id"] != parked_turn

@@ -9,6 +9,12 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueAdmission {
+    InTurn,
+    NewTurn,
+}
+
 impl Database {
     /// Persists an edited Turn entry and the complete known queue order together.
     /// Unknown durable Turn rows (DB-first enqueues) retain their relative order
@@ -49,92 +55,6 @@ impl Database {
         Ok(true)
     }
 
-    /// Re-arms a held input with a fresh identity while retaining its old receipt.
-    /// Also reconciles an unresolved Steer row after failed live settlement.
-    /// Callers must first verify the in-memory item requires explicit review.
-    pub fn retry_held_queue_steer(
-        &self,
-        session_id: &SessionId,
-        old_id: &QueueItemId,
-        replacement: &PendingInputItem,
-        ordered_ids: &[QueueItemId],
-    ) -> Result<bool> {
-        anyhow::ensure!(
-            replacement.id != *old_id,
-            "retry requires a fresh queue identity"
-        );
-        anyhow::ensure!(
-            ordered_ids.contains(&replacement.id),
-            "retry identity missing from queue order"
-        );
-        anyhow::ensure!(
-            !ordered_ids.contains(old_id),
-            "old retry identity remains in queue order"
-        );
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut metadata = replacement.metadata.clone();
-        if let Some(serde_json::Value::Object(object)) = &mut metadata {
-            object.remove("queueSteerRecoveryRequired");
-        }
-        let (kind, content) = pending_kind_parts(&replacement.kind);
-        let changed = tx.execute(
-            "UPDATE pending_messages
-             SET pending_input_id = ?3, kind = ?4, content = ?5, metadata = ?6, created_at = ?7,
-                 position = CASE WHEN queue_type = 'steer' THEN
-                     (SELECT COALESCE(MAX(position), 0) + 1 FROM pending_messages
-                      WHERE session_id = ?1 AND queue_type = 'turn') ELSE position END,
-                 queue_type = 'turn'
-             WHERE session_id = ?1 AND pending_input_id = ?2
-               AND ((queue_type = 'turn' AND json_type(metadata, '$.queueSteerRecoveryRequired') = 'true')
-                    OR (queue_type = 'steer' AND EXISTS
-                        (SELECT 1 FROM queue_steer_receipts WHERE session_id = ?1 AND pending_input_id = ?2)))
-               AND NOT EXISTS (SELECT 1 FROM pending_messages
-                               WHERE session_id = ?1 AND pending_input_id = ?3)
-               AND NOT EXISTS (SELECT 1 FROM queue_steer_receipts
-                               WHERE session_id = ?1 AND pending_input_id = ?3)",
-            params![
-                session_id.as_str(),
-                old_id.to_string(),
-                replacement.id.to_string(),
-                kind,
-                content,
-                metadata.as_ref().map(serde_json::Value::to_string),
-                replacement.created_at.timestamp()
-            ],
-        )?;
-        anyhow::ensure!(changed <= 1, "duplicate held queue identity");
-        if changed == 0 {
-            return Ok(false);
-        }
-        reorder_pending_turn_rows(&tx, session_id, ordered_ids)?;
-        tx.commit().context("failed to commit held queue retry")?;
-        Ok(changed == 1)
-    }
-
-    /// Discards explicitly reviewed input, including a receipt-backed Steer row
-    /// left by failed live settlement. Admission receipts remain durable.
-    /// Callers must first verify the in-memory item requires explicit review.
-    pub fn discard_held_queue_steer(
-        &self,
-        session_id: &SessionId,
-        queue_item_id: &QueueItemId,
-    ) -> Result<bool> {
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            "DELETE FROM pending_messages
-             WHERE session_id = ?1 AND pending_input_id = ?2
-               AND ((queue_type = 'turn' AND json_type(metadata, '$.queueSteerRecoveryRequired') = 'true')
-                    OR (queue_type = 'steer' AND EXISTS
-                        (SELECT 1 FROM queue_steer_receipts WHERE session_id = ?1 AND pending_input_id = ?2)))",
-            params![session_id.as_str(), queue_item_id.to_string()],
-        )?;
-        anyhow::ensure!(changed <= 1, "duplicate held queue identity");
-        tx.commit().context("failed to commit held queue discard")?;
-        Ok(changed == 1)
-    }
-
     /// Returns the originally admitted turn, including after settlement/restart.
     pub fn queue_steer_receipt(
         &self,
@@ -163,6 +83,27 @@ impl Database {
         item: &PendingInputItem,
         turn_id: &TurnId,
     ) -> Result<bool> {
+        self.claim_queue_input(session_id, item, turn_id, QueueAdmission::InTurn)
+    }
+
+    /// Claims the first input of a new turn. Unlike in-turn steering and
+    /// commands, this path cannot dispatch work before its turn is journaled.
+    pub(crate) fn claim_queue_turn(
+        &self,
+        session_id: &SessionId,
+        item: &PendingInputItem,
+        turn_id: &TurnId,
+    ) -> Result<bool> {
+        self.claim_queue_input(session_id, item, turn_id, QueueAdmission::NewTurn)
+    }
+
+    fn claim_queue_input(
+        &self,
+        session_id: &SessionId,
+        item: &PendingInputItem,
+        turn_id: &TurnId,
+        admission: QueueAdmission,
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (kind, content) = pending_kind_parts(&item.kind);
@@ -187,56 +128,178 @@ impl Database {
         }
         anyhow::ensure!(changed == 1, "duplicate pending queue identity");
         tx.execute(
-            "INSERT INTO queue_steer_receipts (session_id, pending_input_id, turn_id)
-             VALUES (?1, ?2, ?3)",
-            params![session_id.as_str(), item.id.to_string(), turn_id.as_str()],
+            "INSERT INTO queue_steer_receipts (session_id, pending_input_id, turn_id, starts_turn)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                session_id.as_str(),
+                item.id.to_string(),
+                turn_id.as_str(),
+                admission == QueueAdmission::NewTurn,
+            ],
         )?;
         tx.commit()
             .context("failed to commit queue steer admission")?;
         Ok(true)
     }
 
-    /// Holds unresolved admissions on restore. No transcript/text heuristic can
-    /// prove whether an interrupted turn consumed them; explicit user action is
-    /// required before these items may run again.
+    /// Reconcile a cold session's execution claims with its durable turn starts.
+    /// An unreadable or missing journal is not proof that a turn never started.
     pub fn recover_interrupted_queue_steers(&self, session_id: &SessionId) -> Result<()> {
+        self.reconcile_queue_claims(session_id, None)
+    }
+
+    pub(crate) fn reconcile_queue_claims(
+        &self,
+        session_id: &SessionId,
+        history: Option<&devo_core::CanonicalHistory>,
+    ) -> Result<()> {
+        use std::collections::HashMap;
+
+        use devo_protocol::native::item::{Item, UserMessageEntry};
+
+        // Receipts from before starts_turn was recorded can still be matched
+        // to the exact first user message, never to the visible input text.
+        let initial_messages: HashMap<_, _> = history
+            .into_iter()
+            .flat_map(|history| &history.items)
+            .filter_map(|envelope| match &envelope.item {
+                Item::UserMessage {
+                    entry: UserMessageEntry::TurnStart | UserMessageEntry::Queue,
+                    client_user_message_id,
+                    origin,
+                    ..
+                } => Some((
+                    envelope.turn_id,
+                    (client_user_message_id.as_deref(), origin.as_ref()),
+                )),
+                _ => None,
+            })
+            .collect();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let items = {
             let mut stmt = tx.prepare(
-                "SELECT kind, content, pending_input_id, metadata, created_at
+                "SELECT pending.kind, pending.content, pending.pending_input_id,
+                        pending.metadata, pending.created_at, receipt.turn_id,
+                        receipt.starts_turn, pending.id
                  FROM pending_messages AS pending
-                 WHERE session_id = ?1 AND queue_type = ?2
-                   AND EXISTS (SELECT 1 FROM queue_steer_receipts AS receipt
-                               WHERE receipt.session_id = pending.session_id
-                                 AND receipt.pending_input_id = pending.pending_input_id)
-                 ORDER BY position ASC, id ASC",
+                 JOIN queue_steer_receipts AS receipt USING (session_id, pending_input_id)
+                 WHERE pending.session_id = ?1
+                 ORDER BY pending.position ASC, pending.id ASC",
             )?;
-            collect_pending_rows(&mut stmt, session_id, QueueType::Steer)?
+            stmt.query_map([session_id.as_str()], |row| {
+                let item = pending_input_from_row(
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                );
+                let turn_id = TurnId::from_string(row.get(5)?);
+                Ok((item, turn_id, row.get::<_, bool>(6)?, row.get::<_, i64>(7)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
         };
-        for item in items {
-            let mut metadata = match item.metadata {
-                Some(serde_json::Value::Object(object)) => object,
-                None => serde_json::Map::new(),
-                Some(value) => {
-                    let mut object = serde_json::Map::new();
-                    object.insert("queueSteerOriginalMetadata".into(), value);
-                    object
-                }
-            };
-            metadata.insert("queueSteerRecoveryRequired".into(), true.into());
-            tx.execute(
-                "UPDATE pending_messages
-                 SET queue_type = 'turn', metadata = ?3
-                 WHERE session_id = ?1 AND pending_input_id = ?2 AND queue_type = 'steer'",
-                params![
-                    session_id.as_str(),
-                    item.id.to_string(),
-                    serde_json::Value::Object(metadata).to_string()
-                ],
-            )?;
+        let mut archive_rows = Vec::new();
+        for (item, turn_id, starts_turn, row_id) in items {
+            let metadata = item.metadata.as_ref();
+            let explicitly_held = metadata.is_some_and(|value| {
+                value["ownerInterrupted"] == true || value["maxTurnsReached"] == true
+            });
+            let legacy_start = initial_messages
+                .get(&turn_id)
+                .is_some_and(|(client_id, origin)| {
+                    if let Some(origin) = origin {
+                        return item.host_message_origin().as_ref().is_some_and(|pending| {
+                            pending.sender == origin.sender && pending.event_id == origin.event_id
+                        });
+                    }
+                    client_id.is_some()
+                        && *client_id
+                            == metadata.and_then(|value| value["clientUserMessageId"].as_str())
+                });
+            let input_handed_off = initial_messages.contains_key(&turn_id)
+                || history.is_some_and(|history| history.checkpointed_turn_ids.contains(&turn_id));
+            if !explicitly_held && (legacy_start || (starts_turn && input_handed_off)) {
+                // The turn now owns the input. Keep its receipt for deduplication.
+                tx.execute(
+                    "DELETE FROM pending_messages WHERE session_id = ?1 AND pending_input_id = ?2",
+                    params![session_id.as_str(), item.id.to_string()],
+                )?;
+                continue;
+            }
+            let canceled = history.is_some_and(|history| {
+                history.turn_recovery_dispositions.get(&turn_id)
+                    == Some(&devo_core::durable_execution::RecoveryDisposition::Canceled)
+            });
+            if starts_turn
+                && !explicitly_held
+                && !canceled
+                && history.is_some_and(|history| history.session.is_some())
+            {
+                // A turn header is not a handoff: the process can stop after
+                // writing it but before recording the input or dispatching work.
+                // Retain FIFO position and release only the execution claim.
+                tx.execute(
+                    "UPDATE pending_messages SET queue_type = 'turn',
+                        metadata = json_remove(metadata, '$.queueSteerRecoveryRequired', '$.queueRecoveryParked')
+                     WHERE session_id = ?1 AND pending_input_id = ?2",
+                    params![session_id.as_str(), item.id.to_string()],
+                )?;
+                tx.execute(
+                    "DELETE FROM queue_steer_receipts WHERE session_id = ?1 AND pending_input_id = ?2",
+                    params![session_id.as_str(), item.id.to_string()],
+                )?;
+                continue;
+            }
+            archive_rows.push(row_id);
         }
-        tx.commit().context("failed to commit queue steer recovery")
+        // Older versions also marked never-claimed input after an owner Stop
+        // or a turn limit. Those are still waiting, not uncertain executions.
+        tx.execute(
+            "UPDATE pending_messages SET metadata = json_remove(metadata,
+                '$.ownerInterrupted', '$.queueSteerRecoveryRequired', '$.queueRecoveryParked')
+             WHERE session_id = ?1
+                 AND (json_type(metadata, '$.ownerInterrupted') = 'true'
+                      OR json_type(metadata, '$.maxTurnsReached') = 'true')
+                 AND NOT EXISTS (SELECT 1 FROM queue_steer_receipts AS receipt
+                     WHERE receipt.session_id = pending_messages.session_id
+                       AND receipt.pending_input_id = pending_messages.pending_input_id)",
+            [session_id.as_str()],
+        )?;
+        // A legacy recovery marker without a known safe waiting reason is
+        // also not evidence that the input never ran.
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM pending_messages WHERE session_id = ?1
+                     AND json_type(metadata, '$.queueSteerRecoveryRequired') = 'true'
+                     AND NOT EXISTS (SELECT 1 FROM queue_steer_receipts AS receipt
+                         WHERE receipt.session_id = pending_messages.session_id
+                           AND receipt.pending_input_id = pending_messages.pending_input_id)",
+            )?;
+            for row in stmt.query_map([session_id.as_str()], |row| row.get::<_, i64>(0))? {
+                archive_rows.push(row?);
+            }
+        }
+        // Preserve the original payload and receipt without adding a waiting
+        // entry or risking a second execution. The move is transactional.
+        for row_id in &archive_rows {
+            tx.execute(
+                "INSERT INTO queue_claim_archive
+                     (pending_row_id, session_id, pending_input_id, kind, content, metadata, created_at)
+                 SELECT id, session_id, pending_input_id, kind, content, metadata, created_at
+                 FROM pending_messages WHERE id = ?1",
+                [row_id],
+            )?;
+            tx.execute("DELETE FROM pending_messages WHERE id = ?1", [row_id])?;
+        }
+        tx.commit()
+            .context("failed to commit queue steer recovery")?;
+        if !archive_rows.is_empty() {
+            tracing::warn!(session_id = %session_id, count = archive_rows.len(),
+                "archived interrupted queue claims without replaying them");
+        }
+        Ok(())
     }
 
     /// Settles finalization against the complete, ordered live pending queue.
@@ -259,7 +322,7 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Entries still present in the live queue were never consumed. Release
         // only their execution claims; immutable inbox admission receipts remain.
-        // Held/uncertain entries retain claims and require explicit retry.
+        // Uncertain entries retain claims for cold reconciliation, not replay.
         for item in pending {
             if !item
                 .metadata
@@ -399,6 +462,30 @@ mod tests {
         serde_json::to_value(db.list_pending(session, queue).unwrap()).unwrap()
     }
 
+    fn archived(db: &Database, session: &SessionId) -> serde_json::Value {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, content, pending_input_id, metadata, created_at
+             FROM queue_claim_archive WHERE session_id = ?1 ORDER BY pending_row_id",
+            )
+            .unwrap();
+        let items = stmt
+            .query_map([session.as_str()], |row| {
+                Ok(pending_input_from_row(
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        json!(items)
+    }
+
     #[test]
     fn claims_are_session_scoped_idempotent_and_durable() {
         let (db, dir, session) = database();
@@ -474,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_holds_only_admitted_inputs_without_inferring_consumption() {
+    fn recovery_archives_ambiguous_claims_without_inferring_consumption() {
         let (db, dir, session) = database();
         let queued = item("queued");
         let admitted = item("same visible text");
@@ -490,12 +577,8 @@ mod tests {
         let db = Database::open(dir.path().join("queue.db")).unwrap();
         db.recover_interrupted_queue_steers(&session).unwrap();
         db.recover_interrupted_queue_steers(&session).unwrap();
-        let mut held = admitted.clone();
-        held.metadata.as_mut().unwrap()["queueSteerRecoveryRequired"] = json!(true);
-        assert_eq!(
-            snapshot(&db, &session, QueueType::Turn),
-            json!([queued, held])
-        );
+        assert_eq!(snapshot(&db, &session, QueueType::Turn), json!([queued]));
+        assert_eq!(archived(&db, &session), json!([admitted]));
         assert_eq!(
             snapshot(&db, &session, QueueType::Steer),
             json!([plain_steer])
@@ -508,6 +591,36 @@ mod tests {
             !db.claim_queue_steer(&session, &admitted, &TurnId::new())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn recovery_keeps_waiting_stop_and_limit_items_in_order() {
+        let (db, _dir, session) = database();
+        let mut stopped = item("stopped before dispatch");
+        let mut limited = item("waiting for turn budget");
+        let mut uncertain = item("old claim without known provenance");
+        stopped.metadata.as_mut().unwrap()["ownerInterrupted"] = json!(true);
+        limited.metadata.as_mut().unwrap()["maxTurnsReached"] = json!(true);
+        for input in [&mut stopped, &mut limited, &mut uncertain] {
+            input.metadata.as_mut().unwrap()["queueSteerRecoveryRequired"] = json!(true);
+            db.push_pending(&session, QueueType::Turn, input).unwrap();
+        }
+        db.recover_interrupted_queue_steers(&session).unwrap();
+        stopped.metadata = item("stopped before dispatch").metadata;
+        limited
+            .metadata
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("queueSteerRecoveryRequired");
+        assert_eq!(
+            snapshot(&db, &session, QueueType::Turn),
+            json!([stopped, limited])
+        );
+        assert_eq!(archived(&db, &session), json!([uncertain]));
+        db.delete_session(&session).unwrap();
+        assert_eq!(archived(&db, &session), json!([]));
     }
 
     #[test]
@@ -603,86 +716,8 @@ mod tests {
         assert_eq!(snapshot(&db, &session, QueueType::Turn), json!([ordinary]));
         assert_eq!(snapshot(&db, &session, QueueType::Steer), json!([admitted]));
         db.recover_interrupted_queue_steers(&session).unwrap();
-        let mut held = admitted;
-        held.metadata.as_mut().unwrap()["queueSteerRecoveryRequired"] = json!(true);
-        assert_eq!(
-            snapshot(&db, &session, QueueType::Turn),
-            json!([ordinary, held])
-        );
-    }
-
-    #[test]
-    fn explicit_retry_requires_fresh_identity_and_keeps_position_and_receipt() {
-        let (db, _dir, session) = database();
-        let ordinary = item("ordinary");
-        let admitted = item("admitted");
-        db.push_pending(&session, QueueType::Turn, &ordinary)
-            .unwrap();
-        db.push_pending(&session, QueueType::Turn, &admitted)
-            .unwrap();
-        let turn = TurnId::new();
-        db.claim_queue_steer(&session, &admitted, &turn).unwrap();
-        db.recover_interrupted_queue_steers(&session).unwrap();
-        let mut replacement = db
-            .list_pending(&session, QueueType::Turn)
-            .unwrap()
-            .pop()
-            .unwrap();
-        assert!(
-            db.retry_held_queue_steer(
-                &session,
-                &admitted.id,
-                &replacement,
-                &[ordinary.id, replacement.id]
-            )
-            .is_err()
-        );
-        replacement.id = QueueItemId::new();
-        assert!(
-            !db.retry_held_queue_steer(&session, &ordinary.id, &replacement, &[replacement.id])
-                .unwrap()
-        );
-        assert!(
-            db.retry_held_queue_steer(
-                &session,
-                &admitted.id,
-                &replacement,
-                &[ordinary.id, replacement.id]
-            )
-            .unwrap()
-        );
-        assert!(
-            !db.retry_held_queue_steer(
-                &session,
-                &admitted.id,
-                &replacement,
-                &[ordinary.id, replacement.id]
-            )
-            .unwrap()
-        );
-        replacement
-            .metadata
-            .as_mut()
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove("queueSteerRecoveryRequired");
-        assert_eq!(
-            snapshot(&db, &session, QueueType::Turn),
-            json!([ordinary, replacement])
-        );
-        assert_eq!(
-            db.queue_steer_receipt(&session, &admitted.id).unwrap(),
-            Some(turn)
-        );
-        assert_eq!(
-            db.queue_steer_receipt(&session, &replacement.id).unwrap(),
-            None
-        );
-        assert!(
-            db.claim_queue_steer(&session, &replacement, &TurnId::new())
-                .unwrap()
-        );
+        assert_eq!(snapshot(&db, &session, QueueType::Turn), json!([ordinary]));
+        assert_eq!(archived(&db, &session), json!([admitted]));
     }
 
     #[test]
@@ -779,113 +814,16 @@ mod tests {
             .lock()
             .unwrap()
             .execute_batch(
-                "CREATE TRIGGER reject_recovery BEFORE UPDATE ON pending_messages
-             WHEN NEW.queue_type = 'turn' AND NEW.content = 'second'
-             BEGIN SELECT RAISE(ABORT, 'recovery failure'); END;",
+                "CREATE TRIGGER reject_recovery BEFORE INSERT ON queue_claim_archive
+             WHEN NEW.content = 'second' BEGIN SELECT RAISE(ABORT, 'recovery failure'); END;",
             )
             .unwrap();
         assert!(db.recover_interrupted_queue_steers(&session).is_err());
+        assert_eq!(archived(&db, &session), json!([]));
         assert_eq!(snapshot(&db, &session, QueueType::Turn), json!([]));
         assert_eq!(
             snapshot(&db, &session, QueueType::Steer),
             json!([first, second])
-        );
-    }
-
-    #[test]
-    fn live_unresolved_steer_can_be_explicitly_retried_or_discarded() {
-        let (db, _dir, session) = database();
-        let ordinary = item("ordinary");
-        let retry = item("retry");
-        let discard = item("discard");
-        let plain_steer = item("plain steer");
-        let turn = TurnId::new();
-        for input in [&ordinary, &retry, &discard] {
-            db.push_pending(&session, QueueType::Turn, input).unwrap();
-        }
-        for input in [&retry, &discard] {
-            db.claim_queue_steer(&session, input, &turn).unwrap();
-        }
-        db.push_pending(&session, QueueType::Steer, &plain_steer)
-            .unwrap();
-        let mut replacement = retry.clone();
-        replacement.id = QueueItemId::new();
-        assert!(!db.discard_held_queue_steer(&session, &ordinary.id).unwrap());
-        assert!(
-            !db.discard_held_queue_steer(&session, &plain_steer.id)
-                .unwrap()
-        );
-        assert!(
-            !db.retry_held_queue_steer(
-                &session,
-                &plain_steer.id,
-                &replacement,
-                &[ordinary.id, replacement.id]
-            )
-            .unwrap()
-        );
-        assert!(
-            db.retry_held_queue_steer(
-                &session,
-                &retry.id,
-                &replacement,
-                &[ordinary.id, replacement.id]
-            )
-            .unwrap()
-        );
-        assert!(db.discard_held_queue_steer(&session, &discard.id).unwrap());
-        assert!(!db.discard_held_queue_steer(&session, &discard.id).unwrap());
-        assert_eq!(
-            snapshot(&db, &session, QueueType::Turn),
-            json!([ordinary, replacement])
-        );
-        assert_eq!(
-            snapshot(&db, &session, QueueType::Steer),
-            json!([plain_steer])
-        );
-        assert_eq!(
-            db.queue_steer_receipt(&session, &retry.id).unwrap(),
-            Some(turn)
-        );
-        assert_eq!(
-            db.queue_steer_receipt(&session, &discard.id).unwrap(),
-            Some(turn)
-        );
-    }
-
-    #[test]
-    fn failed_explicit_review_actions_preserve_unresolved_row_and_receipt() {
-        let (db, _dir, session) = database();
-        let input = item("unresolved");
-        let turn = TurnId::new();
-        db.push_pending(&session, QueueType::Turn, &input).unwrap();
-        db.claim_queue_steer(&session, &input, &turn).unwrap();
-        let mut replacement = input.clone();
-        replacement.id = QueueItemId::new();
-        db.conn
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER reject_retry BEFORE UPDATE ON pending_messages
-             BEGIN SELECT RAISE(ABORT, 'retry failure'); END;
-             CREATE TRIGGER reject_discard BEFORE DELETE ON pending_messages
-             BEGIN SELECT RAISE(ABORT, 'discard failure'); END;",
-            )
-            .unwrap();
-        assert!(
-            db.retry_held_queue_steer(&session, &input.id, &replacement, &[replacement.id])
-                .is_err()
-        );
-        assert!(db.discard_held_queue_steer(&session, &input.id).is_err());
-        assert_eq!(snapshot(&db, &session, QueueType::Turn), json!([]));
-        assert_eq!(snapshot(&db, &session, QueueType::Steer), json!([input]));
-        assert_eq!(
-            db.queue_steer_receipt(&session, &input.id).unwrap(),
-            Some(turn)
-        );
-        assert_eq!(
-            db.queue_steer_receipt(&session, &replacement.id).unwrap(),
-            None
         );
     }
 
@@ -952,74 +890,5 @@ mod tests {
                 .is_err()
         );
         assert_eq!(snapshot(&db, &session, QueueType::Turn), before);
-    }
-
-    #[test]
-    fn unresolved_retry_preserves_non_tail_order_after_reopen() {
-        let (db, dir, session) = database();
-        let first = item("first");
-        let retry = item("retry in middle");
-        let last = item("last");
-        let incoming = item("DB-first extra");
-        for input in [&first, &retry, &last, &incoming] {
-            db.push_pending(&session, QueueType::Turn, input).unwrap();
-        }
-        let turn = TurnId::new();
-        db.claim_queue_steer(&session, &retry, &turn).unwrap();
-        let mut replacement = retry.clone();
-        replacement.id = QueueItemId::new();
-        assert!(
-            db.retry_held_queue_steer(
-                &session,
-                &retry.id,
-                &replacement,
-                &[first.id, replacement.id, last.id]
-            )
-            .unwrap()
-        );
-        drop(db);
-        let db = Database::open(dir.path().join("queue.db")).unwrap();
-        assert_eq!(
-            snapshot(&db, &session, QueueType::Turn),
-            json!([first, replacement, last, incoming])
-        );
-        assert_eq!(snapshot(&db, &session, QueueType::Steer), json!([]));
-        assert_eq!(
-            db.queue_steer_receipt(&session, &retry.id).unwrap(),
-            Some(turn)
-        );
-    }
-
-    #[test]
-    fn retry_reorder_failure_rolls_back_identity_and_queue_type() {
-        let (db, _dir, session) = database();
-        let ordinary = item("ordinary");
-        let retry = item("retry");
-        for input in [&ordinary, &retry] {
-            db.push_pending(&session, QueueType::Turn, input).unwrap();
-        }
-        db.claim_queue_steer(&session, &retry, &TurnId::new())
-            .unwrap();
-        let mut replacement = retry.clone();
-        replacement.id = QueueItemId::new();
-        db.conn
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER reject_retry_reorder BEFORE UPDATE OF position ON pending_messages
-             WHEN NEW.position = 0 BEGIN SELECT RAISE(ABORT, 'retry reorder failure'); END;",
-            )
-            .unwrap();
-        assert!(
-            db.retry_held_queue_steer(
-                &session,
-                &retry.id,
-                &replacement,
-                &[replacement.id, ordinary.id]
-            )
-            .is_err()
-        );
-        assert_eq!(snapshot(&db, &session, QueueType::Turn), json!([ordinary]));
-        assert_eq!(snapshot(&db, &session, QueueType::Steer), json!([retry]));
     }
 }

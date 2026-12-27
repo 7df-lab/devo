@@ -99,7 +99,6 @@ const CANONICAL_BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 		argumentHint: "[default|autoReview|fullAccess]",
 	},
 	{ name: "fast", description: "Toggle OpenAI Fast mode" },
-	{ name: "scoped-models", description: "Choose a custom list of models for the model selector" },
 	{
 		name: "export",
 		description: "Export session (HTML default, or specify path: .html/.jsonl)",

@@ -66,7 +66,7 @@ provider 在 `providers.json` 中使用 credential 引用：
   "provider": {
     "my-provider": {
       "base_url": "https://api.example.com/v1",
-      "credential": "example_api_key"
+      "credential": "my-provider"
     }
   }
 }
@@ -76,12 +76,9 @@ provider 在 `providers.json` 中使用 credential 引用：
 
 ```json
 {
-  "version": 1,
-  "credentials": {
-    "example_api_key": {
-      "kind": "api_key",
-      "value": "sk-example"
-    }
+  "my-provider": {
+    "type": "api_key",
+    "key": "sk-example"
   }
 }
 ```
@@ -91,7 +88,7 @@ provider 在 `providers.json` 中使用 credential 引用：
 普通 provider resolver 不会自动把这些变量读取为 API key。真实凭据不要提交到 git。
 
 如果 onboarding 收到 API key 但没有明确的 credential id，Devo 会根据 provider id
-生成稳定 id，例如 `deepseek_api_key`。
+生成稳定 id，例如 `deepseek`。
 
 在 provider 记录内部，网页能力对象可以这样写：
 
@@ -103,7 +100,7 @@ provider 在 `providers.json` 中使用 credential 引用：
     "local_providers": {
       "exa": {
         "kind": "exa",
-        "credential": "exa_api_key",
+        "credential": "exa",
         "base_url": "https://api.exa.ai/search",
         "max_results": 5
       }
@@ -259,7 +256,7 @@ effort 完整取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`�
     "example": {
       "name": "Example Gateway",
       "base_url": "https://api.example.com/v1",
-      "credential": "example_api_key",
+      "credential": "example",
       "wire_api": "openai_chat_completions",
       "models": {
         "custom": {

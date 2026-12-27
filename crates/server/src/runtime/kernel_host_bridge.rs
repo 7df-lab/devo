@@ -28,6 +28,8 @@ mod harness;
 pub(crate) use harness::handle_harness;
 mod mcp;
 pub(crate) use mcp::{handle_mcp_call, handle_mcp_list_servers, handle_mcp_list_tools};
+mod queue;
+pub(crate) use queue::{handle_queue_list, handle_queue_remove};
 mod shell;
 pub(crate) use shell::{handle_bash, handle_bash_start};
 

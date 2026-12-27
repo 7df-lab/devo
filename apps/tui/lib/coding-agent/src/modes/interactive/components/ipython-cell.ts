@@ -5,13 +5,13 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { formatAgentMessageParticipant } from "../../../core/agent-messages.js";
 import { previewIpythonCode, pythonStatementLines } from "../../../core/tools/code-preview.js";
 import { generateDiffString } from "../../../core/tools/edit-diff.js";
 import { parseIpythonBashCell } from "../../../core/tools/ipython-cell-code.js";
 import { getLanguageFromPath, highlightCode, theme } from "../theme/theme.js";
 import { getWorkingPulseFrame, WORKING_ICON_FRAMES, workingIconFrame } from "../theme/working-icon.js";
-import { agentMessageBodyLines, agentMessageSummaryLine } from "./agent-message.js";
+import { agentMessageBodyLines } from "./agent-message.js";
+import { agentMessagePreview, formatAgentRouteHeading } from "./agent-route-heading.js";
 import { normalizeErrorDetails, summarizeErrorDetails } from "./collapsible-error.js";
 import { renderDiffSeparator, renderRichDiff } from "./diff.js";
 import { countChangedLines, FILE_CHANGE_DIFF_INDENT, formatFileChangeSummaryLine } from "./edit-summary.js";
@@ -41,6 +41,8 @@ export interface IPythonCellState {
 	showImages?: boolean;
 	/** Session cwd — edit paths nested under it render relative, else absolute. */
 	cwd?: string;
+	/** Display name of the agent running the cell. */
+	agentLabel?: string;
 }
 
 interface DiffDisplay {
@@ -54,7 +56,7 @@ interface SentAgentMessageDisplay {
 	id: string;
 	message: string;
 	deliveryStatus: "delivered" | "queued";
-	receiverRole?: "parent" | "sibling" | "child";
+	receiverRole?: "parent" | "sibling" | "child" | "self";
 	target: {
 		activeSessionId: string;
 		sessionId: string;
@@ -185,7 +187,8 @@ function readSentAgentMessages(value: unknown): SentAgentMessageDisplay[] | unde
 				id: record.id,
 				message: record.message,
 				deliveryStatus: record.deliveryStatus,
-				...(record.receiverRole === "parent" || record.receiverRole === "sibling" || record.receiverRole === "child"
+				...(record.receiverRole === "parent" || record.receiverRole === "sibling" ||
+					record.receiverRole === "child" || record.receiverRole === "self"
 					? { receiverRole: record.receiverRole }
 					: {}),
 				target: {
@@ -380,9 +383,9 @@ export class IPythonCellComponent implements Component {
 		// result metadata, which also occurs in restored sessions.
 		const streamingCode = this.state.isPartial === true && this.state.argsComplete === false &&
 			!this.state.executionStarted && !this.state.isError && details.status !== "aborted";
-		const hasCode = this.state.expanded || streamingCode ? this.renderCode(lines, safeWidth, details) : false;
+		if (this.state.expanded || streamingCode) this.renderCode(lines, safeWidth, details);
 		if ((details.diffs?.length ?? 0) > 0) {
-			this.renderDiffs(lines, safeWidth, details.diffs ?? [], hasCode);
+			this.renderDiffs(lines, safeWidth, details.diffs ?? []);
 		}
 		if ((details.sentAgentMessages?.length ?? 0) > 0) {
 			this.renderSentAgentMessages(lines, safeWidth, details.sentAgentMessages ?? []);
@@ -392,7 +395,7 @@ export class IPythonCellComponent implements Component {
 			return this.renderCache.set(safeWidth, cacheVersion, lines);
 		}
 
-		this.renderOutput(lines, safeWidth, details, hasCode);
+		this.renderOutput(lines, safeWidth, details);
 		return this.renderCache.set(safeWidth, cacheVersion, lines);
 	}
 
@@ -516,14 +519,14 @@ export class IPythonCellComponent implements Component {
 	}
 
 	// Only runs when expanded — shows the full source below the fixed top line.
-	private renderCode(lines: string[], width: number, details: IpythonDetails): boolean {
+	private renderCode(lines: string[], width: number, details: IpythonDetails): void {
 		const code = this.state.code.trimEnd();
 		if (!code) {
 			const status = this.statusKind(details);
 			if (status === "queued" || status === "running") {
 				this.addWrapped(lines, theme.fg("dim", "╰─ "), theme.fg("muted", "waiting for code"), width);
 			}
-			return false;
+			return;
 		}
 
 		const isBashCell = parseIpythonBashCell(code) !== undefined;
@@ -544,12 +547,10 @@ export class IPythonCellComponent implements Component {
 					: (highlightedLines[index] ?? theme.fg("mdCodeBlock", rawLine));
 			this.addWrapped(lines, prefix, highlighted || " ", width);
 		}
-
-		return true;
 	}
 
 	// Only runs when expanded — shows full output below the code, no previews.
-	private renderOutput(lines: string[], width: number, details: IpythonDetails, hasCode: boolean): void {
+	private renderOutput(lines: string[], width: number, details: IpythonDetails): void {
 		const blocks = this.state.content ?? [];
 		const text = textFromBlocks(blocks);
 		const imageCount = blocks.filter(isImageBlock).length;
@@ -562,7 +563,6 @@ export class IPythonCellComponent implements Component {
 			!hasStructuredOutput && (this.state.isError || details.status === "error")
 				? splitTraceback(text, details.errorEname)
 				: undefined;
-		let outputStarted = false;
 		let renderedTextOutput = false;
 		let outputMarkerPending = true;
 		const outputPrefix = (): string => {
@@ -574,24 +574,12 @@ export class IPythonCellComponent implements Component {
 		const diffs = details.diffs ?? [];
 		const sentMessages = details.sentAgentMessages ?? [];
 
-		const startOutput = (): void => {
-			if (outputStarted) {
-				return;
-			}
-			outputStarted = true;
-			if (hasCode) {
-				this.addBlank(lines, width);
-			}
-		};
-
 		if (hasStructuredOutput) {
 			if (details.stdout?.trim() && !isEditConfirmation(details.stdout, diffs)) {
-				startOutput();
 				renderedTextOutput = true;
 				this.renderOutputText(lines, width, normalizeErrorDetails(details.stdout), "out", outputPrefix);
 			}
 			if (details.stderr?.trim()) {
-				startOutput();
 				renderedTextOutput = true;
 				this.renderOutputText(lines, width, normalizeErrorDetails(details.stderr), "err", outputPrefix);
 			}
@@ -600,18 +588,15 @@ export class IPythonCellComponent implements Component {
 				!isEditConfirmation(details.result, diffs) &&
 				!isAgentMessageReceipt(details.result, sentMessages)
 			) {
-				startOutput();
 				renderedTextOutput = true;
 				this.renderOutputText(lines, width, normalizeErrorDetails(details.result), "out", outputPrefix);
 			}
 		} else if (traceback) {
 			if (traceback.output) {
-				startOutput();
 				renderedTextOutput = true;
 				this.renderOutputText(lines, width, traceback.output, "out", outputPrefix);
 			}
 		} else if (text.trim() && !isAgentMessageReceipt(text, sentMessages)) {
-			startOutput();
 			renderedTextOutput = true;
 			this.renderOutputText(
 				lines,
@@ -631,10 +616,8 @@ export class IPythonCellComponent implements Component {
 		}
 
 		if (!renderedTextOutput && this.state.isPartial) {
-			startOutput();
 			this.addWrapped(lines, outputPrefix(), theme.fg("muted", "waiting for output..."), width);
 		} else if (!renderedTextOutput && this.state.executionStarted && !this.state.argsComplete) {
-			startOutput();
 			this.addWrapped(lines, outputPrefix(), theme.fg("muted", "waiting for output..."), width);
 		} else if (
 			!renderedTextOutput &&
@@ -645,12 +628,10 @@ export class IPythonCellComponent implements Component {
 			this.state.executionStarted &&
 			imageCount === 0
 		) {
-			startOutput();
 			this.addWrapped(lines, outputPrefix(), theme.fg("muted", "no output"), width);
 		}
 
 		if (details.error) {
-			startOutput();
 			this.renderTraceback(
 				lines,
 				width,
@@ -658,18 +639,15 @@ export class IPythonCellComponent implements Component {
 				outputPrefix,
 			);
 		} else if (traceback) {
-			startOutput();
 			this.renderTraceback(lines, width, traceback.traceback, outputPrefix);
 		}
 
 		if (backgroundOutput) {
-			startOutput();
 			this.addWrapped(lines, outputPrefix(), theme.fg("muted", "background output (unattributed)"), width);
 			this.renderOutputText(lines, width, normalizeErrorDetails(backgroundOutput), "err", outputPrefix);
 		}
 
 		if (imageCount > 0) {
-			startOutput();
 			const text = this.state.showImages
 				? `${imageCount} image${imageCount === 1 ? "" : "s"} rendered below`
 				: `${imageCount} image${imageCount === 1 ? "" : "s"} hidden`;
@@ -678,11 +656,15 @@ export class IPythonCellComponent implements Component {
 	}
 
 	private renderSentAgentMessages(lines: string[], width: number, messages: readonly SentAgentMessageDisplay[]): void {
+		const sender = this.state.agentLabel?.trim() || "this agent";
 		for (const message of messages) {
-			const label = message.deliveryStatus === "delivered" ? "Agent message sent" : "Agent message queued";
-			const recipient = formatAgentMessageParticipant("sent", message.receiverRole, message.target);
-			if (this.state.expanded) this.addBlank(lines, width);
-			this.addPlain(lines, truncateToWidth(agentMessageSummaryLine(label, recipient), Math.max(1, width - 1), "…"));
+			const role = message.receiverRole;
+			const fallback = role === "self" ? sender : role ? `${role} agent` : "another agent";
+			const receiver = message.target.sessionName?.trim() || fallback;
+			lines.push(formatAgentRouteHeading(width, { sender, receiver }, {
+				status: message.deliveryStatus === "queued" ? "queued" : undefined,
+				preview: agentMessagePreview(message.message),
+			}));
 			if (this.state.expanded) {
 				for (const line of agentMessageBodyLines(message.message, width)) lines.push(line);
 			}
@@ -690,15 +672,12 @@ export class IPythonCellComponent implements Component {
 	}
 
 	// The path summary stays visible while conversation detail toggles the diff rows.
-	private renderDiffs(lines: string[], width: number, diffs: readonly DiffDisplay[], hasCode: boolean): void {
+	private renderDiffs(lines: string[], width: number, diffs: readonly DiffDisplay[]): void {
 		const diffsByPath = new Map<string, DiffDisplay[]>();
 		for (const diff of diffs) {
 			const existing = diffsByPath.get(diff.path);
 			if (existing) existing.push(diff);
 			else diffsByPath.set(diff.path, [diff]);
-		}
-		if (hasCode) {
-			this.addPlain(lines, "");
 		}
 		for (const [path, edits] of diffsByPath) {
 			this.renderFileDiff(lines, width, path, edits);
@@ -765,14 +744,5 @@ export class IPythonCellComponent implements Component {
 			// Truncate the composed line so a narrow pane can't exceed width (fatal in the renderer).
 			lines.push(truncateToWidth(` ${linePrefix}${closeOpenSgr(line)}`, width, ""));
 		}
-	}
-
-	private addBlank(lines: string[], _width: number): void {
-		lines.push("");
-	}
-
-	// No-background line, indented one space to align with the summary line above.
-	private addPlain(lines: string[], text: string): void {
-		lines.push(` ${text}`);
 	}
 }

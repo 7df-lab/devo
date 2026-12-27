@@ -16,10 +16,10 @@ use devo_protocol::native::item::UserInput;
 use devo_protocol::native::queue::{QueueChange, QueueEntry};
 use devo_protocol::native::rpc_turn::{
     SessionQueueListResult, SessionQueuePushParams, SessionQueuePushResult,
-    SessionQueueRemoveResult, SessionQueueUpdateParams, SessionQueueUpdateResult, TurnSteerParams,
-    TurnSteerResult,
+    SessionQueueUpdateParams, SessionQueueUpdateResult, TurnSteerParams, TurnSteerResult,
 };
 
+use super::super::inbox_session_command::InboxSessionCommand;
 use super::super::*;
 
 impl ServerRuntime {
@@ -71,6 +71,52 @@ impl ServerRuntime {
                     error.to_string(),
                 );
             }
+        }
+
+        if params.session_command == Some(true) {
+            let Some(item) = InboxSessionCommand::admission_item(input_items, client_identity)
+            else {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::InvalidParams,
+                    "sessionCommand requires a single /compact or /refine text input",
+                );
+            };
+            let Some(handle) = self.session(legacy_session_id).await else {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::SessionNotFound,
+                    "session does not exist",
+                );
+            };
+            let _gate = handle.lock_state_change().await;
+            let Some(reservation) = self
+                .session_turn_reservation_snapshot(legacy_session_id)
+                .await
+            else {
+                return self.error_response(
+                    request_id,
+                    ProtocolErrorCode::SessionNotFound,
+                    "session does not exist",
+                );
+            };
+            return match self
+                .enqueue_native_inbox_input(legacy_session_id, &reservation, item)
+                .await
+            {
+                Ok(entry) => serde_json::to_value(SuccessResponse {
+                    id: request_id,
+                    result: SessionQueuePushResult::Queued {
+                        entry: Box::new(entry),
+                    },
+                })
+                .expect("serialize session command queue response"),
+                Err(error) => self.error_response(
+                    request_id,
+                    ProtocolErrorCode::InternalError,
+                    error.to_string(),
+                ),
+            };
         }
 
         // Idle vs busy is decided by the shared admission path: it starts a
@@ -163,6 +209,7 @@ impl ServerRuntime {
                         .unwrap_or_default(),
                     enqueued_at: admitted.enqueued_at,
                     recovery_required: false,
+                    delivery_locked: false,
                 };
                 self.broadcast_queue_updated(
                     legacy_session_id,
@@ -344,16 +391,21 @@ impl ServerRuntime {
                     "host notifications cannot be edited as human input",
                 );
             }
-            if super::queue_steer::requires_queue_review(&queue[index]) {
+            if super::queue_steer::is_parked_input(&queue[index]) {
                 return self.error_response(
                     request_id,
-                    ProtocolErrorCode::InvalidParams,
-                    "review recovered input before retrying or discarding it",
+                    ProtocolErrorCode::QueueItemNotFound,
+                    "queue item is no longer waiting",
                 );
             }
+            let visible_index = queue
+                .iter()
+                .take(index)
+                .filter(|item| !super::queue_steer::is_parked_input(item))
+                .count();
             if params
                 .position
-                .is_some_and(|position| position != (index + 1) as u32)
+                .is_some_and(|position| position != (visible_index + 1) as u32)
             {
                 return self.error_response(
                     request_id,
@@ -361,26 +413,29 @@ impl ServerRuntime {
                     "strict FIFO does not permit queue reordering",
                 );
             }
-            let mut candidate = queue.clone();
+            let current = &queue[index];
+            let mut updated = current.clone();
             if let Some(kind) = new_kind {
-                candidate[index].kind = kind;
+                updated.kind = kind;
             }
-            if let Some(position) = params.position {
-                let item = candidate.remove(index).expect("validated queue index");
-                let target = (position.saturating_sub(1) as usize).min(candidate.len());
-                candidate.insert(target, item);
-            }
-            let updated = candidate
-                .iter()
-                .find(|item| item.id == pending_id)
-                .expect("updated queue item");
-            if !reservation.ephemeral {
-                let ordered: Vec<_> = candidate.iter().map(|item| item.id).collect();
-                match self
-                    .deps
-                    .db
-                    .update_queue_entry(&legacy_session_id, updated, &ordered)
+            if let Some(delivery) = params.delivery {
+                if queue_delivery_locked(current)
+                    || InboxSessionCommand::from_item(&updated).is_some()
                 {
+                    return self.error_response(
+                        request_id,
+                        ProtocolErrorCode::InvalidParams,
+                        "delivery can only be changed for queued human messages",
+                    );
+                }
+                updated.set_delivery(delivery);
+            }
+            if !reservation.ephemeral {
+                match self.deps.db.update_pending_content(
+                    &legacy_session_id,
+                    QueueType::Turn,
+                    &updated,
+                ) {
                     Ok(true) => {}
                     Ok(false) => {
                         return self.error_response(
@@ -398,11 +453,9 @@ impl ServerRuntime {
                     }
                 }
             }
-            *queue = candidate;
-            native_queue_entries(&queue)
-                .into_iter()
-                .find(|entry| entry.queue_item_id == pending_id)
-                .expect("updated queue entry")
+            let entry = native_queue_entry(visible_index, &updated);
+            queue[index] = updated;
+            entry
         };
 
         drop(state_change_guard);
@@ -418,133 +471,6 @@ impl ServerRuntime {
             result: SessionQueueUpdateResult { entry },
         })
         .expect("serialize session/queue/update response")
-    }
-
-    pub(crate) async fn handle_session_queue_remove(
-        self: &Arc<Self>,
-        request_id: serde_json::Value,
-        params: serde_json::Value,
-    ) -> serde_json::Value {
-        let params: devo_protocol::native::rpc_turn::SessionQueueRemoveParams =
-            match serde_json::from_value(params) {
-                Ok(params) => params,
-                Err(error) => {
-                    return self.error_response(
-                        request_id,
-                        ProtocolErrorCode::InvalidParams,
-                        format!("invalid session/queue/remove params: {error}"),
-                    );
-                }
-            };
-        let legacy_session_id = params.session_id;
-        let Some(handle) = self.session(legacy_session_id).await else {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::SessionNotFound,
-                "session does not exist",
-            );
-        };
-        let state_change_guard = handle.lock_state_change().await;
-
-        let pending_id = params.queue_item_id;
-        // Remove through the shared queue mutex (01 §4.3 last-write-wins),
-        // not an actor command: queue ops must stay zero-hop at decision points.
-        let Some(reservation) = self
-            .session_turn_reservation_snapshot(legacy_session_id)
-            .await
-        else {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::SessionNotFound,
-                "session does not exist",
-            );
-        };
-        let removed = {
-            let mut queue = reservation
-                .pending_turn_queue
-                .lock()
-                .expect("pending turn queue mutex should not be poisoned");
-            let Some(index) = queue.iter().position(|item| item.id == pending_id) else {
-                return self.error_response(
-                    request_id,
-                    ProtocolErrorCode::QueueItemNotFound,
-                    "queue item is no longer queued",
-                );
-            };
-            if !reservation.ephemeral {
-                let removed = if super::queue_steer::requires_queue_review(&queue[index]) {
-                    if let Err(error) = self.deps.db.update_pending_content(
-                        &legacy_session_id,
-                        QueueType::Turn,
-                        &queue[index],
-                    ) {
-                        return self.error_response(
-                            request_id,
-                            ProtocolErrorCode::InternalError,
-                            format!("could not reconcile held queue input: {error}"),
-                        );
-                    }
-                    self.deps
-                        .db
-                        .discard_held_queue_steer(&legacy_session_id, &pending_id)
-                } else {
-                    self.deps.db.remove_pending_by_id(
-                        &legacy_session_id,
-                        QueueType::Turn,
-                        &pending_id,
-                    )
-                };
-                match removed {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return self.error_response(
-                            request_id,
-                            ProtocolErrorCode::QueueItemNotFound,
-                            "queue item is no longer persisted",
-                        );
-                    }
-                    Err(error) => {
-                        return self.error_response(
-                            request_id,
-                            ProtocolErrorCode::InternalError,
-                            format!("could not persist queue removal: {error}"),
-                        );
-                    }
-                }
-            }
-            queue.remove(index).is_some()
-        };
-        if !removed {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::QueueItemNotFound,
-                "queue item is no longer queued",
-            );
-        }
-        if let Some((parent_session_id, _)) = self.child_parent_and_path(legacy_session_id).await {
-            self.complete_background_work(
-                parent_session_id,
-                format!("agent:{legacy_session_id}:queued:{pending_id}"),
-                "Queued child input was removed before execution.".to_string(),
-            );
-        }
-        drop(state_change_guard);
-        self.broadcast_queue_updated(
-            legacy_session_id,
-            QueueChange::Removed,
-            params.queue_item_id,
-            None,
-        )
-        .await;
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            runtime.drain_queue_if_idle(legacy_session_id).await;
-        });
-        serde_json::to_value(SuccessResponse {
-            id: request_id,
-            result: SessionQueueRemoveResult {},
-        })
-        .expect("serialize session/queue/remove response")
     }
 
     /// Native `turn/steer`: inject raw input into the active turn. If the turn
@@ -627,54 +553,67 @@ impl ServerRuntime {
                 "session does not exist",
             );
         };
-        let workspace_root = reservation.summary.cwd.clone();
-        let resolved_input = match reservation
-            .runtime_context
-            .resolve_input_items(&input_items, Some(workspace_root.as_path()))
-        {
-            Ok(Some(resolved)) => resolved,
-            Ok(None) => {
+        let mut item = if params.session_command == Some(true) {
+            let Some(item) =
+                InboxSessionCommand::admission_item(input_items, client_user_message_id)
+            else {
                 return self.error_response(
                     request_id,
-                    ProtocolErrorCode::EmptyInput,
-                    "turn/steer input is empty",
+                    ProtocolErrorCode::InvalidParams,
+                    "sessionCommand requires a single /compact or /refine text input",
                 );
-            }
-            Err(error) => {
-                let code = match error {
-                    devo_core::SkillError::SkillNotFound { .. }
-                    | devo_core::SkillError::AmbiguousSkillName { .. }
-                    | devo_core::SkillError::SkillDisabled { .. } => {
-                        ProtocolErrorCode::InvalidParams
-                    }
-                    devo_core::SkillError::SkillParseFailed { .. }
-                    | devo_core::SkillError::SkillRootUnavailable { .. }
-                    | devo_core::SkillError::DuplicateSkillId { .. } => {
-                        ProtocolErrorCode::InternalError
-                    }
-                };
-                return self.error_response(
-                    request_id,
-                    code,
-                    format!("failed to resolve turn/steer input: {error}"),
-                );
-            }
-        };
+            };
+            item
+        } else {
+            let workspace_root = reservation.summary.cwd.clone();
+            let resolved_input = match reservation
+                .runtime_context
+                .resolve_input_items(&input_items, Some(workspace_root.as_path()))
+            {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => {
+                    return self.error_response(
+                        request_id,
+                        ProtocolErrorCode::EmptyInput,
+                        "turn/steer input is empty",
+                    );
+                }
+                Err(error) => {
+                    let code = match error {
+                        devo_core::SkillError::SkillNotFound { .. }
+                        | devo_core::SkillError::AmbiguousSkillName { .. }
+                        | devo_core::SkillError::SkillDisabled { .. } => {
+                            ProtocolErrorCode::InvalidParams
+                        }
+                        devo_core::SkillError::SkillParseFailed { .. }
+                        | devo_core::SkillError::SkillRootUnavailable { .. }
+                        | devo_core::SkillError::DuplicateSkillId { .. } => {
+                            ProtocolErrorCode::InternalError
+                        }
+                    };
+                    return self.error_response(
+                        request_id,
+                        code,
+                        format!("failed to resolve turn/steer input: {error}"),
+                    );
+                }
+            };
 
-        let now = chrono::Utc::now();
-        let mut item = PendingInputItem::new(
-            PendingInputKind::UserInput {
-                input: input_items.clone(),
-                display_text: display_input.clone(),
-                prompt_text: resolved_input.prompt_text.clone(),
-                prompt_messages: resolved_input.prompt_messages.clone(),
-                prompt_images: resolved_input.images.clone(),
-            },
-            Some(serde_json::json!({
-                "clientUserMessageId": client_user_message_id.clone()
-            })),
-            now,
-        );
+            let now = chrono::Utc::now();
+            PendingInputItem::new(
+                PendingInputKind::UserInput {
+                    input: input_items.clone(),
+                    display_text: display_input.clone(),
+                    prompt_text: resolved_input.prompt_text.clone(),
+                    prompt_messages: resolved_input.prompt_messages.clone(),
+                    prompt_images: resolved_input.images.clone(),
+                },
+                Some(serde_json::json!({
+                    "clientUserMessageId": client_user_message_id.clone()
+                })),
+                now,
+            )
+        };
 
         item.assign_client_identity();
         item.set_delivery(devo_protocol::native::host_message::HostMessageDelivery::Steer);
@@ -708,36 +647,35 @@ impl ServerRuntime {
                 "active turn did not match expectedTurnId",
             );
         }
-        self.degrade_steer_to_queue(
-            request_id,
-            legacy_session_id,
-            &reservation,
-            item,
-            reservation.ephemeral,
-        )
-        .await
+        match self
+            .enqueue_native_inbox_input(legacy_session_id, &reservation, item)
+            .await
+        {
+            Ok(entry) => serde_json::to_value(SuccessResponse {
+                id: request_id,
+                result: TurnSteerResult::DegradedToQueue { entry },
+            })
+            .expect("serialize turn/steer degraded response"),
+            Err(error) => self.error_response(
+                request_id,
+                ProtocolErrorCode::InternalError,
+                error.to_string(),
+            ),
+        }
     }
 
-    async fn degrade_steer_to_queue(
+    async fn enqueue_native_inbox_input(
         self: &Arc<Self>,
-        request_id: serde_json::Value,
         legacy_session_id: SessionId,
         reservation: &crate::runtime::session_actor::snapshots::TurnReservationSnapshot,
         item: PendingInputItem,
-        ephemeral: bool,
-    ) -> serde_json::Value {
-        if let Err(error) = self.persist_inbox_item(
+    ) -> anyhow::Result<QueueEntry> {
+        let admitted = self.persist_human_inbox_item(
             legacy_session_id,
-            ephemeral,
+            reservation.ephemeral,
             &reservation.pending_turn_queue,
             &item,
-        ) {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::InternalError,
-                format!("failed to persist inbox input: {error}"),
-            );
-        }
+        )?;
         let entries = native_queue_entries(
             &reservation
                 .pending_turn_queue
@@ -750,6 +688,7 @@ impl ServerRuntime {
             .cloned()
             .unwrap_or_else(|| QueueEntry {
                 delivery: item.delivery(),
+                delivery_locked: queue_delivery_locked(&item),
                 origin: item.host_message_origin(),
                 queue_item_id: item.id,
                 position: entries.len().max(1) as u32,
@@ -778,29 +717,22 @@ impl ServerRuntime {
                     _ => String::new(),
                 },
                 enqueued_at: item.created_at,
-                recovery_required: super::queue_steer::requires_queue_review(&item),
+                recovery_required: false,
             });
-        self.broadcast_queue_updated(
-            legacy_session_id,
-            QueueChange::Added,
-            entry.queue_item_id,
-            None,
-        )
-        .await;
-        // Degrading onto an idle (or about-to-be-idle) session must also kick
-        // the drain: nothing else is guaranteed to fire before the next user
-        // action, and a stranded entry keeps every later input queued behind
-        // it. `drain_queue_if_idle` no-ops while a turn is still running.
-        let drain_runtime = Arc::clone(self);
-        let drain_session_id = legacy_session_id;
-        tokio::spawn(async move {
-            drain_runtime.drain_queue_if_idle(drain_session_id).await;
-        });
-        serde_json::to_value(SuccessResponse {
-            id: request_id,
-            result: TurnSteerResult::DegradedToQueue { entry },
-        })
-        .expect("serialize turn/steer degraded response")
+        if admitted {
+            self.broadcast_queue_updated(
+                legacy_session_id,
+                QueueChange::Added,
+                entry.queue_item_id,
+                None,
+            )
+            .await;
+            let drain_runtime = Arc::clone(self);
+            tokio::spawn(async move {
+                drain_runtime.drain_queue_if_idle(legacy_session_id).await;
+            });
+        }
+        Ok(entry)
     }
 
     /// Broadcasts one canonical `queue/updated` notification to connections
@@ -900,40 +832,54 @@ pub(crate) fn normalize_user_inputs(input: &[UserInput]) -> Result<Vec<UserInput
     Ok(items)
 }
 
+pub(super) fn queue_delivery_locked(item: &PendingInputItem) -> bool {
+    super::queue_steer::requires_queue_review(item)
+        || item.host_message_origin().is_some()
+        || !matches!(
+            item.kind,
+            PendingInputKind::UserInput { .. } | PendingInputKind::UserText { .. }
+        )
+        || InboxSessionCommand::from_item(item).is_some()
+}
+
 /// Builds the canonical queue view from the session's in-memory turn queue.
 /// `queueItemId` is the stable pending-input id; `position` is 1-based in
 /// current queue order; `preview` is the first 80 chars of the display text.
 pub(crate) fn native_queue_entries(queue: &VecDeque<PendingInputItem>) -> Vec<QueueEntry> {
     queue
         .iter()
+        .filter(|item| !super::queue_steer::is_parked_input(item))
         .enumerate()
-        .map(|(index, item)| {
-            let input: Vec<UserInput> = match &item.kind {
-                PendingInputKind::UserText { text } => vec![UserInput::Text { text: text.clone() }],
-                PendingInputKind::UserInput { input, .. } => input.clone(),
-                _ => Vec::new(),
-            };
-            let display_text = match &item.kind {
-                PendingInputKind::UserText { text } => text.as_str(),
-                PendingInputKind::UserInput { display_text, .. } => display_text.as_str(),
-                _ => "",
-            };
-            QueueEntry {
-                delivery: item.delivery(),
-                origin: item.host_message_origin(),
-                queue_item_id: item.id,
-                position: (index + 1) as u32,
-                input,
-                preview: display_text
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(80)
-                    .collect(),
-                enqueued_at: item.created_at,
-                recovery_required: super::queue_steer::requires_queue_review(item),
-            }
-        })
+        .map(|(index, item)| native_queue_entry(index, item))
         .collect()
+}
+
+pub(in crate::runtime) fn native_queue_entry(index: usize, item: &PendingInputItem) -> QueueEntry {
+    let input: Vec<UserInput> = match &item.kind {
+        PendingInputKind::UserText { text } => vec![UserInput::Text { text: text.clone() }],
+        PendingInputKind::UserInput { input, .. } => input.clone(),
+        _ => Vec::new(),
+    };
+    let display_text = match &item.kind {
+        PendingInputKind::UserText { text } => text.as_str(),
+        PendingInputKind::UserInput { display_text, .. } => display_text.as_str(),
+        _ => "",
+    };
+    QueueEntry {
+        delivery: item.delivery(),
+        delivery_locked: queue_delivery_locked(item),
+        origin: item.host_message_origin(),
+        queue_item_id: item.id,
+        position: (index + 1) as u32,
+        input,
+        preview: display_text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect(),
+        enqueued_at: item.created_at,
+        recovery_required: false,
+    }
 }

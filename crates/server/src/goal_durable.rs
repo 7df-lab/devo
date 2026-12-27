@@ -302,36 +302,22 @@ impl GoalDurableStore {
     /// record. The nested option distinguishes an explicit clear from no
     /// primary record (which must fall back to legacy goal-records).
     fn replay_primary_goal(&self, session_id: SessionId) -> Result<Option<Option<Goal>>> {
-        let Some((_, db)) = &self.primary else {
+        let Some((rollouts, db)) = &self.primary else {
             return Ok(None);
         };
         let Some(index) = db.get_session_index(&session_id)? else {
             return Ok(None);
         };
-        let Some(rollout_path) = index.rollout_path else {
+        let Some(path) = index.rollout_path else {
             return Ok(None);
         };
-        let text = std::fs::read_to_string(&rollout_path)
-            .with_context(|| format!("read goal state from {}", rollout_path.display()))?;
-        let mut found = false;
+        if !rollouts.journal_has_goal_records(&path, session_id)? {
+            return Ok(None);
+        }
         let mut current = None;
-        let lines = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect::<Vec<_>>();
-        for (index, raw) in lines.iter().enumerate() {
-            let parsed = match devo_core::parse_rollout_line(raw) {
-                Ok(parsed) => parsed,
-                Err(devo_core::RolloutLineReadError::TruncatedTail) if index + 1 == lines.len() => {
-                    break;
-                }
-                Err(error) => return Err(anyhow::anyhow!("parse goal rollout: {error}")),
-            };
-            let line = parsed;
-            if line.session_id() != Some(session_id) {
-                continue;
-            }
+        let mut fold = |line| -> Result<()> {
             if let devo_core::RolloutLine::Internal {
+                session_id: owner,
                 entry:
                     devo_core::InternalRecord::GoalState {
                         schema_version,
@@ -339,19 +325,28 @@ impl GoalDurableStore {
                     },
                 ..
             } = line
+                && owner == session_id
             {
                 anyhow::ensure!(
                     schema_version == 1,
                     "unsupported Goal snapshot schema version {schema_version}"
                 );
-                found = true;
-                current = goal
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .context("decode primary goal snapshot")?;
+                current = Some(
+                    goal.map(serde_json::from_value)
+                        .transpose()
+                        .context("decode primary goal snapshot")?,
+                );
             }
+            Ok(())
+        };
+        if let Some(goals) = rollouts.projected_goals(&path, session_id) {
+            for line in goals {
+                fold(line)?;
+            }
+        } else {
+            crate::persistence::visit_rollout_lines(&path, "replay goal", fold)?;
         }
-        Ok(found.then_some(current))
+        Ok(current)
     }
 
     fn append_primary_goal(&self, session_id: SessionId, goal: Option<&Goal>) -> Result<bool> {
@@ -446,6 +441,7 @@ mod tests {
             rollout_store.clone(),
             Arc::clone(&db),
         );
+        assert_eq!(store.replay_primary_goal(session_id).unwrap(), None);
         let mut goal = active_goal(session_id);
         store
             .append_goal_created(&goal)

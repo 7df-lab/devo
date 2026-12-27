@@ -18,6 +18,7 @@ devo-protocol = { workspace = true }
 devo-provider = { workspace = true }
 devo-safety = { workspace = true }
 devo-server = { workspace = true }
+devo-skills = { workspace = true }
 devo-tasks = { workspace = true }
 devo-util-paths = { workspace = true }
 devo-windows-sandbox = { workspace = true }
@@ -27,10 +28,12 @@ anyhow = { workspace = true }
 libc = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
-colored = { workspace = true }
+url = { workspace = true }
+fs2 = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
@@ -42,5 +45,4 @@ tokio-console = ["devo-arg0/tokio-console"]
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
 chrono = { workspace = true }
-tempfile = { workspace = true }
 pretty_assertions = "1"

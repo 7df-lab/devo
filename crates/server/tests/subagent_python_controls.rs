@@ -421,9 +421,8 @@ async fn collect_recognizes_shutdown_interrupted_child_recovery() -> Result<()> 
             r#"
 from pathlib import Path
 result = (await rlm.collect('recoverable', timeout_ms=300000))[0]
-# An interrupted claimed inbox entry is uncertain, so recovery exposes a
-# review barrier instead of replaying its input automatically.
-assert result.status == 'waiting_for_review' and result.requires_resume, result
+# An interrupted turn requires explicit resume and must not replay its input.
+assert result.status == 'waiting_for_resume' and result.requires_resume, result
 assert not result.settled and result.answer_text is None, result
 Path('shutdown-recovery-ok').write_text('no replay')
 await rlm.end_turn()
@@ -485,12 +484,7 @@ await rlm.end_turn()
     let entries = queue["result"]["entries"]
         .as_array()
         .context("recovered queue entries")?;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["recoveryRequired"], true);
-    assert_eq!(
-        entries[0]["input"],
-        json!([{"type":"text","text":"Keep working"}])
-    );
+    assert!(entries.is_empty(), "{queue}");
     assert_eq!(provider.task_stream_calls(), 1);
     Ok(())
 }

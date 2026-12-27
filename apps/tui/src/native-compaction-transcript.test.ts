@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import type { CompactionSummaryMessage } from "../lib/coding-agent/src/core/messages.js";
 import { nativeItemsToAgentMessages } from "./native-to-pi/messages.js";
 import { createStreamState, nativeNotificationToPiEvents } from "./native-to-pi/events.js";
 import { InteractiveMode } from "../lib/coding-agent/src/modes/interactive/interactive-mode.js";
-import { CompactionSummaryMessageComponent } from "../lib/coding-agent/src/modes/interactive/components/compaction-summary-message.js";
+import { createCompactionSummaryCell } from "../lib/coding-agent/src/modes/interactive/components/compact-transcript-cell.js";
 import { initTheme } from "../lib/coding-agent/src/modes/interactive/theme/theme.js";
 import { NativeAgentConnection } from "./native-agent-connection.js";
 
@@ -33,6 +36,15 @@ test("missing occupancy is unknown, wrappers are hidden, incomplete items are no
   assert.equal(message.summary, "Actual summary");
   assert.equal(message.tokensBeforeMeasured, false);
   assert.equal(message.tokensAfter, undefined);
+  initTheme("dark", false);
+  const cell = createCompactionSummaryCell(message as unknown as CompactionSummaryMessage);
+  const collapsed = cell.render(80);
+  assert.deepEqual(collapsed.map(plainLine), [" ✓ compaction · unknown tokens before"]);
+  cell.setExpanded(true);
+  const expanded = cell.render(80);
+  assert.equal(expanded[0], collapsed[0]);
+  assert.ok(expanded.slice(1).map(plainLine).some(line => /^  ╰─ Actual summary$/.test(line)));
+  assert.doesNotMatch(expanded.map(plainLine).join("\n"), /<\/?compaction_summary>/);
   for (const state of ["running", "waiting", "failed", "interrupted", "lost"]) {
     assert.deepEqual(nativeItemsToAgentMessages([{ ...source, state }]), []);
   }
@@ -63,21 +75,41 @@ test("live completion and recreated/switching connections load the same paginate
   assert.deepEqual(await make().getMessages(), live);
 });
 
-test("compaction card has an independent padded block and expands full summary", () => {
+function plainLine(line: string): string {
+  return stripVTControlCharacters(line).trimEnd();
+}
+
+test("compaction cell keeps its one-row outcome and expands the full Markdown summary", () => {
   initTheme("dark", false);
-  const summary = "Detailed evidence ".repeat(50);
-  const message = nativeItemsToAgentMessages([item("card", summary)])[0] as any;
-  const card = new CompactionSummaryMessageComponent(message);
-  const plain = (lines: string[]) => lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, ""));
-  const collapsed = plain(card.render(80));
-  assert.equal(collapsed[0].trim(), "");
-  assert.equal(collapsed.at(-1)?.trim(), "");
-  assert.match(collapsed.join("\n"), /Compaction · completed/);
-  assert.match(collapsed.join("\n"), /12,000 → 3,000 tokens/);
-  card.setExpanded(true);
-  const expanded = plain(card.render(80));
-  assert.ok(expanded.length > collapsed.length);
-  assert.match(expanded.join("\n"), /Compaction summary/);
+  const summary = `Retained **design decisions**.\n\n${"Detailed evidence ".repeat(25)}\n\n- Final verification step`;
+  const source = item("card", summary);
+  source.item.before.totalTokens = 84200;
+  source.item.after.totalTokens = 23100;
+  const [message] = nativeItemsToAgentMessages([source]);
+  const cell = createCompactionSummaryCell(message as unknown as CompactionSummaryMessage);
+  const formatter = new Intl.NumberFormat();
+  const expected = ` ✓ compaction · ${formatter.format(84200)} → ${formatter.format(23100)} tokens`;
+  for (const width of [80, 25]) {
+    const collapsed = cell.render(width);
+    assert.equal(collapsed.length, 1);
+    const header = plainLine(collapsed[0]);
+    if (width === 80) assert.equal(header, expected);
+    else assert.match(header, /^ ✓ compaction · .*…$/);
+    assert.ok(visibleWidth(collapsed[0]) <= width);
+    cell.setExpanded(true);
+    const expanded = cell.render(width);
+    assert.equal(expanded[0], collapsed[0]);
+    assert.ok(expanded.every(line => visibleWidth(line) <= width));
+    const details = expanded.slice(1).map(plainLine);
+    assert.ok(details.filter(Boolean).every(line => /^ {2,}/.test(line)));
+    const text = details.map(line => line.trim()).join(" ").replace(/ +/g, " ");
+    assert.match(text, /Retained design decisions\./);
+    assert.equal(text.match(/Detailed evidence/g)?.length, 25);
+    assert.match(text, /Final verification step/);
+    assert.doesNotMatch(text, /\*\*design decisions\*\*/);
+    cell.setExpanded(false);
+    assert.deepEqual(cell.render(width), collapsed);
+  }
 });
 
 test("successful summaries mentioning skipped work still trigger transcript refresh", () => {

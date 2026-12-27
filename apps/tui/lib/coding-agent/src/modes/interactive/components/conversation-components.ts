@@ -9,13 +9,12 @@ import {
 	isRefinementOutcomeMessage,
 	isSessionSlashCommandMessage,
 	isSessionSlashCommandResultMessage,
-	NATIVE_SHELL_COMPLETION_CUSTOM_TYPE,
 	REFINEMENT_OUTCOME_CUSTOM_TYPE,
 	SESSION_SLASH_COMMAND_CUSTOM_TYPE,
 	SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
 } from "../../../core/messages.js";
 import { AgentMessageComponent } from "./agent-message.js";
-import { CompactionSummaryMessageComponent } from "./compaction-summary-message.js";
+import { CompactTranscriptCell, createCompactionSummaryCell, createNativeHostNotificationCell } from "./compact-transcript-cell.js";
 import { CustomMessageComponent } from "./custom-message.js";
 import { AssistantMessageComponent } from "./assistant-message.js";
 import { BashExecutionComponent } from "./bash-execution.js";
@@ -52,9 +51,10 @@ export interface ConversationComponentsOptions {
 	isRecognizedSlashCommand?: (name: string) => boolean;
 }
 
-export function isCompactAgentMessageNeighbor(component: Component | undefined): boolean {
+function isCompactActivity(component: Component | undefined): boolean {
 	return (
 		component instanceof AgentMessageComponent ||
+		component instanceof CompactTranscriptCell ||
 		component instanceof ToolExecutionComponent ||
 		component instanceof IPythonCellComponent ||
 		component instanceof BashExecutionComponent ||
@@ -64,11 +64,10 @@ export function isCompactAgentMessageNeighbor(component: Component | undefined):
 
 export interface ConversationSpacing {
 	precededByToolActivity: () => boolean;
-	shouldAddLeadingSpace: (expanded: boolean) => boolean;
-	shouldAddToolLeadingSpace: () => boolean;
+	shouldAddLeadingSpace: () => boolean;
 }
 
-/** Keep spacing responsive to hidden thinking and late shell attachment without rendering prior blocks again. */
+/** Compact spacing follows transcript entries, not whether their details are currently visible. */
 export function createConversationSpacing(previous: readonly Component[]): ConversationSpacing {
 	const last = previous.at(-1);
 	let lastIndex = previous.length - 1;
@@ -77,48 +76,25 @@ export function createConversationSpacing(previous: readonly Component[]): Conve
 		return lastIndex;
 	};
 	const getPrevious = (): { component: Component; trailingSpace: boolean } | undefined => {
-		let toolSeparator: AssistantMessageComponent | undefined;
 		for (let index = getLastIndex(); index >= 0; index--) {
 			const component = previous[index]!;
 			if (component instanceof AssistantMessageComponent) {
 				const content = component.getSpacingContent();
 				if (content === "hidden") continue;
-				if (content === "tool-only") {
-					toolSeparator ??= component;
-					continue;
-				}
-				return toolSeparator
-					? { component: toolSeparator, trailingSpace: true }
-					: { component, trailingSpace: component.hasTrailingSpace() };
+				const trailingSpace = component.hasTrailingSpace();
+				if (content === "tool-only" && !trailingSpace) continue;
+				return { component, trailingSpace };
 			}
-			if (component instanceof ShellCompletionComponent && !component.isVisible()) continue;
-			if (toolSeparator && !isCompactAgentMessageNeighbor(component)) {
-				return { component: toolSeparator, trailingSpace: true };
-			}
+			if (component instanceof ShellCompletionComponent && component.isAttached()) continue;
 			return { component, trailingSpace: false };
 		}
-		return toolSeparator ? { component: toolSeparator, trailingSpace: true } : undefined;
+		return undefined;
 	};
 	return {
-		precededByToolActivity: () => isCompactAgentMessageNeighbor(getPrevious()?.component),
-		shouldAddLeadingSpace: (expanded) => {
+		precededByToolActivity: () => isCompactActivity(getPrevious()?.component),
+		shouldAddLeadingSpace: () => {
 			const preceding = getPrevious();
-			if (preceding?.trailingSpace) return false;
-			return expanded ? preceding !== undefined : !isCompactAgentMessageNeighbor(preceding?.component);
-		},
-		shouldAddToolLeadingSpace: () => {
-			for (let index = getLastIndex(); index >= 0; index--) {
-				const component = previous[index]!;
-				if (component instanceof AssistantMessageComponent) {
-					if (component.getSpacingContent() === "visible") return true;
-					continue;
-				}
-				if (component instanceof ShellCompletionComponent && !component.isVisible()) continue;
-				if (isCompactAgentMessageNeighbor(component)) return false;
-				break;
-			}
-			const preceding = getPrevious();
-			return preceding !== undefined && !preceding.trailingSpace;
+			return preceding !== undefined && !preceding.trailingSpace && !isCompactActivity(preceding.component);
 		},
 	};
 }
@@ -205,7 +181,7 @@ export function buildConversationComponents(
 					{
 						...options.toolOptions,
 						includeImageDimensions: false,
-						shouldAddLeadingSpace: createConversationSpacing(components).shouldAddToolLeadingSpace,
+						shouldAddLeadingSpace: createConversationSpacing(components).shouldAddLeadingSpace,
 					},
 					options.getToolDefinition(content.name),
 					options.ui,
@@ -255,10 +231,10 @@ export function buildConversationComponents(
 				? new RefinementOutcomeMessageComponent(message)
 				: new MalformedRefinementOutcomeMessageComponent();
 			component.setExpanded(expanded);
-			if (component instanceof RefinementOutcomeMessageComponent) component.setEditDiffsExpanded(editDiffsExpanded);
 			components.push(component);
 		} else if (isAgentSessionMessage(message) && message.display) {
 			const component = new AgentMessageComponent(message, options.markdownTheme, {
+				agentLabel: options.toolOptions.agentLabel,
 				shouldAddLeadingSpace: createConversationSpacing(components).shouldAddLeadingSpace,
 			});
 			component.setExpanded(expanded);
@@ -269,13 +245,18 @@ export function buildConversationComponents(
 				new InjectedPromptMessageComponent(message, options.markdownTheme);
 			component.setExpanded(expanded);
 			components.push(component);
-		} else if (message.role === "custom" && message.display &&
-			["Agent message", "Background notification", "Scheduled notification", "Host notification", NATIVE_SHELL_COMPLETION_CUSTOM_TYPE].includes(message.customType)) {
-			components.push(new CustomMessageComponent(message, undefined, options.markdownTheme));
+		} else if (message.role === "custom" && message.display) {
+			const component = createNativeHostNotificationCell(message, options.markdownTheme, options.toolOptions.agentLabel);
+			if (component) {
+				component.setExpanded(expanded);
+				components.push(component);
+			} else if (["Background notification", "Scheduled notification", "Host notification"].includes(message.customType)) {
+				components.push(new CustomMessageComponent(message, undefined, options.markdownTheme));
+			}
 		} else if (message.role === "compactionSummary") {
-			const component = new CompactionSummaryMessageComponent(message, options.markdownTheme);
+			const component = createCompactionSummaryCell(message, options.markdownTheme);
 			component.setExpanded(expanded);
-			components.push(new Spacer(1), component);
+			components.push(component);
 		} else if (message.role === "user") {
 			const text = readUserText(message.content);
 			const hasContent =

@@ -79,7 +79,7 @@ pub(super) fn apply_claude_options(root: &mut Value, request: &ModelRequest) -> 
     };
     let supports_effort = !manual_thinking || (family == "opus" && major == Some(4) && minor == 5);
     let supports_xhigh =
-        !manual_thinking && !(major == Some(4) && minor == 6) && model != "mythos-preview";
+        !(manual_thinking || (major == Some(4) && minor == 6)) && model != "mythos-preview";
 
     let explicit_thinking = request
         .extra_body

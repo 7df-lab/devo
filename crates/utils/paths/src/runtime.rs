@@ -3,6 +3,7 @@
 //! A manifest marks an installed bundle. Once present, missing components must
 //! fail visibly rather than accidentally using unrelated system runtimes.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Private runtimes shipped in archives or referenced in the installer's cache.
@@ -10,6 +11,12 @@ use std::path::{Path, PathBuf};
 pub struct RuntimeBundle {
     pub root: PathBuf,
     pub node: PathBuf,
+    /// npm global package root owned by this Devo installation.
+    pub node_global_modules: PathBuf,
+    /// npm global executable directory owned by this Devo installation.
+    pub node_global_bin: PathBuf,
+    /// Preload entry that makes npm global packages visible to agent Node programs.
+    pub node_global_bootstrap: PathBuf,
     pub tui: PathBuf,
     pub python: PathBuf,
     pub python_site: PathBuf,
@@ -27,17 +34,36 @@ impl RuntimeBundle {
             .find(|root| root.join("runtime/manifest.json").is_file())?
             .to_path_buf();
         Some(Self {
-            node: runtime_root(&root, "node").join(if cfg!(windows) {
-                "node.exe"
+            node: runtime_executable(
+                &root,
+                "node",
+                if cfg!(windows) {
+                    "node.exe"
+                } else {
+                    "bin/node"
+                },
+            ),
+            node_global_modules: root.join(if cfg!(windows) {
+                "runtime/node/node_modules"
             } else {
-                "bin/node"
+                "runtime/node/lib/node_modules"
             }),
+            node_global_bin: root.join(if cfg!(windows) {
+                "runtime/node"
+            } else {
+                "runtime/node/bin"
+            }),
+            node_global_bootstrap: root.join("runtime/node-global-bootstrap.mjs"),
             tui: root.join("tui/src/index.js"),
-            python: runtime_root(&root, "python").join(if cfg!(windows) {
-                "python.exe"
-            } else {
-                "bin/python3"
-            }),
+            python: runtime_executable(
+                &root,
+                "python",
+                if cfg!(windows) {
+                    "python.exe"
+                } else {
+                    "bin/python3"
+                },
+            ),
             python_site: root.join("runtime/python-site"),
             root,
         })
@@ -47,24 +73,91 @@ impl RuntimeBundle {
     pub fn current() -> Option<Self> {
         Self::from_executable(&std::env::current_exe().ok()?)
     }
+
+    /// Environment for Node processes started by an installed Devo agent.
+    ///
+    /// The npm prefix belongs to the Devo install even when Node itself comes
+    /// from the shared runtime cache or a user-selected external executable.
+    pub fn node_environment_overrides(
+        &self,
+        existing_path: Option<&OsStr>,
+        existing_node_path: Option<&OsStr>,
+        existing_node_options: Option<&OsStr>,
+    ) -> Vec<(String, String)> {
+        if !self.node_global_bootstrap.is_file() {
+            return Vec::new();
+        }
+        let Ok(bootstrap_url) = url::Url::from_file_path(&self.node_global_bootstrap) else {
+            return Vec::new();
+        };
+
+        let mut paths = vec![self.node_global_bin.clone()];
+        if let Some(parent) = self.node.parent() {
+            paths.push(parent.to_path_buf());
+        }
+        if let Some(existing_path) = existing_path {
+            paths.extend(std::env::split_paths(existing_path));
+        }
+        let Ok(path) = std::env::join_paths(paths) else {
+            return Vec::new();
+        };
+        let mut node_paths = vec![self.node_global_modules.clone()];
+        if let Some(existing_node_path) = existing_node_path {
+            node_paths.extend(std::env::split_paths(existing_node_path));
+        }
+        let Ok(node_path) = std::env::join_paths(node_paths) else {
+            return Vec::new();
+        };
+        let mut node_options = existing_node_options
+            .map(|options| options.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !node_options.is_empty() {
+            node_options.push(' ');
+        }
+        node_options.push_str(&format!("--import={bootstrap_url}"));
+        vec![
+            ("PATH".to_string(), path.to_string_lossy().into_owned()),
+            (
+                "DEVO_NODE_MODULES".to_string(),
+                self.node_global_modules.to_string_lossy().into_owned(),
+            ),
+            (
+                "NODE_PATH".to_string(),
+                node_path.to_string_lossy().into_owned(),
+            ),
+            ("NODE_OPTIONS".to_string(), node_options),
+        ]
+    }
 }
 
-fn runtime_root(root: &Path, kind: &str) -> PathBuf {
-    let reference = root.join(format!("runtime/{kind}.path"));
-    if let Err(error) = std::fs::symlink_metadata(&reference)
-        && error.kind() == std::io::ErrorKind::NotFound
-    {
-        return root.join("runtime").join(kind);
-    }
-    if let Ok(value) = std::fs::read_to_string(reference) {
-        let path = PathBuf::from(value.trim_end_matches(['\r', '\n']));
-        if path.is_absolute() {
-            return path;
+fn runtime_executable(root: &Path, kind: &str, binary: &str) -> PathBuf {
+    let runtime = root.join("runtime");
+    for extension in ["external", "path"] {
+        let reference = runtime.join(format!("{kind}.{extension}"));
+        match std::fs::read_to_string(&reference) {
+            Ok(value) => {
+                let path = PathBuf::from(value.trim_end_matches(['\r', '\n']));
+                if path.is_absolute() {
+                    return if extension == "external" {
+                        path
+                    } else {
+                        path.join(binary)
+                    };
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && !reference.is_symlink() =>
+            {
+                continue;
+            }
+            Err(_) => {}
         }
+        // A broken reference must not select an obsolete or system runtime.
+        return runtime
+            .join(format!("invalid-{kind}-reference"))
+            .join(binary);
     }
-    // A broken reference must fail instead of selecting a system interpreter
-    // or an obsolete runtime left behind by an interrupted installation.
-    root.join(format!("runtime/invalid-{kind}-reference"))
+    runtime.join(kind).join(binary)
 }
 
 /// Find a Python 3.11+ interpreter for source builds in PATH order.
@@ -204,6 +297,17 @@ mod tests {
             } else {
                 "runtime/node/bin/node"
             }),
+            node_global_modules: root.join(if cfg!(windows) {
+                "runtime/node/node_modules"
+            } else {
+                "runtime/node/lib/node_modules"
+            }),
+            node_global_bin: root.join(if cfg!(windows) {
+                "runtime/node"
+            } else {
+                "runtime/node/bin"
+            }),
+            node_global_bootstrap: root.join("runtime/node-global-bootstrap.mjs"),
             tui: root.join("tui/src/index.js"),
             python: root.join(if cfg!(windows) {
                 "runtime/python/python.exe"
@@ -243,6 +347,17 @@ mod tests {
                 } else {
                     "bin/node"
                 }),
+                node_global_modules: root.join(if cfg!(windows) {
+                    "runtime/node/node_modules"
+                } else {
+                    "runtime/node/lib/node_modules"
+                }),
+                node_global_bin: root.join(if cfg!(windows) {
+                    "runtime/node"
+                } else {
+                    "runtime/node/bin"
+                }),
+                node_global_bootstrap: root.join("runtime/node-global-bootstrap.mjs"),
                 python: python.join(if cfg!(windows) {
                     "python.exe"
                 } else {
@@ -254,8 +369,54 @@ mod tests {
         );
         std::fs::write(root.join("runtime/node.path"), "relative/path").unwrap();
         assert_eq!(
-            runtime_root(&root, "node"),
-            root.join("runtime/invalid-node-reference")
+            runtime_executable(&root, "node", "node"),
+            root.join("runtime/invalid-node-reference/node")
         );
+        let external = temp.path().join("custom Node executable");
+        std::fs::write(
+            root.join("runtime/node.external"),
+            format!("{}\r\n", external.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            RuntimeBundle::from_executable(&root.join("devo"))
+                .unwrap()
+                .node,
+            external
+        );
+    }
+
+    #[test]
+    fn agent_node_environment_uses_install_owned_packages_and_keeps_existing_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("devo install with spaces");
+        std::fs::create_dir_all(root.join("runtime")).unwrap();
+        std::fs::write(root.join("runtime/manifest.json"), "{}").unwrap();
+        std::fs::write(root.join("runtime/node-global-bootstrap.mjs"), "").unwrap();
+        let bundle = RuntimeBundle::from_executable(&root.join("devo")).unwrap();
+        let existing_path = std::env::join_paths([temp.path().join("existing bin")]).unwrap();
+        let existing_node_path =
+            std::env::join_paths([temp.path().join("other packages")]).unwrap();
+        let overrides = bundle.node_environment_overrides(
+            Some(&existing_path),
+            Some(&existing_node_path),
+            Some(OsStr::new("--trace-warnings")),
+        );
+        let values = overrides
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        let path = std::env::split_paths(OsStr::new(&values["PATH"])).collect::<Vec<_>>();
+        assert_eq!(path[0], bundle.node_global_bin);
+        assert_eq!(path[1], bundle.node.parent().unwrap());
+        assert!(path.contains(&temp.path().join("existing bin")));
+        let node_path = std::env::split_paths(OsStr::new(&values["NODE_PATH"])).collect::<Vec<_>>();
+        assert_eq!(node_path[0], bundle.node_global_modules);
+        assert!(node_path.contains(&temp.path().join("other packages")));
+        assert_eq!(
+            values["DEVO_NODE_MODULES"],
+            bundle.node_global_modules.display().to_string()
+        );
+        assert!(values["NODE_OPTIONS"].starts_with("--trace-warnings --import=file:"));
+        assert!(values["NODE_OPTIONS"].contains("devo%20install%20with%20spaces"));
     }
 }

@@ -31,7 +31,6 @@ import type {
 	AgentConnectionRlmChildAgentSnapshot,
 	AgentConnectionSavedSessionScope,
 	AgentConnectionSavedSessionState,
-	AgentConnectionScopedModel,
 	AgentConnectionSessionContext,
 	AgentConnectionSessionEvent,
 	AgentConnectionSessionHeader,
@@ -619,7 +618,6 @@ export type DaemonCommand =
 	| { id?: string; type: "heartbeat_update"; activeSessionId: string; action: AgentScheduledUpdateAction }
 	| { id?: string; type: "set_model"; activeSessionId: string; provider: string; modelId: string }
 	| { id?: string; type: "cycle_model"; activeSessionId: string; direction?: "forward" | "backward" }
-	| { id?: string; type: "set_scoped_models"; activeSessionId: string; scopedModels: AgentConnectionScopedModel[] }
 	| { id?: string; type: "set_thinking_level"; activeSessionId: string; level: ThinkingLevel }
 	| { id?: string; type: "set_service_tier"; activeSessionId: string; serviceTier: ServiceTier }
 	| { id?: string; type: "cycle_thinking_level"; activeSessionId: string }
@@ -813,7 +811,6 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	heartbeat_update: LEGACY_DAEMON_COMMAND,
 	set_model: LEGACY_DAEMON_COMMAND,
 	cycle_model: LEGACY_DAEMON_COMMAND,
-	set_scoped_models: LEGACY_DAEMON_COMMAND,
 	set_thinking_level: LEGACY_DAEMON_COMMAND,
 	set_service_tier: LEGACY_DAEMON_COMMAND,
 	cycle_thinking_level: LEGACY_DAEMON_COMMAND,
@@ -931,7 +928,6 @@ export const DAEMON_COMMAND_PLANE = {
 	heartbeat_update: "control",
 	set_model: "session",
 	cycle_model: "session",
-	set_scoped_models: "session",
 	set_thinking_level: "session",
 	set_service_tier: "session",
 	cycle_thinking_level: "session",

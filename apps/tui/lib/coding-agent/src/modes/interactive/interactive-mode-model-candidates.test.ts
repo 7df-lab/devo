@@ -6,7 +6,6 @@ import { InteractiveMode } from "./interactive-mode.js";
 type ModelCandidateTestTarget = {
 	connectionModelsFetchedAt: number;
 	getModelCandidates(): Promise<AgentConnectionModel[]>;
-	getScopedModelState(): Array<{ model: AgentConnectionModel }>;
 	getAvailableConnectionModels(): AgentConnectionModel[];
 	getConnectionAvailableModels(): Promise<AgentConnectionModel[]>;
 };
@@ -35,7 +34,6 @@ test("model candidates reuse a fresh connection catalog without another RPC", as
 	const mode = Object.create(InteractiveMode.prototype) as ModelCandidateTestTarget;
 	let refreshCount = 0;
 	mode.connectionModelsFetchedAt = Date.now();
-	mode.getScopedModelState = () => [];
 	mode.getAvailableConnectionModels = () => availableModels;
 	mode.getConnectionAvailableModels = async () => {
 		refreshCount++;
@@ -50,7 +48,6 @@ test("model candidates refresh a missing connection catalog", async () => {
 	const mode = Object.create(InteractiveMode.prototype) as ModelCandidateTestTarget;
 	let refreshCount = 0;
 	mode.connectionModelsFetchedAt = 0;
-	mode.getScopedModelState = () => [];
 	mode.getAvailableConnectionModels = () => availableModels;
 	mode.getConnectionAvailableModels = async () => {
 		refreshCount++;
@@ -68,7 +65,6 @@ test("picker checks the public catalog even after a recent connected-only read",
 		connectionModelsFetchedAt: number;
 		connectionModelCatalog: AgentConnectionModel[];
 		connectionConfiguredProviders: Set<string>;
-		getScopedModelState(): Array<{ model: AgentConnectionModel }>;
 		getCachedModelCandidates(): AgentConnectionModel[];
 		getModelSelectorRefreshPromise(): Promise<AgentConnectionModel[]> | undefined;
 	};
@@ -86,7 +82,6 @@ test("picker checks the public catalog even after a recent connected-only read",
 	mode.connectionModelsFetchedAt = Date.now();
 	mode.connectionModelCatalog = availableModels;
 	mode.connectionConfiguredProviders = new Set(["openai"]);
-	mode.getScopedModelState = () => [];
 	const first = mode.getModelSelectorRefreshPromise();
 	const second = mode.getModelSelectorRefreshPromise();
 	assert.equal(remoteChecks, 1);

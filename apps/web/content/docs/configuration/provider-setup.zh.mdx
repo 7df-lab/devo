@@ -22,7 +22,7 @@ Provider 记录位于 `<DEVO_HOME>/providers.json` 或工作区覆盖文件
       "enabled": true,
       "name": "DeepSeek Anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "anthropic_messages",
       "models": {"my-model": {"name": "My Model"}}
     }
@@ -151,13 +151,13 @@ Reasoning levels 必须使用小写值：`minimal`、`low`、`medium`、`high`�
 Provider 记录中只放 credential 引用：
 
 ```json
-{"provider":{"deepseek":{"credential":"deepseek_api_key"}}}
+{"provider":{"deepseek":{"credential":"deepseek"}}}
 ```
 
 实际密钥放在用户级 `auth.json`：
 
 ```json
-{"version":1,"credentials":{"deepseek_api_key":{"kind":"api_key","value":"sk-your-key"}}}
+{"deepseek":{"type":"api_key","key":"sk-your-key"}}
 ```
 
 Onboarding 会在你输入 API key 时替你写入这两个文件。不要把 `apiKey`、`api_key`
@@ -188,7 +188,7 @@ local_provider = "exa"
 
 [tools.web_search.local_providers.exa]
 kind = "exa"
-credential = "exa_api_key"
+credential = "exa"
 max_results = 5
 ```
 

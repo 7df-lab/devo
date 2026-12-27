@@ -30,10 +30,14 @@ use devo_core::SessionTitleState;
 use devo_core::TurnConfig;
 use devo_core::TurnId;
 
+#[path = "deferred.rs"]
+mod deferred;
+use deferred::DeferredHistory;
 const SESSION_MAILBOX_CAPACITY: usize = 64;
 
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
+    history: Option<Arc<DeferredHistory>>,
     session_id: SessionId,
     lifetime: tokio_util::sync::CancellationToken,
     tx: mpsc::Sender<SessionCommand>,
@@ -69,7 +73,18 @@ impl SessionHandle {
     ) -> Self {
         let max_turns = state.max_turns;
         let (tx, rx) = mpsc::channel(SESSION_MAILBOX_CAPACITY);
+        let history = state.deferred_history.then(|| {
+            Arc::new(DeferredHistory {
+                runtime: Arc::downgrade(&runtime),
+                path: state
+                    .rollout_path
+                    .clone()
+                    .expect("deferred session must be durable"),
+                installed: tokio::sync::OnceCell::new(),
+            })
+        });
         let handle = Self {
+            history,
             session_id,
             lifetime: tokio_util::sync::CancellationToken::new(),
             tx,
@@ -82,6 +97,17 @@ impl SessionHandle {
     }
 
     async fn send(&self, command: SessionCommand) -> bool {
+        if let Some(history) = &self.history
+            && history.installed.get().is_none()
+            && DeferredHistory::required_for(&command)
+            && let Err(error) = history
+                .installed
+                .get_or_try_init(|| futures::FutureExt::boxed(history.install(self)))
+                .await
+        {
+            tracing::error!(session_id=%self.session_id,%error,"failed to restore deferred session history");
+            return false;
+        }
         self.tx.send(command).await.is_ok()
     }
 

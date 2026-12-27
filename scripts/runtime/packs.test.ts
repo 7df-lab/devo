@@ -201,7 +201,7 @@ test("real installers reuse runtimes across upgrades, repair damage, reject corr
       expect(listed.exitCode).toBe(0);
       expect(readFileSync(listedFile, "utf8").split(/\r?\n/)).toContain(WINDOWS_LONG_APP_FILE);
     }
-    writeFileSync(join(source, "runtime/manifest.json"), JSON.stringify({ schema: 1, version: "0.2.1", target }));
+    writeFileSync(join(source, "runtime/manifest.json"), JSON.stringify({ schema: 1, version: "0.2.1", target, externalRuntimePaths: true }));
     await buildPacks(source, assets);
     const second = readFileSync(join(assets, `devo-tui-v0.2.1-${assetTarget}.install.txt`), "utf8").trim().split("\n").slice(1).map(line => line.split(" "));
     expect(second.slice(1)).toEqual(first.slice(1));
@@ -219,6 +219,19 @@ test("real installers reuse runtimes across upgrades, repair damage, reject corr
     result = await installOnline(root, destination, cache, origin, target, "v0.2.1");
     if (result.exit !== 0) throw new Error(`${result.stdout}\n${result.stderr}`);
     expect({ version: JSON.parse(readFileSync(join(destination, "runtime/manifest.json"), "utf8")).version, runtimeDownloads: requests.filter(name => name.startsWith("devo-runtime-")) }).toEqual({ version: "0.2.1", runtimeDownloads: [] });
+    const node = Bun.which("node");
+    const compatibleNode = node && Bun.spawnSync([node, "-e", `const [major, minor] = process.versions.node.split(".").map(Number); process.exit(Number(!(major > 22 || major === 22 && minor >= 8) || process.arch !== "${process.arch}"))`]).exitCode === 0;
+    if (compatibleNode) {
+      const customInstall = join(root, "custom runtime install");
+      missing.add(first[1][2]);
+      requests.length = 0;
+      const custom = await installOnline(root, customInstall, join(root, "custom runtime cache"), origin, target, "v0.2.1", "entrypoint", { DEVO_NODE: node });
+      if (custom.exit !== 0) throw new Error(`${custom.stdout}\n${custom.stderr}`);
+      expect(requests.filter(name => name.startsWith("devo-runtime-"))).toEqual([first[2][2]]);
+      expect(existsSync(join(customInstall, "runtime/node.external"))).toBe(true);
+      expect(existsSync(join(customInstall, "runtime/node.path"))).toBe(false);
+      missing.clear();
+    }
     const nodeRoot = readFileSync(join(destination, "runtime/node.path"), "utf8").trimEnd();
     writeFileSync(join(nodeRoot, process.platform === "win32" ? "node.exe" : "bin/node"), "damaged");
     requests.length = 0;

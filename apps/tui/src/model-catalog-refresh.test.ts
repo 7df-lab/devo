@@ -52,14 +52,14 @@ test("failed requests are silent, back off and can recover", async () => {
   assert.equal(attempts, 2);
 });
 
-test("a failed catalog refresh cannot immediately retry Codex discovery or leak its error", async () => {
-  const attempts: string[] = [];
+test("a failed catalog refresh can be explicitly retried without leaking its error", async () => {
+  const attempts: Array<{ method: string; policy?: string }> = [];
   let connection: NativeAgentConnection;
   connection = NativeAgentConnection.create({ writeLine: (line) => {
-    const { id, method } = JSON.parse(line);
+    const { id, method, params } = JSON.parse(line);
     const respond = (result: unknown) => connection.pushChunk(JSON.stringify({ id, result }) + "\n");
     if (method === "model/catalog/refresh" || method === "provider/discover") {
-      attempts.push(method);
+      attempts.push({ method, ...(params?.policy ? { policy: params.policy } : {}) });
       respond({ status: "failed", message: "Sensitive upstream URL" });
     } else if (method === "provider/list") {
       respond({ providers: [{ id: "openai-codex", baseUrl: "https://pinned.example" }], connectedProviderIds: ["openai-codex"] });
@@ -69,9 +69,14 @@ test("a failed catalog refresh cannot immediately retry Codex discovery or leak 
   } });
   const first = await connection.refreshModelCatalog();
   const second = await connection.refreshModelCatalog();
-  assert.deepEqual(attempts, ["model/catalog/refresh"]);
+  const retry = await connection.refreshModelCatalog({ force: true });
+  assert.deepEqual(attempts, [
+    { method: "model/catalog/refresh", policy: "ifStale" },
+    { method: "model/catalog/refresh", policy: "force" },
+  ]);
   assert.deepEqual(first, { models: [], configuredProviders: ["openai-codex"], refreshFailed: true });
   assert.deepEqual(second, first);
+  assert.deepEqual(retry, first);
   await connection.dispose();
 });
 
@@ -101,4 +106,24 @@ test("Native cached reads stay immediate while a remote update is pending", asyn
   const fresh = await updating;
   assert.deepEqual(fresh.models.map(({ provider, id }) => ({ provider, id })), [{ provider: "openai", id: "fresh-model" }]);
   assert.deepEqual(fresh.configuredProviders, ["openai"]);
+});
+
+
+test("transport failure is visible and explicit retries bypass the cooldown", async () => {
+  let attempts = 0;
+  const policies: unknown[] = [];
+  const refresh = new ModelCatalogRefresh({ request: async (_method, params) => {
+    attempts++;
+    policies.push(params.policy);
+    if (attempts === 1) throw new Error("offline");
+    return { status: "updated" };
+  } });
+  await refresh.refresh();
+  assert.equal(refresh.refreshFailed, true);
+  await refresh.refresh();
+  assert.equal(attempts, 1);
+  await refresh.refresh(true);
+  assert.equal(attempts, 2);
+  assert.deepEqual(policies, ["ifStale", "force"]);
+  assert.equal(refresh.refreshFailed, false);
 });

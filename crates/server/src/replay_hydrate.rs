@@ -18,7 +18,7 @@ use devo_protocol::native::turn::{Turn, TurnStatus as NativeTurnStatus};
 use crate::turn::{RuntimeTurn, RuntimeTurnExtras};
 
 /// Session snapshot accumulated during Native-first resume.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReplayedSession {
     pub(crate) native: Session,
     pub(crate) extras: SessionPersistenceExtras,
@@ -75,6 +75,68 @@ impl ReplayedSession {
         match &self.native.parent {
             Some(devo_protocol::native::session::SessionParent::Agent { role, .. }) => role.clone(),
             None => None,
+        }
+    }
+}
+
+/// Turn snapshot accumulated during Native-first resume (and kept live for
+/// fork/rollback cuts).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReplayedTurn {
+    pub(crate) native: Turn,
+    pub(crate) extras: TurnPersistenceExtras,
+}
+
+impl ReplayedTurn {
+    pub(crate) fn from_native(native: Turn, extras: Option<TurnPersistenceExtras>) -> Self {
+        Self {
+            native,
+            extras: extras.unwrap_or(TurnPersistenceExtras {
+                session_context: None,
+                turn_context: None,
+                request_thinking: None,
+                input_token_estimate: None,
+                latest_query_usage: None,
+                context_occupancy: None,
+                stop_reason: None,
+                failure_reason: None,
+            }),
+        }
+    }
+
+    pub(crate) fn legacy_turn_id(&self) -> devo_core::TurnId {
+        self.native
+            .id
+            .as_str()
+            .parse()
+            .expect("replay Native turn ids originate as legacy UUIDs")
+    }
+
+    pub(crate) fn legacy_status(&self) -> devo_core::TurnStatus {
+        match self.native.status {
+            NativeTurnStatus::InProgress => devo_core::TurnStatus::Running,
+            NativeTurnStatus::WaitingApproval => devo_core::TurnStatus::WaitingApproval,
+            NativeTurnStatus::Completed => devo_core::TurnStatus::Completed,
+            NativeTurnStatus::Interrupted => devo_core::TurnStatus::Interrupted,
+            NativeTurnStatus::Failed => devo_core::TurnStatus::Failed,
+        }
+    }
+
+    pub(crate) fn into_runtime_turn(self) -> RuntimeTurn {
+        RuntimeTurn::from_native(self.native, &self.extras)
+    }
+}
+
+impl RuntimeTurn {
+    /// Builds a runtime turn from a Native v2 turn line (plus persistence extras).
+    pub(crate) fn from_native(native: Turn, extras: &TurnPersistenceExtras) -> Self {
+        Self {
+            native,
+            extras: RuntimeTurnExtras {
+                request_thinking: extras.request_thinking.clone(),
+                stop_reason: extras.stop_reason.clone(),
+                failure_reason: extras.failure_reason,
+            },
         }
     }
 }
@@ -180,67 +242,5 @@ mod tests {
 
         assert_eq!(replayed.agent_path, None);
         assert_eq!(replayed.agent_nickname.as_deref(), Some("reviewer"));
-    }
-}
-
-/// Turn snapshot accumulated during Native-first resume (and kept live for
-/// fork/rollback cuts).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ReplayedTurn {
-    pub(crate) native: Turn,
-    pub(crate) extras: TurnPersistenceExtras,
-}
-
-impl ReplayedTurn {
-    pub(crate) fn from_native(native: Turn, extras: Option<TurnPersistenceExtras>) -> Self {
-        Self {
-            native,
-            extras: extras.unwrap_or(TurnPersistenceExtras {
-                session_context: None,
-                turn_context: None,
-                request_thinking: None,
-                input_token_estimate: None,
-                latest_query_usage: None,
-                context_occupancy: None,
-                stop_reason: None,
-                failure_reason: None,
-            }),
-        }
-    }
-
-    pub(crate) fn legacy_turn_id(&self) -> devo_core::TurnId {
-        self.native
-            .id
-            .as_str()
-            .parse()
-            .expect("replay Native turn ids originate as legacy UUIDs")
-    }
-
-    pub(crate) fn legacy_status(&self) -> devo_core::TurnStatus {
-        match self.native.status {
-            NativeTurnStatus::InProgress => devo_core::TurnStatus::Running,
-            NativeTurnStatus::WaitingApproval => devo_core::TurnStatus::WaitingApproval,
-            NativeTurnStatus::Completed => devo_core::TurnStatus::Completed,
-            NativeTurnStatus::Interrupted => devo_core::TurnStatus::Interrupted,
-            NativeTurnStatus::Failed => devo_core::TurnStatus::Failed,
-        }
-    }
-
-    pub(crate) fn into_runtime_turn(self) -> RuntimeTurn {
-        RuntimeTurn::from_native(self.native, &self.extras)
-    }
-}
-
-impl RuntimeTurn {
-    /// Builds a runtime turn from a Native v2 turn line (plus persistence extras).
-    pub(crate) fn from_native(native: Turn, extras: &TurnPersistenceExtras) -> Self {
-        Self {
-            native,
-            extras: RuntimeTurnExtras {
-                request_thinking: extras.request_thinking.clone(),
-                stop_reason: extras.stop_reason.clone(),
-                failure_reason: extras.failure_reason,
-            },
-        }
     }
 }

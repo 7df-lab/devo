@@ -5,7 +5,9 @@
  * toolCall + toolResult pairs so InteractiveMode rebuilds tool rows on resume.
  */
 
-import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE, NATIVE_SHELL_COMPLETION_CUSTOM_TYPE } from "@earendil-works/pi-coding-agent/messages";
+import {
+  IPYTHON_STATE_RESTORED_CUSTOM_TYPE, NATIVE_REFINEMENT_CUSTOM_TYPE, NATIVE_SHELL_COMPLETION_CUSTOM_TYPE, type NativeHostCellDisplay,
+} from "@earendil-works/pi-coding-agent/messages";
 import { childCompletionStatus } from "./agent-display.js";
 import { backgroundShellDisplay, cleanHostDisplayText, hostMessageLabel, hostMessageSender } from "./host-message-display.js";
 import { shapeHostedToolResult, toolResultName } from "./tool-results.js";
@@ -189,17 +191,20 @@ export function nativeItemToAgentMessages(envelope: unknown): AgentMessageLike[]
       const origin = item.origin as Record<string, unknown>;
       if (childCompletionStatus(origin)) return [];
       const shell = content.length === 1 ? backgroundShellDisplay(origin, String(content[0]!.text)) : undefined;
+      if (shell) {
+        const { output, ...hostCell } = shell;
+        return [{
+          role: "custom", customType: NATIVE_SHELL_COMPLETION_CUSTOM_TYPE, content: output,
+          display: true, details: { origin, hostCell }, timestamp: ts,
+        }];
+      }
       const sender = hostMessageSender(origin);
+      const body = content.map(part => ({ type: "text" as const, text: cleanHostDisplayText(String(part.text)) }));
+      const hostCell: NativeHostCellDisplay | undefined = origin.source === "agent" ? { kind: "agent", sender } : undefined;
       return [{
-        role: "custom",
-        customType: shell ? NATIVE_SHELL_COMPLETION_CUSTOM_TYPE : hostMessageLabel(origin),
-        content: shell ? (shell.output ? `${shell.summary}\n${shell.output}` : shell.summary) : [
-          ...(sender ? [{ type: "text", text: `From: ${sender}` }] : []),
-          ...content.map(part => ({ type: "text", text: cleanHostDisplayText(String(part.text)) })),
-        ],
-        display: true,
-        details: { origin: item.origin },
-        timestamp: ts,
+        role: "custom", customType: hostMessageLabel(origin),
+        content: !hostCell && sender ? [{ type: "text", text: `From: ${sender}` }, ...body] : body,
+        display: true, details: hostCell ? { origin, hostCell } : { origin }, timestamp: ts,
       }];
     }
     return [{ role: "user", content, timestamp: ts }];
@@ -343,16 +348,18 @@ export function nativeItemToAgentMessages(envelope: unknown): AgentMessageLike[]
   // no-op results and failures visible without touching the active stream.
   if (type === "refinement" || (type === "warning" && item.code === "refinement_not_applied")) {
     const failed = type === "warning";
-    const changes = Array.isArray(item.changes) ? item.changes.map(String) : [];
-    const summary = failed
-      ? String(item.message ?? "Refinement failed; no edits were applied.")
-      : `Refinement complete${changes.length ? ` (${changes.length} changes)` : ": no changes needed"}. ${String(item.summary ?? "")}`;
+    const hostCell: NativeHostCellDisplay = {
+      kind: "refine",
+      outcome: failed ? "not-applied" : "applied",
+      changes: Array.isArray(item.changes) ? item.changes.filter((change): change is string => typeof change === "string") : [],
+      refinementId: typeof item.refinementId === "string" ? item.refinementId : undefined,
+    };
     return [{
       role: "custom",
-      customType: "Refinement",
-      content: summary,
+      customType: NATIVE_REFINEMENT_CUSTOM_TYPE,
+      content: failed ? String(item.message ?? "Refinement failed; no edits were applied.") : String(item.summary ?? ""),
       display: true,
-      details: { refinementId: item.refinementId, changes, failed },
+      details: { hostCell },
       timestamp: ts,
     }];
   }

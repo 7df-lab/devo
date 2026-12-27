@@ -28,7 +28,8 @@ devo --model deepseek-v4-pro --log-level debug
 | `devo onboard` | 启动 onboarding 并配置 model provider。 |
 | `devo resume <session-id>` | 按 id 恢复保存的 interactive session。 |
 | `devo prompt [--format <format>] <input>` | 发送一个 prompt 并打印 response。 |
-| `devo doctor` | 诊断 configuration、provider connectivity 和 system health。 |
+| `devo mcp` | Manage MCP servers. |
+| `devo skill` | Manage local skill packages. |
 | `devo upgrade` | 将 Devo 升级到最新发布版本。 |
 
 还有一个 runtime 使用的隐藏 `server` command。它不是用户可见 CLI contract 的一部分。
@@ -93,15 +94,18 @@ devo prompt --format jsonl "Inspect project structure."
 devo --model deepseek-v4-flash prompt "Summarize this file tree."
 ```
 
-## `devo doctor`
+## MCP servers and skills
 
-运行本地诊断：
+Use `--scope project` in the project directory or `--scope global` (the default)
+for the current user. Each command operates on one scope. Both support `add`,
+`list`, `enable`, `disable` and `remove`.
 
 ```bash
-devo doctor
+devo mcp add --scope project docs --transport http http://localhost:8080/mcp
+devo mcp list --scope project
+devo skill add ./review
+devo skill list
 ```
-
-编辑配置文件、credentials 或 provider endpoints 后运行它。
 
 ## `devo upgrade`
 

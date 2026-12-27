@@ -28,6 +28,7 @@ pub fn notification_native_session_id(notification: &ServerNotification) -> Opti
         | ServerNotification::WorkspaceRestoreStarted { session_id, .. }
         | ServerNotification::WorkspaceRestoreCompleted { session_id, .. }
         | ServerNotification::QueueUpdated { session_id, .. }
+        | ServerNotification::QueueSessionCommandStarted { session_id, .. }
         | ServerNotification::GoalStatusChanged { session_id, .. }
         | ServerNotification::GoalCleared { session_id, .. }
         | ServerNotification::ModelQueryFailed { session_id, .. }

@@ -199,7 +199,7 @@ impl ServerRuntime {
                 .await
             && let Some(summary) = sender.summary().await
         {
-            origin.sender_name = summary.agent_nickname.or(summary.native.title);
+            origin.sender_name = summary.agent_message_label();
         }
         let input_text = text;
         let mut metadata = queued_metadata
@@ -277,16 +277,7 @@ impl ServerRuntime {
                     .is_some_and(|turn| turn.native.sequence >= max_turns)
         });
 
-        let interrupted_owner = self.background_input_suspended(session_id)
-            || self
-                .active_turns
-                .cancel_token(session_id)
-                .await
-                .is_some_and(|token| token.is_cancelled())
-            || (reservation.active_turn.is_none()
-                && reservation.latest_turn.as_ref().is_some_and(|turn| {
-                    turn.native.status == devo_protocol::native::turn::TurnStatus::Interrupted
-                }));
+        let interrupted_owner = self.background_input_suspended(session_id);
         let mut item = devo_protocol::PendingInputItem::new(
             devo_protocol::PendingInputKind::UserText { text: input_text },
             queued_metadata,
@@ -294,24 +285,6 @@ impl ServerRuntime {
         );
         item.id = queue_item_id;
         item.set_delivery(origin.delivery);
-        if turn_limit_reached || interrupted_owner {
-            // Preserve a completed producer's result without starting another
-            // model turn or keeping its background ticket pending forever.
-            crate::runtime::handlers::queue_steer::hold_for_review(&mut item);
-            item.metadata
-                .get_or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
-                .expect("inbox metadata is an object")
-                .insert(
-                    if turn_limit_reached {
-                        "maxTurnsReached"
-                    } else {
-                        "ownerInterrupted"
-                    }
-                    .into(),
-                    serde_json::json!(true),
-                );
-        }
         let admitted = self
             .persist_inbox_item(
                 session_id,

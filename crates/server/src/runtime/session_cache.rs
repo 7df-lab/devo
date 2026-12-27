@@ -164,9 +164,11 @@ impl ServerRuntime {
         if self.rollout_store.journal_is_closed(&rollout_path) {
             return Err(LoadSessionError::SessionNotFound);
         }
-        if let Err(devo_core::HistoryReadError::SessionDeleted { .. }) =
-            devo_core::read_rollout_session_meta_for_session(&rollout_path, &session_id)
-        {
+        let (_, deleted) = self
+            .rollout_store
+            .journal_session_membership(&rollout_path, &session_id)
+            .map_err(|error| LoadSessionError::RestoreFailed(error.to_string()))?;
+        if deleted {
             return Err(LoadSessionError::SessionNotFound);
         }
 

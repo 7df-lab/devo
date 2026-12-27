@@ -53,8 +53,11 @@ test("named incoming sender keeps stable identity in live, replay and queue labe
   const origin = { source: "agent", delivery: "followUp", eventId: "result", sender: "ses_opaque", senderName: "reviewer" };
   const envelope = { ...childInput, sessionId: "root", item: { ...childInput.item, origin } };
   const [message] = nativeItemsToAgentMessages([envelope]);
-  assert.deepEqual(message, { role: "custom", customType: "Agent message", display: true, details: { origin },
-    content: [{ type: "text", text: "From: reviewer" }, { type: "text", text: "Inspect the code" }], timestamp: Date.parse(timestamp) });
+  assert.deepEqual(message, {
+    role: "custom", customType: "Agent message", display: true,
+    details: { origin, hostCell: { kind: "agent", sender: "reviewer" } },
+    content: [{ type: "text", text: "Inspect the code" }], timestamp: Date.parse(timestamp),
+  });
   assert.deepEqual(nativeNotificationToPiEvents("item/started", { item: envelope }, createStreamState()), [
     { type: "message_start", message }, { type: "message_end", message },
   ]);

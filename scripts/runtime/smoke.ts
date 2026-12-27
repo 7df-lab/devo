@@ -18,6 +18,8 @@ export function smokeBundle(bundle: string): void {
   const pythonRelative = platform === "win32" ? "runtime/python/python.exe" : "runtime/python/bin/python3";
   const nodeRelative = platform === "win32" ? "runtime/node/node.exe" : "runtime/node/bin/node";
   const runtimePath = (root: string, kind: string, relative: string) => {
+    const external = join(root, `runtime/${kind}.external`);
+    if (existsSync(external)) return readFileSync(external, "utf8").replace(/[\r\n]+$/, "");
     const reference = join(root, `runtime/${kind}.path`);
     return existsSync(reference) ? join(readFileSync(reference, "utf8").replace(/[\r\n]+$/, ""), platform === "win32" ? `${kind}.exe` : kind === "node" ? "bin/node" : "bin/python3") : join(root, relative);
   };
@@ -26,6 +28,11 @@ export function smokeBundle(bundle: string): void {
   }
   for (const name of ["tui/src/index.js", "runtime/python-site/rlm/repl.py", "runtime/python-site/sitecustomize.py", "runtime/python-site/dill/__init__.py"]) {
     if (!existsSync(join(bundle, name))) throw new Error(`Incomplete bundle: ${name}`);
+  }
+  if (manifest.packageSupport === true) {
+    for (const name of ["runtime/npm/bin/npm-cli.js", "runtime/node-global-bootstrap.mjs", "runtime/node-global-loader.mjs", "runtime/merge-packages.mjs", "runtime/packages.json", "runtime/packages-runtime.json"]) {
+      if (!existsSync(join(bundle, name))) throw new Error(`Incomplete package runtime: ${name}`);
+    }
   }
   if (platform !== process.platform || arch !== process.arch) {
     console.log(`Cross-target bundle structure verified: ${manifest.target}; execution requires a native ${platform}/${arch} machine`);

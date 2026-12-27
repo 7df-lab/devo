@@ -11,8 +11,11 @@ async function harness() {
     entries: [entry("first"), { ...entry("second", "steer"), position: 1 }] as Array<Record<string, unknown>>,
     updates: [] as Record<string, unknown>[],
     failList: false,
+    ignoreDeliveryUpdate: false,
     removalErrors: new Map<string, string>(),
     removals: [] as string[],
+    retries: [] as Record<string, unknown>[],
+    prompts: [] as string[],
   };
   conn = NativeAgentConnection.create({ writeLine: line => {
     const request = JSON.parse(line);
@@ -25,7 +28,17 @@ async function harness() {
     }
     if (request.method === "session/queue/update") {
       state.updates.push(request.params);
-      reply({});
+      const { queueItemId, delivery } = request.params;
+      if (delivery && !state.ignoreDeliveryUpdate) {
+        state.entries = state.entries.map(item => item.queueItemId === queueItemId ? { ...item, delivery } : item);
+      }
+      reply({ entry: state.entries.find(item => item.queueItemId === queueItemId) });
+      return;
+    }
+    if (["session/queue/push", "turn/start", "turn/steer"].includes(request.method)) state.prompts.push(request.method);
+    if (request.method === "session/queue/retry") {
+      state.retries.push(request.params);
+      reject("Unsupported");
       return;
     }
     if (request.method === "session/queue/remove") {
@@ -90,14 +103,14 @@ test("alreadyAccepted receipts refresh the queue without adding another message"
   } finally { await conn.dispose(); }
 });
 
-test("recovery-held steer identifies itself and blocks later input", () => {
+test("legacy uncertainty leaves an entry read-only and preserves the FIFO barrier", () => {
   assert.deepEqual(nativeNotificationToPiEvents("queue/updated", { queue: [
     { ...entry("held", "steer"), recoveryRequired: true },
     { ...entry("next", "steer"), position: 1 },
   ] }, createStreamState()), [{
     type: "session_action_update", actions: {
       queuedCount: 2, steering: ["held", "next"], followUps: [], ordered: [
-        { id: "held", text: "held", delivery: "steer", blocked: false, recoveryRequired: true },
+        { id: "held", text: "held", delivery: "steer", blocked: false, waitingReadOnly: true, editable: false },
         { id: "next", text: "next", delivery: "steer", blocked: true },
       ],
     },
@@ -135,6 +148,47 @@ test("image-and-text payload cannot be silently replaced by a text-only queue ed
   } finally { await conn.dispose(); }
 });
 
+test("delivery switches update only the selected ID and preserve FIFO order and attachments", async () => {
+  const { conn, state } = await harness();
+  try {
+    const image = { ...entry("image"), position: 1, input: [
+      { type: "text", text: "image" }, { type: "localImage", path: "fixture.png" },
+    ] };
+    state.entries = [entry("head"), image, { ...entry("tail", "steer"), position: 2 }];
+    assert.equal(await conn.mutateQueuedMessage("followUp", 1, "image", { type: "delivery", delivery: "steer", queueItemId: "image" }), "applied");
+    assert.deepEqual((await conn.getQueue()).ordered, [
+      { id: "head", text: "head", delivery: "followUp", blocked: false },
+      { id: "image", text: "image", delivery: "steer", blocked: true, editable: false, deliveryEditable: true },
+      { id: "tail", text: "tail", delivery: "steer", blocked: true },
+    ]);
+    assert.deepEqual(state.entries, [entry("head"), { ...image, delivery: "steer" }, { ...entry("tail", "steer"), position: 2 }]);
+    assert.equal(await conn.mutateQueuedMessage("steering", 0, "image", { type: "delivery", delivery: "followUp", queueItemId: "image" }), "applied");
+    assert.deepEqual(state.entries, [entry("head"), image, { ...entry("tail", "steer"), position: 2 }]);
+    assert.deepEqual(state.updates, [
+      { sessionId: "root", queueItemId: "image", delivery: "steer" },
+      { sessionId: "root", queueItemId: "image", delivery: "followUp" },
+    ]);
+    assert.deepEqual(state.prompts, []);
+  } finally { await conn.dispose(); }
+});
+
+test("delivery switches reject stale, legacy read-only, host, and unconfirmed updates", async () => {
+  const { conn, state } = await harness();
+  try {
+    state.entries = [entry("first"), { ...entry("held"), recoveryRequired: true, position: 1 },
+      { ...entry("host"), origin: { source: "agent", sender: "peer" }, position: 2 },
+      { ...entry("command"), deliveryLocked: true, position: 3 }];
+    for (const [id, text, index] of [["gone", "first", 0], ["held", "held", 1], ["host", "peer: host", 2], ["command", "command", 3]] as const) {
+      assert.equal(await conn.mutateQueuedMessage("followUp", index, text, { type: "delivery", delivery: "steer", queueItemId: id }), "rejected");
+    }
+    assert.deepEqual(state.updates, []);
+    state.ignoreDeliveryUpdate = true;
+    assert.equal(await conn.mutateQueuedMessage("followUp", 0, "first", { type: "delivery", delivery: "steer", queueItemId: "first" }), "unsupported");
+    assert.equal((await conn.getQueue()).ordered?.[0].delivery, "followUp");
+    assert.deepEqual(state.prompts, []);
+  } finally { await conn.dispose(); }
+});
+
 test("server revisions prevent late live events from resurrecting consumed input", async () => {
   const { conn } = await harness();
   try {
@@ -147,7 +201,7 @@ test("server revisions prevent late live events from resurrecting consumed input
   } finally { await conn.dispose(); }
 });
 
-test("held queue rows explain review and the explicit recovery route", async () => {
+test("legacy waiting entries show no review actions in the queue preview", async () => {
   const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
   const { Container } = await import("../lib/tui/src/tui.js");
   const { initTheme } = await import("@earendil-works/pi-coding-agent/theme");
@@ -155,7 +209,7 @@ test("held queue rows explain review and the explicit recovery route", async () 
   const mode = Object.create(InteractiveMode.prototype) as any;
   mode.connectionState = { sessionActions: {
     steering: ["held"], followUps: [], ordered: [
-      { id: "held-id", text: "held", delivery: "steer", blocked: false, recoveryRequired: true },
+      { id: "held-id", text: "held", delivery: "steer", blocked: false, waitingReadOnly: true, editable: false },
     ],
   } };
   mode.pendingMessagesContainer = new Container();
@@ -166,10 +220,251 @@ test("held queue rows explain review and the explicit recovery route", async () 
   mode.isRecognizedSlashCommand = () => false;
   mode.updatePendingMessagesDisplay();
   const output = mode.queuedMessagesContainer.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
-  assert.match(output, /Held · review required/);
-  assert.match(output, /Held input held-id requires review/);
-  assert.match(output, /session\/queue\/retry/);
-  assert.match(output, /is explicit and remains subject to turn limits/);
+  assert.match(output, /1\. steer · waiting: held/);
+  assert.match(output, /Alt\+Up to browse/);
+  assert.doesNotMatch(output, /paused|retry|review/i);
+});
+
+test("legacy read-only input is not retried, resent, or removed by any queue interaction", async () => {
+  const { conn, state } = await harness();
+  try {
+    state.entries = [
+      { ...entry("held", "steer"), recoveryRequired: true },
+      { ...entry("ordinary"), position: 1 },
+    ];
+    assert.equal(await conn.mutateQueuedMessage("steering", 0, "held", { type: "delete", queueItemId: "held" }), "rejected");
+    assert.equal(await conn.mutateQueuedMessage("steering", 0, "held", { type: "replace", queueItemId: "held", lane: "steering", text: "edit" }), "rejected");
+    assert.deepEqual(await conn.clearQueue(), {
+      steering: ["held"], followUp: [], ordered: [
+        { id: "held", text: "held", delivery: "steer", blocked: false, waitingReadOnly: true, editable: false },
+      ],
+    });
+    assert.deepEqual({ removals: state.removals, updates: state.updates, retries: state.retries, prompts: state.prompts }, {
+      removals: ["ordinary"], updates: [], retries: [], prompts: [],
+    });
+  } finally { await conn.dispose(); }
+});
+
+test("composer keeps legacy input read-only and switches ordinary delivery without submitting", async () => {
+  const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
+  const { CustomEditor } = await import("../lib/coding-agent/src/modes/interactive/components/custom-editor.js");
+  const { QueueSelection } = await import("../lib/coding-agent/src/modes/interactive/queue-selection.js");
+  const { KeybindingsManager } = await import("../lib/coding-agent/src/core/keybindings.js");
+  const { Container, setKeybindings } = await import("@earendil-works/pi-tui");
+  const { initTheme, getEditorTheme } = await import("@earendil-works/pi-coding-agent/theme");
+  const { stripAnsi } = await import("../lib/tui/src/utils.js");
+  initTheme("dark", true);
+  const mode = Object.create(InteractiveMode.prototype) as any;
+  const statuses: string[] = [];
+  const held = { id: "held", text: "  possibly already ran  ", delivery: "followUp", blocked: false, waitingReadOnly: true, editable: false };
+  const later = { id: "later", text: "later", delivery: "steer", blocked: true };
+  mode.connectionState = { sessionActions: { steering: ["later"], followUps: [held.text], ordered: [held, later] } };
+  mode.ui = { terminal: { rows: 25 }, hasOverlay: () => false, requestRender() {} };
+  mode.getAppKeyDisplay = (key: string) => appKeys[key] ?? (key.endsWith("Older") ? "Alt+Up" : "Alt+Down");
+  const appKeys: Record<string, string> = { "app.input.clear": "Esc", "app.message.followUp": "Option+Enter" };
+  mode.getEditorKeyDisplay = () => "Enter";
+  mode.showStatus = (status: string) => statuses.push(status);
+  mode.showError = (error: string) => assert.fail(error);
+  mode.queueSelection = new QueueSelection();
+  mode.queueMutationChain = Promise.resolve();
+  mode.ctrlCExitHintExpiresAt = 0;
+  mode.sessionEventGeneration = 1;
+  mode.editorContainer = new Container();
+  const keybindings = new KeybindingsManager();
+  setKeybindings(keybindings);
+  const editor = new CustomEditor(mode.ui, getEditorTheme(), keybindings);
+  mode.editor = mode.defaultEditor = editor;
+  mode.editorContainer.addChild(editor);
+  mode.setupEditorSubmitHandler();
+  editor.onAction("app.message.navigateOlder", () => mode.browseQueueSelection(-1));
+  editor.onAction("app.message.navigateNewer", () => mode.browseQueueSelection(1));
+  editor.onAction("app.message.followUp", () => void mode.handleFollowUp());
+  editor.onEscape = () => mode.handleEscape();
+  mode.agentConnection = {
+    abort() { assert.fail("Esc in queue browse interrupted the turn"); },
+    prompt() { assert.fail("Browsing the queue must not submit new input"); },
+    mutateQueuedMessage() { assert.fail("A legacy waiting entry must not be changed"); },
+  };
+  editor.setText("keep my draft");
+  const key = (data: string) => editor.handleInput(data);
+  key("\x1b[1;3A"); // Alt+Up starts at the newest entry.
+  assert.equal(editor.getText(), later.text);
+  key("\x1b[1;3A");
+  assert.equal(editor.getText(), held.text);
+  assert.equal(stripAnsi(mode.getQueueSelectionHeader()), "Queue: follow 1 · waiting · read-only · Esc back");
+  key("\x1b[13;3u");
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Queued input is read-only; nothing changed");
+  key("\r");
+  assert.equal(editor.getText(), held.text);
+  editor.setText("");
+  key("\r");
+  assert.deepEqual(mode.editorContainer.children, [editor]);
+  key("\x1b"); // Leaving queue browse restores the draft, not interrupting the turn.
+  assert.equal(editor.getText(), "keep my draft");
+  assert.equal(mode.getQueueSelectionHeader(), undefined);
+  assert.deepEqual(statuses, []);
+  mode.connectionState.sessionActions = { steering: ["later"], followUps: [], ordered: [later] };
+
+  const mutations: unknown[][] = [];
+  let finishSwitch: ((status: "applied" | "rejected") => void) | undefined;
+  mode.agentConnection.prompt = () => assert.fail("A queue switch must not submit new input");
+  mode.agentConnection.mutateQueuedMessage = (...args: unknown[]) => {
+    mutations.push(args);
+    return (args[3] as { type: string }).type === "delivery"
+      ? new Promise(resolve => { finishSwitch = resolve; }) : Promise.resolve("applied");
+  };
+  mode.updatePendingMessagesDisplay = () => {};
+  mode.pastedImages = new Map();
+  mode.inputSubmissionGeneration = 0;
+  editor.getHeaderLine = () => mode.getQueueSelectionHeader();
+  editor.setPlaceholder("New-message placeholder");
+  key("\x1b[1;3A");
+  assert.match(stripAnsi(editor.render(88).join("\n")), /Queue: steer 1 · Option\+Enter to follow · Enter saves · Esc back/);
+  editor.setText("unsaved queued edit");
+  const originalText = later.text;
+  for (const [lane, delivery, label, nextLabel] of [
+    ["steering", "followUp", "follow", "steer"], ["followUp", "steer", "steer", "follow"],
+  ] as const) {
+    key("\x1b[13;3u");
+    assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), `Switching to ${label}…`);
+    key("\x1b[13;3u"); // A quick repeated key does not send a second update.
+    key("\r"); // Enter during the switch must not clear or submit the edit.
+    await Promise.resolve();
+    assert.ok(finishSwitch);
+    assert.deepEqual(mutations.splice(0), [[lane, 0, originalText, { type: "delivery", delivery, queueItemId: later.id }]]);
+    mode.connectionState.sessionActions = {
+      steering: delivery === "steer" ? [originalText] : [], followUps: delivery === "followUp" ? [originalText] : [],
+      ordered: [{ ...later, delivery }],
+    };
+    mode.refreshQueueSelectionFromState(); // Queue events can beat the RPC reply.
+    finishSwitch("applied");
+    finishSwitch = undefined;
+    await mode.queueMutationChain;
+    assert.match(stripAnsi(editor.render(88).join("\n")), new RegExp(`Queue: ${label} 1 · Option\\+Enter to ${nextLabel}`));
+    assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), `Delivery switched to ${label}`);
+    assert.equal(editor.getText(), "unsaved queued edit");
+  }
+  key("\x1b[13;3u");
+  await Promise.resolve();
+  assert.ok(finishSwitch);
+  assert.deepEqual(mutations.splice(0), [["steering", 0, originalText, { type: "delivery", delivery: "followUp", queueItemId: later.id }]]);
+  finishSwitch("rejected");
+  await mode.queueMutationChain;
+  assert.match(mode.getQueueSelectionHeader(), /Queue: steer 1/);
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Could not switch queued delivery");
+  assert.equal(editor.getText(), "unsaved queued edit");
+
+  key("\x1b");
+  assert.equal(editor.getText(), "keep my draft");
+  const host = { ...later, id: "host", text: "peer: notification", editable: false };
+  mode.connectionState.sessionActions = { steering: [host.text], followUps: [], ordered: [host] };
+  key("\x1b[1;3A");
+  assert.doesNotMatch(mode.getQueueSelectionHeader(), /Option\+Enter/);
+  key("\x1b[13;3u");
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Delivery mode cannot be changed for this queued input");
+  assert.deepEqual(mutations, []);
+  key("\x1b");
+  mode.connectionState.sessionActions = { steering: [later.text], followUps: [], ordered: [later] };
+  key("\x1b[1;3A");
+  key("\r");
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Queued input unchanged");
+  assert.equal(editor.getText(), "keep my draft");
+  assert.deepEqual(mutations, []);
+
+  key("\x1b[1;3A");
+  editor.setText("");
+  assert.doesNotMatch(stripAnsi(editor.render(60).join("\n")), /New-message placeholder/);
+  editor.setText("edited");
+  key("\r");
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Saving queued edit…");
+  await mode.queueMutationChain;
+  assert.deepEqual(mutations, [["steering", 0, "later", { type: "replace", text: "edited", images: [], lane: "steering", queueItemId: "later" }]]);
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Queued edit saved");
+  assert.equal(editor.getText(), "keep my draft");
+
+  mutations.length = 0;
+  key("\x1b[1;3A");
+  editor.setText("");
+  key("\r");
+  await mode.queueMutationChain;
+  assert.deepEqual(mutations, [["steering", 0, "later", { type: "delete", queueItemId: "later" }]]);
+  assert.equal(mode.getTrayOverrideLabel({ includeQueueFeedback: true }), "Queued input removed");
+  assert.equal(editor.getText(), "keep my draft");
+});
+
+test("queue input never becomes a new submission when it leaves the queue in the editor", async () => {
+  const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
+  const { CustomEditor } = await import("../lib/coding-agent/src/modes/interactive/components/custom-editor.js");
+  const { QueueSelection } = await import("../lib/coding-agent/src/modes/interactive/queue-selection.js");
+  const { KeybindingsManager } = await import("../lib/coding-agent/src/core/keybindings.js");
+  const { setKeybindings } = await import("@earendil-works/pi-tui");
+  const { initTheme, getEditorTheme } = await import("@earendil-works/pi-coding-agent/theme");
+  initTheme("dark", true);
+  const keybindings = new KeybindingsManager();
+  setKeybindings(keybindings);
+  const mode = Object.create(InteractiveMode.prototype) as any;
+  mode.ui = { terminal: { rows: 25 }, requestRender() {} };
+  mode.queueSelection = new QueueSelection();
+  mode.ctrlCExitHintExpiresAt = 0;
+  mode.getAppKeyDisplay = () => "Esc";
+  mode.getEditorKeyDisplay = () => "Enter";
+  mode.clearShortcutGuide = () => {};
+  mode.clearSideQuestion = () => {};
+  mode.flushPendingBashComponents = () => {};
+  mode.getCurrentModel = () => undefined;
+  mode.updatePendingMessagesDisplay = () => {};
+  mode.pastedImages = new Map();
+  mode.promptStashState = {};
+  mode.pendingPromptStashReleases = [];
+  mode.inputSubmissionsPending = 0;
+  mode.inputSubmissionGeneration = 0;
+  const submissions: [string, string][] = [];
+  mode.agentConnection = {
+    async prompt(text: string, options: { streamingBehavior: string }) { submissions.push([text, options.streamingBehavior]); },
+    mutateQueuedMessage() { assert.fail("The successor must not be mutated"); },
+    abort() { assert.fail("Leaving queue browse must not interrupt the turn"); },
+  };
+  const editor = new CustomEditor(mode.ui, getEditorTheme(), keybindings);
+  mode.editor = mode.defaultEditor = editor;
+  mode.setupEditorSubmitHandler();
+  editor.onAction("app.message.navigateOlder", () => mode.browseQueueSelection(-1));
+  editor.onAction("app.message.followUp", () => void mode.handleFollowUp());
+  editor.onEscape = () => mode.handleEscape();
+  const setQueue = (id: string, text: string) => {
+    mode.connectionState = { sessionActions: { steering: [text], followUps: [], ordered: [{ id, text, delivery: "steer", blocked: false }] } };
+    mode.refreshQueueSelectionFromState();
+  };
+
+  // Enter while the original item is still queued does not submit it again.
+  setQueue("original", "unchanged");
+  editor.handleInput("\x1b[1;3A");
+  editor.handleInput("\r");
+  editor.handleInput("\x1b[13;3u");
+  assert.deepEqual(submissions, []);
+
+  for (const { queued, displayed, edit, keys } of [
+    { queued: "a\tb\r\nc", displayed: "a    b\nc", keys: ["\r", "\x1b[13;3u"] },
+    { queued: "already queued", displayed: "already queued", edit: "edited while waiting", keys: ["\x1b[13;3u", "\r"] },
+    { queued: "already queued", displayed: "already queued", keys: ["\r", "\x1b[13;3u"] },
+  ]) {
+    editor.setText("unsent draft");
+    setQueue("original", queued);
+    editor.handleInput("\x1b[1;3A");
+    assert.equal(editor.getText(), displayed);
+    if (edit) editor.setText(edit);
+    setQueue("successor", queued); // Same text, different queue ID.
+    for (const key of keys) editor.handleInput(key);
+    await Promise.resolve();
+    assert.deepEqual(submissions, []);
+    assert.equal(editor.getText(), edit ?? displayed);
+    assert.match(mode.getQueueSelectionHeader(), /Queue changed · Esc back/);
+    editor.handleInput("\x1b");
+    assert.equal(mode.getQueueSelectionHeader(), undefined);
+    assert.equal(editor.getText(), "unsent draft");
+  }
+  editor.handleInput("\x1b[13;3u");
+  await Promise.resolve();
+  assert.deepEqual(submissions, [["unsent draft", "followUp"]]);
 });
 
 test("queue previews summarize bursts and adapt to resize without changing the queue", async () => {
@@ -179,20 +474,19 @@ test("queue previews summarize bursts and adapt to resize without changing the q
   let rows = 18;
   const entries = Array.from({ length: 8 }, (_, index) => ({
     id: `queue-${index}`, text: `output-${index}`, delivery: "steer" as const, blocked: false,
-    editable: false, recoveryRequired: index === 7,
+    editable: false,
   }));
   const preview = new QueuedMessagesPreview(entries, {
     numbered: true, browseKey: "Alt+Up", getRows: () => rows, isRecognizedSlashCommand: () => false,
   });
   const render = (width: number) => preview.render(width).map(line => line.replace(/\x1b\[[0-9;]*m/g, "").trim());
   assert.deepEqual(render(62), [
-    "1. Steering: output-0", "2. Steering: output-1", "Held input · review before retry",
-    "╰─ +6 more · Alt+Up to browse",
+    "1. steer: output-0", "2. steer: output-1", "╰─ +6 more · Alt+Up to browse",
   ]);
   rows = 9;
-  assert.deepEqual(render(52), ["╰─ 8 queued (1 held) · Alt+Up to browse"]);
+  assert.deepEqual(render(52), ["╰─ 8 queued · Alt+Up to browse"]);
   rows = 30;
-  assert.match(render(120).join("\n"), /4\. Steering: output-3[\s\S]*\+4 more/);
+  assert.match(render(120).join("\n"), /4\. steer: output-3[\s\S]*\+4 more/);
   assert.deepEqual(entries.map(item => item.id), Array.from({ length: 8 }, (_, index) => `queue-${index}`));
 });
 
@@ -209,6 +503,7 @@ test("a 9–10 row fullscreen dock keeps the queue above the composer", async ()
   let fullscreen = true;
   mode.ui = { terminal: { rows: 9 }, isFullscreen: () => fullscreen, requestRender() {} };
   mode.getAppKeyDisplay = (key: string) => key.endsWith("Older") ? "Alt+Up" : "Alt+Down";
+  mode.getEditorKeyDisplay = () => "Enter";
   mode.isRecognizedSlashCommand = () => false;
   mode.pendingMessagesContainer = new Container();
   mode.pendingBashComponents = [];
@@ -250,7 +545,7 @@ test("a 9–10 row fullscreen dock keeps the queue above the composer", async ()
       const summary = lines.findIndex(line => line.includes("8 queued · Alt+Up to browse"));
       const cursor = lines.findIndex(line => line.includes(CURSOR_MARKER));
       assert.ok(summary >= 3 && cursor > summary, `queue and cursor at ${rows} rows`);
-      assert.match(stripAnsi(lines.at(-1)!), /Subagents 0 · Scheduled 0 · Shells 0/);
+      assert.match(stripAnsi(lines.at(-1)!), /subagents 0 · scheduled 0 · shells 0/);
       assert.equal(editor.getText(), draft);
     }
     mode.queueSelection.selected = { id: "queue-7", lane: "steering", index: 7 };

@@ -46,7 +46,7 @@ model record。
     "deepseek": {
       "name": "DeepSeek Anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "anthropic_messages",
       "web_search": {"mode": "provider"},
       "web_fetch": {"mode": "provider"},
@@ -69,12 +69,9 @@ model record。
 
 ```json
 {
-  "version": 1,
-  "credentials": {
-    "deepseek_api_key": {
-      "kind": "api_key",
-      "value": "sk-your-deepseek-api-key"
-    }
+  "deepseek": {
+    "type": "api_key",
+    "key": "sk-your-deepseek-api-key"
   }
 }
 ```
@@ -93,7 +90,7 @@ Provider map key（`deepseek`）和嵌套 model map key 组成稳定的 `provide
     "deepseek-openai": {
       "name": "DeepSeek OpenAI Compatible",
       "base_url": "https://api.deepseek.com",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "openai_chat_completions",
       "models": {
         "deepseek-v4-flash": {"name": "DeepSeek V4 Flash"}
@@ -108,7 +105,6 @@ Provider map key（`deepseek`）和嵌套 model map key 组成稳定的 `provide
 运行：
 
 ```bash
-devo doctor
 devo
 ```
 

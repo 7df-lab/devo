@@ -47,7 +47,7 @@ Use `<DEVO_HOME>/providers.json` for a user Connection, or
     "deepseek": {
       "name": "DeepSeek Anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "anthropic_messages",
       "web_search": {"mode": "provider"},
       "web_fetch": {"mode": "provider"},
@@ -70,12 +70,9 @@ Store the secret separately in `<DEVO_HOME>/auth.json`:
 
 ```json
 {
-  "version": 1,
-  "credentials": {
-    "deepseek_api_key": {
-      "kind": "api_key",
-      "value": "sk-your-deepseek-api-key"
-    }
+  "deepseek": {
+    "type": "api_key",
+    "key": "sk-your-deepseek-api-key"
   }
 }
 ```
@@ -96,7 +93,7 @@ separate Connection overlay with:
     "deepseek-openai": {
       "name": "DeepSeek OpenAI Compatible",
       "base_url": "https://api.deepseek.com",
-      "credential": "deepseek_api_key",
+      "credential": "deepseek",
       "wire_api": "openai_chat_completions",
       "models": {
         "deepseek-v4-flash": {"name": "DeepSeek V4 Flash"}
@@ -111,7 +108,6 @@ separate Connection overlay with:
 Run:
 
 ```bash
-devo doctor
 devo
 ```
 

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { NativeAgentConnection } from "./native-agent-connection.js";
 import { createNativeTrafficLogFromEnv } from "./native-traffic-log.js";
 import { applyDevoAgentDirEnv, runInteractiveHost } from "./host.js";
-import { applyCliSessionOverrides, nativeServerArgs } from "./cli-session-overrides.js";
+import { nativeServerArgs, openCliSession } from "./cli-session-overrides.js";
 import { WorkspaceTrust, promptWorkspaceTrust } from "./workspace-trust.js";
 import { DEVO_TUI_VERSION } from "./devo-brand.js";
 import { configureFetchProxy } from "./fetch-proxy.js";
@@ -69,16 +69,8 @@ export async function main(): Promise<void> {
     await Promise.race([
       (async () => {
         await conn.initialize({ name: "devo-tui", version: DEVO_TUI_VERSION });
-        const resumeSessionId = String(process.env.DEVO_RESUME_SESSION_ID ?? "").trim();
-        if (resumeSessionId) {
-          const resumed = await conn.switchSession(resumeSessionId);
-          if (resumed.cancelled) throw new Error(`Failed to resume session ${resumeSessionId}`);
-        } else {
-          await conn.newSession();
-        }
+        await openCliSession(conn, process.env.DEVO_RESUME_SESSION_ID);
         trust.finishStartup();
-        // Full access is independent of trust and applies only after admission.
-        await applyCliSessionOverrides(conn, process.env.DEVO_CLI_FULL_ACCESS);
         await runInteractiveHost({ connection: conn, cwd });
       })(),
       onChildExit,

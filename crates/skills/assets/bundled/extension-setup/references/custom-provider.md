@@ -61,7 +61,9 @@ Use Python or an available file-editing tool to save a user-provided key or a ke
 }
 ```
 
-For an existing legacy file with a `credentials` object, add the entry inside that object using `{"kind":"api_key","value":"<key>"}`. Preserve other credentials. Merge the key in memory and write it only to `auth.json`. Keep secrets out of assistant replies, command arguments, provider JSON, repositories, and tool output. When checking the file, report only whether the named entry exists and contains a key. Keep the file readable only by the local user.
+Merge the entry at the top level of `auth.json` and preserve other credentials. If the existing file uses the old `credentials` wrapper, `version`, or old entry fields such as `kind` and `value`, leave it unchanged and report that it must be converted before starting Devo. Devo does not migrate old `auth.json` files automatically.
+
+Merge the key in memory and write it only to `auth.json`. Keep secrets out of assistant replies, command arguments, provider JSON, repositories, and tool output. When checking the file, report only whether the named entry exists and contains a key. Keep the file readable only by the local user.
 
 ### Set a default when requested
 

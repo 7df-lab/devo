@@ -19,7 +19,6 @@ import {
 import type { ModelRegistry } from "../../../core/model-registry.js";
 import { PRIME_INFERENCE_PROVIDER_ID } from "../../../core/prime-inference-auth.js";
 import { theme } from "../theme/theme.js";
-import { keyHint } from "./keybinding-hints.js";
 import {
 	getInlineTrailingWidth,
 	getMenuListLayout,
@@ -31,11 +30,6 @@ import {
 } from "./menu-panel.js";
 import { type ModelItem, scoreModelSearch } from "./model-search.js";
 import { shouldTreatAsBack } from "./modal-back.js";
-
-interface ScopedModelItem {
-	model: Model<any>;
-	thinkingLevel?: string;
-}
 
 export interface ModelSelectorOptions {
 	availableModels?: ReadonlyArray<Model<any>>;
@@ -49,8 +43,6 @@ export interface ModelSelectorOptions {
 	inline?: boolean;
 	thinkingLevel?: ModelThinkingLevel;
 }
-
-type ModelScope = "all" | "scoped";
 
 const PREFERRED_VISIBLE_MODELS = 10;
 const MODEL_LIST_RESERVED_ROWS = {
@@ -92,7 +84,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 	private listContainer: Container;
 	private allModels: ModelItem[] = [];
-	private scopedModelItems: ModelItem[] = [];
 	private activeModels: ModelItem[] = [];
 	private filteredModels: ModelItem[] = [];
 	private selectedIndex: number = 0;
@@ -114,10 +105,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private readonly inline: boolean;
 	private renderWidth = 80;
 	private tui: TUI;
-	private scopedModels: ReadonlyArray<ScopedModelItem>;
-	private scope: ModelScope = "all";
-	private scopeText?: Text;
-	private scopeHintText?: Text;
 	private panel: MenuPanel;
 	private headerHelpContainer: Container;
 	private warningText?: Text;
@@ -135,7 +122,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		tui: TUI,
 		currentModel: Model<any> | undefined,
 		modelRegistry: ModelRegistry,
-		scopedModels: ReadonlyArray<ScopedModelItem>,
 		onSelect: (model: Model<any>, thinkingLevel?: ModelThinkingLevel) => void,
 		onCancel: () => void,
 		initialSearchInput?: string,
@@ -147,7 +133,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.inline = options.inline === true;
 		this.currentModel = currentModel;
 		this.modelRegistry = modelRegistry;
-		this.scopedModels = scopedModels;
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
 		this.availableModels = options.availableModels;
@@ -169,14 +154,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			if (!this.inline) this.panel.addChild(new Spacer(1));
 		}
 
-		// Add hint about model filtering
-		if (scopedModels.length > 0) {
-			this.scopeText = new Text(this.getScopeText(), 0, 0);
-			this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
-		} else {
-			const hintText = "Search by name or paste provider/model. Sign in when prompted.";
-			this.warningText = new Text(theme.fg("muted", hintText), 0, 0);
-		}
+		const hintText = "Search by name or paste provider/model. Sign in when prompted.";
+		this.warningText = new Text(theme.fg("muted", hintText), 0, 0);
 		this.headerHelpContainer = new Container();
 		this.panel.addChild(this.headerHelpContainer);
 
@@ -260,7 +239,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			}));
 		} catch (error) {
 			this.allModels = [];
-			this.scopedModelItems = [];
 			this.activeModels = [];
 			this.filteredModels = [];
 			this.errorMessage = error instanceof Error ? error.message : String(error);
@@ -268,22 +246,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		}
 
 		this.allModels = this.sortModels(models);
-		const availableModelsById = new Map(availableModels.map((model) => [`${model.provider}/${model.id}`, model]));
-		this.scopedModels = this.scopedModels.map((scoped) => {
-			const scopedModelId = `${scoped.model.provider}/${scoped.model.id}`;
-			const refreshed =
-				availableModelsById.get(scopedModelId) ??
-				(this.availableModels !== undefined
-					? undefined
-					: this.modelRegistry.find(scoped.model.provider, scoped.model.id));
-			return refreshed ? { ...scoped, model: refreshed } : scoped;
-		});
-		this.scopedModelItems = this.scopedModels.map((scoped) => ({
-			provider: scoped.model.provider,
-			id: scoped.model.id,
-			model: scoped.model,
-		}));
-		this.activeModels = this.scope === "scoped" ? this.scopedModelItems : this.allModels;
+		this.activeModels = this.allModels;
 		this.filteredModels = this.activeModels;
 		const currentIndex = this.filteredModels.findIndex((item) => modelsAreEqual(this.currentModel, item.model));
 		this.selectedIndex =
@@ -467,28 +430,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		return sorted;
 	}
 
-	private getScopeText(): string {
-		const allText = this.scope === "all" ? theme.fg("accent", "all") : theme.fg("muted", "all");
-		const scopedText = this.scope === "scoped" ? theme.fg("accent", "scoped") : theme.fg("muted", "scoped");
-		return `${theme.fg("muted", "Scope: ")}${allText}${theme.fg("muted", " | ")}${scopedText}`;
-	}
-
-	private getScopeHintText(): string {
-		return keyHint("app.model.toggleScope", "scope") + theme.fg("muted", " (all/scoped)");
-	}
-
-	private setScope(scope: ModelScope): void {
-		if (this.scope === scope) return;
-		this.scope = scope;
-		this.activeModels = this.scope === "scoped" ? this.scopedModelItems : this.allModels;
-		const currentIndex = this.activeModels.findIndex((item) => modelsAreEqual(this.currentModel, item.model));
-		this.selectedIndex = currentIndex >= 0 ? currentIndex : 0;
-		this.filterModels(this.searchInput.getValue());
-		if (this.scopeText) {
-			this.scopeText.setText(this.getScopeText());
-		}
-	}
-
 	private filterModels(query: string): void {
 		const queryChanged = query !== this.searchQuery;
 		this.searchQuery = query;
@@ -613,7 +554,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			}
 		} else if (this.filteredModels.length === 0) {
 			const hint = this.getModelRefreshFailed?.()
-				? "Could not refresh all models. Retry /model in a minute."
+				? "Model catalog refresh failed."
 				: "No matching models";
 			this.listContainer.addChild(new Text(theme.fg("muted", hint), 0, 0));
 		} else {
@@ -632,16 +573,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		if (kb.matches(keyData, "app.model.toggleScope")) {
-			if (this.scopedModelItems.length > 0) {
-				const nextScope: ModelScope = this.scope === "all" ? "scoped" : "all";
-				this.setScope(nextScope);
-				if (this.scopeHintText) {
-					this.scopeHintText.setText(this.getScopeHintText());
-				}
-			}
-			return;
-		}
 		// Keep arrows available for editing a filter; an empty filter controls effort.
 		if (
 			this.searchInput.getValue() === "" &&
@@ -717,21 +648,12 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private updateResponsiveLayout(): void {
 		if (this.inline) {
 			this.headerHelpContainer.clear();
-			const scopeRows = this.scopeText ? 1 : 0;
-			if (this.scopeText) {
-				this.headerHelpContainer.addChild({
-					render: (width) => [
-						truncateToWidth(theme.fg("muted", `${this.getScopeText()} · ${this.getScopeHintText()}`), width),
-					],
-					invalidate: () => {},
-				});
-			}
 			const detailRows = this.getInlineDetailRows();
 			this.listLayout = getMenuListLayout({
 				getRows: this.viewport.getRows,
 				preferredVisibleItems: 8,
 				totalItems: this.filteredModels.length,
-				reservedRows: this.getHeaderRows() + 3 + scopeRows + detailRows,
+				reservedRows: this.getHeaderRows() + 3 + detailRows,
 				comfortableItemRows: 1,
 				comfortableListPaddingRows: 0,
 				scrollIndicatorRows: 1,
@@ -743,11 +665,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		let headerHelpRows = 0;
 		this.headerHelpContainer.clear();
 		if (showHeaderHelp) {
-			if (this.scopeText && this.scopeHintText) {
-				this.headerHelpContainer.addChild(this.scopeText);
-				this.headerHelpContainer.addChild(this.scopeHintText);
-				headerHelpRows += 2;
-			} else if (this.warningText) {
+			if (this.warningText) {
 				this.headerHelpContainer.addChild(this.warningText);
 				headerHelpRows += 1;
 			}
@@ -786,7 +704,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	private getInlineDetailRows(): number {
 		const detailRows = this.renderWidth >= 58 ? 4 : 5;
-		return this.hasRows(this.getHeaderRows() + 5 + (this.scopeText ? 1 : 0) + detailRows) ? detailRows : 0;
+		return this.hasRows(this.getHeaderRows() + 5 + detailRows) ? detailRows : 0;
 	}
 
 	private renderInlineModelDetails(item: ModelItem, width: number): string[] {

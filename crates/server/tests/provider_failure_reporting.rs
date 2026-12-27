@@ -344,10 +344,7 @@ fn write_provider_config(data_root: &std::path::Path) -> Result<()> {
     std::fs::write(
         data_root.join("auth.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1,
-            "credentials": {
-                "test_api_key": { "kind": "api_key", "value": "test-secret" }
-            }
+            "test_api_key": { "type": "api_key", "key": "test-secret" }
         }))?,
     )?;
     std::fs::write(

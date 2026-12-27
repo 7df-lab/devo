@@ -82,31 +82,41 @@ impl ToolIntentJournal for RolloutToolJournal {
     }
 }
 
-/// Encodes a prompt checkpoint as a delta against the last acknowledged
-/// replay when the new prompt appends to it, so a per-leg checkpoint costs
-/// bytes for the new tail instead of the whole conversation. Anything that
-/// rewrites or reorders the prompt (steers, notes, compaction) keeps the
-/// full checkpoint.
+/// An offloaded tool result can replace the last item of a long prompt.
+/// Leg checkpoints truncate at `from` before appending, so an unchanged
+/// prefix is reusable even when the new prompt is shorter. Keep an
+/// independent full base when compaction replaces the entire prompt.
 fn encode_prompt_checkpoint(
     previous: &ExecutionReplay,
     record: ExecutionRecord,
 ) -> ExecutionRecord {
-    match record {
-        ExecutionRecord::PromptCheckpoint {
-            ref items,
-            ref counters,
+    let ExecutionRecord::PromptCheckpoint {
+        mut items,
+        counters,
+        turn_input_indices,
+    } = record
+    else {
+        return record;
+    };
+    let from = previous
+        .items
+        .iter()
+        .zip(&items)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if from == 0 && !previous.items.is_empty() {
+        return ExecutionRecord::PromptCheckpoint {
+            items,
+            counters,
             turn_input_indices,
-        } if previous.items.len() <= items.len()
-            && items.starts_with(previous.items.as_slice()) =>
-        {
-            ExecutionRecord::LegCheckpoint {
-                from: previous.items.len(),
-                items: items[previous.items.len()..].to_vec(),
-                counters: counters.clone(),
-                turn_input_indices,
-            }
-        }
-        record => record,
+        };
+    }
+    items.drain(..from);
+    ExecutionRecord::LegCheckpoint {
+        from,
+        items,
+        counters,
+        turn_input_indices,
     }
 }
 
@@ -179,8 +189,7 @@ mod tests {
         assert_eq!(delta_replay, full_replay);
     }
 
-    /// A prompt that rewrites (rather than appends to) the acknowledged
-    /// items — steers, notes, compaction — keeps the full checkpoint.
+    /// A rewrite with no shared prefix keeps a full checkpoint.
     #[test]
     fn rewriting_checkpoint_keeps_full_encoding() {
         let previous = checkpoint_replay(vec![call_item("a"), call_item("b")]);
@@ -193,3 +202,7 @@ mod tests {
         assert_eq!(encoded, rewritten);
     }
 }
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod checkpoint_tests;
