@@ -87,7 +87,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertIn("playwright@", self.cli("--show-preset", "node-browser"))
 
     def test_security_pins_and_warnings_for_each_target(self):
-        names = """dpkt pyshark netaddr bitstring construct pefile pyelftools python-magic filetype
+        names = """python-nmap scapy pwntools impacket pypykatz dpkt pyshark netaddr bitstring construct
+            pefile pyelftools python-magic filetype
             python-evtx python-registry olefile cryptography pynacl pyopenssl asn1crypto cbor2 msgpack
             protobuf yara-python pysigma stix2 taxii2-client pandas regex python-dateutil psutil
             pyyaml tomlkit jsonschema matplotlib networkx plotly python-docx openpyxl jinja2""".split()
@@ -112,13 +113,13 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         catalog = load_presets(CATALOG, self.target)
         packages, overrides = resolve_packages(
             catalog,
-            ["security,development,office,data-analysis,telemetry", "security"],
+            ["security", "development", "office", "data-analysis", "telemetry", "security"],
             custom,
         )
         direct = ", ".join(packages["python"])
         for pin in ("pandas==", "bitstring==", "psutil==", "openpyxl==", "matplotlib==", "python_dateutil=="):
             self.assertEqual(direct.count(pin), 1)
-        self.assertEqual(overrides, ["python_dateutil==4.0.0 -> python_dateutil==2.9.0.post0"])
+        self.assertEqual(overrides, ["python-dateutil==4.0.0 -> python_dateutil==2.9.0.post0"])
         self.assertEqual(packages["node"], ["is-number@7.0.0"])
 
     def test_nested_composition_normalizes_names_and_combines_extras(self):
