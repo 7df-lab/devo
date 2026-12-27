@@ -4,7 +4,7 @@ import { startSubagentRosterProvider, checkSubagentRoster } from "./subagent-ros
 import { createRefineSmokeProvider } from "./refine-smoke-provider.mjs";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -40,7 +40,7 @@ async function run() {
   if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Invalid DEVO_TUI_TEST_TIMEOUT_MS");
   if (mux(["has-session", "-t", session], false).status === 0) throw new Error(`Session already exists: ${session}`);
 
-  const home = mkdtempSync(join(tmpdir(), "devo-tui-smoke-"));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "devo-tui-smoke-")));
   const trace = join(home, "protocol.ndjsonl");
   const sourceHome = process.env.DEVO_HOME || join(homedir(), ".devo");
   let abortServer;
@@ -729,7 +729,7 @@ async function run() {
     steeringServer?.closeAllConnections();
     steeringServer?.close();
     // The target is our own mkdtemp child, never the source credential folder.
-    if (dirname(home) !== resolve(tmpdir())) throw new Error("Unexpected smoke home location");
+    if (dirname(home) !== realpathSync(tmpdir())) throw new Error("Unexpected smoke home location");
     // The killed product can flush session files for a few beats after
     // kill-session; a cleanup race must never fail a passing run, so retry
     // briefly and then leave the temp dir to the OS.
