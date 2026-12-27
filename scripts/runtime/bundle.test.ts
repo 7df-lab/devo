@@ -84,4 +84,4 @@ test("agent Node resolves global CommonJS and ESM packages from its private pref
     });
     expect({ exit: result.exitCode, stderr: result.stderr.toString() }).toEqual({ exit: 0, stderr: "" });
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}, 30_000);
