@@ -31,8 +31,8 @@ pub(super) fn remove_path_entries(directory: &Path) -> Result<()> {
     let mut profiles = Vec::new();
     match fs::read_to_string(&receipt) {
         Ok(value) => {
-            for pair in value.lines().collect::<Vec<_>>().chunks_exact(2) {
-                profiles.push((PathBuf::from(pair[0]), pair[1].to_owned()));
+            for &[profile, export] in value.lines().collect::<Vec<_>>().as_chunks::<2>().0 {
+                profiles.push((PathBuf::from(profile), export.to_owned()));
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}

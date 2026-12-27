@@ -113,7 +113,8 @@ test.skipIf(process.platform === "win32")("Unix offline installation copies priv
     const files = ["devo", "rg", "runtime/node/bin/node", "runtime/python/bin/python3", "runtime/python-site/dill/__init__.py", "runtime/python-site/rlm/repl.py", "runtime/manifest.json", "runtime/merge-packages.mjs", "tui/src/index.js"];
     for (const file of files) {
       mkdirSync(dirname(join(source, file)), { recursive: true });
-      writeFileSync(join(source, file), file === "devo" ? "#!/bin/sh\necho devo 0.2.0\n" : file === "runtime/node/bin/node" ? readFileSync(node) : file === "runtime/merge-packages.mjs" ? readFileSync(join(repo, "scripts/runtime/merge-packages.mjs")) : "new", { mode: 0o755 });
+      if (file === "runtime/node/bin/node") symlinkSync(node, join(source, file));
+      else writeFileSync(join(source, file), file === "devo" ? "#!/bin/sh\necho devo 0.2.0\n" : file === "runtime/merge-packages.mjs" ? readFileSync(join(repo, "scripts/runtime/merge-packages.mjs")) : "new", { mode: 0o755 });
     }
     writeFileSync(join(source, "install.sh"), readFileSync(join(repo, "install.sh")));
     mkdirSync(destination);
@@ -347,7 +348,8 @@ test.skipIf(process.platform === "win32")("offline runtime upgrade preserves old
     writeFileSync(join(source, "runtime/python-site/shared_ns/value.py"), "NEW shared bytes\n");
     writeFileSync(join(source, "runtime/python-site/old_agent_package-2.0.0.dist-info/RECORD"), "old_agent_package/__init__.py,,\nold_agent_package/new.py,,\nold_agent_package-2.0.0.dist-info/METADATA,,\nold_agent_package-2.0.0.dist-info/RECORD,,\nshared_ns/value.py,,\n");
     rmSync(join(source, "runtime/node/bin/node"));
-    writeFileSync(join(source, "runtime/node/bin/node"), readFileSync(node), { mode: 0o755 });
+    // Homebrew Node may depend on libraries relative to its executable path.
+    symlinkSync(node, join(source, "runtime/node/bin/node"));
     mkdirSync(join(installed, "runtime/node/lib/node_modules/old-agent-package"), { recursive: true });
     mkdirSync(join(installed, "runtime/python-site/old_agent_package"), { recursive: true });
     mkdirSync(join(installed, "runtime/python-site/old_agent_package-1.0.0.dist-info"), { recursive: true });

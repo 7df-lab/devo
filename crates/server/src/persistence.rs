@@ -1907,7 +1907,7 @@ impl RolloutStore {
             tail.seek(SeekFrom::End(-1))?;
             let mut last = [0];
             tail.read_exact(&mut last)?;
-            if last != [b'\n'] {
+            if last != *b"\n" {
                 file.write_all(b"\n")?;
             }
         }

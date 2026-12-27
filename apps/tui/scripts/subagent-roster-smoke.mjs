@@ -75,7 +75,7 @@ export async function checkSubagentRoster({ provider, mux, session, send, waitFo
   await send("ROSTER_ROOT_TASK");
   await waitFor("Python spawn returned while child is held", () => provider.ready("parent") && provider.ready("child"));
   mux(["send-keys", "-t", session, "-l", "roster-render-probe"]);
-  await waitFor("live child count after render barrier", () => screen().includes("roster-render-probe") && /Subagents\s+1\b/.test(screen()));
+  await waitFor("live child count after render barrier", () => screen().includes("roster-render-probe") && /subagents\s+1\b/i.test(screen()));
   if (/\[Agent spawned\]/i.test(screen())) throw new Error("Routine spawn leaked into the parent chat");
   mux(["send-keys", "-t", session, "C-u"]);
   mux(["send-keys", "-t", session, "Down"]);
