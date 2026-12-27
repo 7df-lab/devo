@@ -26,6 +26,9 @@ pub struct QueueEntry {
     pub position: u32,
     #[serde(default)]
     pub delivery: super::host_message::HostMessageDelivery,
+    /// Delivery is read-only, for example for an opted-in session command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_locked: bool,
     /// Full editable content; `session/queue/update` replaces it wholesale.
     pub input: Vec<UserInput>,
     /// Short single-line preview for list rendering.

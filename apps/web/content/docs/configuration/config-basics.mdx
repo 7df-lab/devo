@@ -84,13 +84,7 @@ Devo does not convert those files automatically. If a provider references a
 missing credential id, Devo fails provider resolution with an error that names
 `auth.json`. Do not put `apiKey` or `api_key` in `providers.json`.
 
-## Inspecting Setup
+## Verify your setup
 
-Run:
-
-```bash
-devo doctor
-```
-
-`devo doctor` prints the config home, config status, provider status, and model
-catalog status. Use it after editing config manually.
+Restart `devo` after editing the configuration. Choose a model with `/model`
+and send a short prompt to check that the provider responds.

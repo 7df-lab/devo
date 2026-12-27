@@ -248,6 +248,15 @@ pub enum ServerNotification {
         queue: Vec<QueueEntry>,
     },
 
+    /// Live echo of an opted-in command at the idle FIFO boundary. This is
+    /// not a conversation item and is never sent to the session model.
+    #[serde(rename = "queue/sessionCommandStarted")]
+    QueueSessionCommandStarted {
+        session_id: SessionId,
+        queue_item_id: QueueItemId,
+        text: String,
+    },
+
     // ── Goal ──
     #[serde(rename = "session/goal/created")]
     GoalCreated { goal: Goal },
@@ -351,6 +360,8 @@ pub enum ServerNotification {
     ContextCompactionFailed {
         session_id: SessionId,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<CompactionTrigger>,
     },
     #[serde(rename = "session/usage/updated")]
     SessionUsageUpdated {

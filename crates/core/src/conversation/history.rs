@@ -14,7 +14,7 @@ use std::io::{BufRead, Read};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use devo_protocol::native::ids::{ItemId, SessionId};
+use devo_protocol::native::ids::{ItemId, SessionId, TurnId};
 use devo_protocol::native::item::ItemEnvelope;
 use devo_protocol::native::session::Session;
 use devo_protocol::native::turn::Turn;
@@ -29,6 +29,11 @@ pub struct CanonicalHistory {
     pub session: Option<Box<Session>>,
     /// Turn records in ascending `sequence` order.
     pub turns: Vec<Turn>,
+    /// Turns with an acknowledged prompt checkpoint, including rolled-back turns.
+    /// Used to prevent redispatching an inbox claim even if its user item was lost.
+    pub checkpointed_turn_ids: HashSet<TurnId>,
+    /// Latest durable recovery disposition for each turn, before history projection.
+    pub turn_recovery_dispositions: HashMap<TurnId, crate::durable_execution::RecoveryDisposition>,
     /// Item envelopes in ascending `seq` order, approval folds applied.
     pub items: Vec<ItemEnvelope>,
     /// Latest approval-resume checkpoints keyed by approval id (last wins).
@@ -163,7 +168,7 @@ fn visit_rollout_file_lines_for_session(
         if line.session_id().as_ref() != Some(session_id) {
             return Ok(());
         }
-        visit(index, line)
+        visit(raw.len(), line)
     })
 }
 
@@ -197,17 +202,37 @@ pub fn read_canonical_history_for_session(
     path: &Path,
     session_id: &SessionId,
 ) -> Result<CanonicalHistory, HistoryReadError> {
+    read_sized_history_for_session(path, session_id).map(|(history, _)| history)
+}
+
+/// Read the same strict projection and account for the rows that contribute
+/// to it. A shared journal may contain many siblings and large execution
+/// payloads. Only checkpoint turn IDs and recovery dispositions survive from
+/// execution records, so charge a fixed allowance for those markers.
+pub fn read_sized_history_for_session(
+    path: &Path,
+    session_id: &SessionId,
+) -> Result<(CanonicalHistory, u64), HistoryReadError> {
     let mut history = CanonicalHistory::default();
+    let mut bytes = 0_u64;
     visit_rollout_file_lines_for_session(
         path,
         session_id,
         |_| true,
-        |_, line| {
+        |line_bytes, line| {
+            let charge = match &line {
+                RolloutLine::Internal {
+                    entry: InternalRecord::Execution { .. },
+                    ..
+                } => line_bytes.min(128),
+                _ => line_bytes,
+            };
+            bytes = bytes.saturating_add(charge as u64);
             apply_rollout_line(&mut history, line);
             Ok(())
         },
     )?;
-    Ok(history)
+    Ok((history, bytes))
 }
 
 /// Reads only the latest folded session header, skipping the typed parse
@@ -302,7 +327,9 @@ pub fn read_rollout_session_leaf_for_session(
     Ok((history.leaf_id, history.leaf_epoch))
 }
 
-fn apply_rollout_line(history: &mut CanonicalHistory, line: RolloutLine) {
+/// Fold a validated journal row for the selected session. Callers must check
+/// ownership and deletion before applying projected rows.
+pub fn apply_rollout_line(history: &mut CanonicalHistory, line: RolloutLine) {
     match line {
         RolloutLine::SessionMeta { session, .. } => history.session = Some(session),
         RolloutLine::Turn { turn, extras, .. } => {
@@ -327,6 +354,30 @@ fn apply_rollout_line(history: &mut CanonicalHistory, line: RolloutLine) {
             }
         }
         RolloutLine::Item { item, .. } => history.items.push(item),
+        RolloutLine::Internal {
+            turn_id: Some(turn_id),
+            entry:
+                InternalRecord::Execution {
+                    record:
+                        crate::durable_execution::ExecutionRecord::PromptCheckpoint { .. }
+                        | crate::durable_execution::ExecutionRecord::LegCheckpoint { .. },
+                },
+            ..
+        } => {
+            history.checkpointed_turn_ids.insert(turn_id);
+        }
+        RolloutLine::Internal {
+            turn_id: Some(turn_id),
+            entry:
+                InternalRecord::Execution {
+                    record: crate::durable_execution::ExecutionRecord::Recovery { state, .. },
+                },
+            ..
+        } => {
+            history
+                .turn_recovery_dispositions
+                .insert(turn_id, state.disposition);
+        }
         RolloutLine::Internal {
             entry: InternalRecord::TurnApprovalCheckpoint(checkpoint),
             ..

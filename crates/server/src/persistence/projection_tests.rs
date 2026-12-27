@@ -1,0 +1,251 @@
+use super::{append_basic_session_lines, test_deps};
+use crate::persistence::{RolloutStore, journal_stamp};
+use devo_core::durable_execution::{ExecutionRecord, ExecutionReplay};
+use devo_core::{InternalRecord, RolloutLine, read_canonical_history_for_session};
+use devo_protocol::native::page::PageParams;
+use pretty_assertions::assert_eq;
+use std::io::Write;
+
+#[test]
+fn projection_restarts_from_a_valid_boundary_and_rejects_incomplete_updates() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let record = append_basic_session_lines(&store, tmp.path());
+    let id = record.id;
+    let path = store.allocate_rollout_path(&id);
+    let original = std::fs::read(&path)?;
+    store.ensure_projection(&path)?;
+    assert_eq!(std::fs::read(&path)?, original);
+    let first = journal_stamp(&path);
+    let title = devo_core::title_line(
+        chrono::Utc::now(),
+        id,
+        "after restart".to_string(),
+        /*previous_title*/ None,
+    );
+    let bytes = serde_json::to_vec(&title)?;
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&path)?;
+    writer.write_all(&bytes[..10])?;
+    assert!(store.ensure_projection(&path).is_err());
+    assert!(store.projected_header(&path, id).is_none());
+    let cache = rusqlite::Connection::open(store.index_path(&path)?)?;
+    let saved: Vec<u8> = cache.query_row("SELECT version FROM head", [], |r| r.get(0))?;
+    assert_eq!(
+        serde_json::from_slice::<crate::persistence::JournalStamp>(&saved)?,
+        first
+    );
+    writer.write_all(&bytes[10..])?;
+    writer.write_all(b"\n\n")?;
+    drop(writer);
+    let reopened = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    reopened.ensure_projection(&path)?;
+    assert_eq!(
+        reopened.projected_header(&path, id),
+        read_canonical_history_for_session(&path, &id)?.session
+    );
+    let state = reopened
+        .projected_writer(&path)
+        .expect("valid writer snapshot");
+    assert_eq!(state.next_line_index, 5);
+    reopened.append_session_deleted_at(&path, id, chrono::Utc::now())?;
+    reopened.ensure_projection(&path)?;
+    assert!(reopened.projected_header(&path, id).is_none());
+    assert_eq!(
+        reopened.journal_session_membership(&path, &id)?,
+        (true, true)
+    );
+    std::fs::write(&path, &original)?;
+    reopened.ensure_projection(&path)?;
+    assert_eq!(
+        reopened.projected_header(&path, id),
+        read_canonical_history_for_session(&path, &id)?.session
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_pages_keep_the_original_order_across_revisions() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let record = append_basic_session_lines(&store, tmp.path());
+    let id = record.id;
+    let path = store.allocate_rollout_path(&id);
+    let original = read_canonical_history_for_session(&path, &id)?
+        .items
+        .remove(0);
+    let mut extra = Vec::new();
+    for seq in [3, 2, 4, 1] {
+        let mut item = original.clone();
+        item.seq = seq;
+        if seq == 1 {
+            item.revision += 1;
+        } else {
+            item.id = devo_core::ItemId::new();
+        }
+        extra.push(RolloutLine::Item {
+            v: 2,
+            timestamp: chrono::Utc::now(),
+            item,
+        });
+    }
+    store.append_rollout_lines(&path, extra)?;
+    store.ensure_projection(&path)?;
+    let deps = test_deps(tmp.path());
+    let (_, history) = store
+        .projected_runtime(&path, id, &deps)
+        .await?
+        .expect("indexed history");
+    assert_eq!(history, read_canonical_history_for_session(&path, &id)?);
+    let expected = devo_core::active_path_items(&history).unwrap_or(history.items);
+    for cursor in [None, Some(String::from("tail"))] {
+        let backwards = cursor.is_some();
+        let mut page = PageParams {
+            limit: Some(1),
+            cursor,
+        };
+        let mut items = Vec::new();
+        for _ in 0..=expected.len() {
+            let data = store
+                .projected_items(&path, id, /*turn*/ None, &page)
+                .expect("indexed page");
+            items.extend(data.data);
+            page.cursor = data.next_cursor;
+            if page.cursor.is_none() {
+                break;
+            }
+        }
+        assert!(page.cursor.is_none());
+        if backwards {
+            items.reverse();
+        }
+        assert_eq!(items, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_execution_applies_only_new_deltas_and_invalidates_after_replacement()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let record = append_basic_session_lines(&store, tmp.path());
+    let id = record.id;
+    let path = store.allocate_rollout_path(&id);
+    let turn = read_canonical_history_for_session(&path, &id)?.turns[0].id;
+    let call = devo_core::ResponseItem::ToolCall {
+        id: "tool".into(),
+        name: "test".into(),
+        input: serde_json::json!({}),
+    };
+    let mut expected = ExecutionReplay::default();
+    for record in [
+        ExecutionRecord::PromptCheckpoint {
+            items: vec![call],
+            turn_input_indices: vec![],
+            counters: None,
+        },
+        ExecutionRecord::LegCheckpoint {
+            from: 1,
+            items: vec![devo_core::ResponseItem::ToolCallOutput {
+                tool_use_id: "tool".into(),
+                content: "answer".into(),
+                is_error: false,
+            }],
+            turn_input_indices: vec![],
+            counters: None,
+        },
+    ] {
+        expected.apply(&record)?;
+        store.append_rollout_lines(
+            &path,
+            vec![RolloutLine::Internal {
+                v: 2,
+                timestamp: chrono::Utc::now(),
+                session_id: id,
+                turn_id: Some(turn),
+                seq: 0,
+                entry: InternalRecord::Execution { record },
+            }],
+        )?;
+        store.ensure_projection(&path)?;
+        assert_eq!(
+            store.projected_execution(&path, id, turn),
+            Some(expected.clone())
+        );
+    }
+    std::fs::write(&path, b"bad row\n")?;
+    assert!(store.ensure_projection(&path).is_err());
+    assert!(store.projected_execution(&path, id, turn).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_actor_installs_the_same_history_once_for_concurrent_readers() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let runtime = crate::test_support::TestRuntime::noop().runtime(tmp.path());
+    let store = runtime.rollout_store();
+    let record = append_basic_session_lines(&store, tmp.path());
+    let id = record.id;
+    let path = &record.rollout_path;
+    store.ensure_projection(path)?;
+    let full = runtime.hydrate_runtime_session(id, path).await?;
+    assert!(!full.deferred_history);
+    assert!(!full.history_items.is_empty());
+    let idle = runtime.hydrate_runtime_session(id, path).await?;
+    assert!(idle.deferred_history);
+    assert!(idle.history_items.is_empty());
+    let handle = runtime.get_or_load_parent_session(id).await?;
+    let (first, second) = tokio::join!(handle.resume_snapshot(), handle.resume_snapshot());
+    for snapshot in [first, second] {
+        assert_eq!(
+            snapshot.expect("restored actor").history_items,
+            full.history_items
+        );
+    }
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn paging_after_an_append_refreshes_the_active_path() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let record = append_basic_session_lines(&store, tmp.path());
+    let id = record.id;
+    let path = &record.rollout_path;
+    store.ensure_projection(path)?;
+    store.prepare_journal_histories(path, &tokio_util::sync::CancellationToken::new());
+    let mut next = read_canonical_history_for_session(path, &id)?
+        .items
+        .remove(0);
+    next.id = devo_core::ItemId::new();
+    next.seq += 1;
+    store.append_rollout_lines(
+        path,
+        vec![RolloutLine::Item {
+            v: 2,
+            timestamp: chrono::Utc::now(),
+            item: next,
+        }],
+    )?;
+    store.ensure_projection(path)?;
+    let page = PageParams {
+        limit: Some(50),
+        cursor: Some("tail".to_string()),
+    };
+    let expected = read_canonical_history_for_session(path, &id)?;
+    assert_eq!(
+        store
+            .projected_items(path, id, /*turn*/ None, &page)
+            .expect("new page")
+            .data,
+        expected.items
+    );
+    assert_eq!(
+        store.projected_occupancy(path, id),
+        Some(expected.latest_context_occupancy)
+    );
+    Ok(())
+}

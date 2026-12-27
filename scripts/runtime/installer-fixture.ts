@@ -30,9 +30,9 @@ export async function installOnline(root: string, destination: string, cache: st
   writeFileSync(path, script);
   const child = Bun.spawn(windows
     ? [join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path]
-    : ["sh", path, "--no-modify-path"], {
+    : ["sh", path], {
     stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, ...extraEnv, VERSION: version, DEVO_RUNTIME_CACHE: cache, DEVO_RELEASE_BASE_URL: origin, DEVO_RUNTIME_BASE_URL: `${origin}/runtime-packs`, DEVO_INSTALL_DIR: destination, DEVO_NO_MODIFY_PATH: "1",
+    env: { ...process.env, DEVO_NODE: undefined, DEVO_PYTHON: undefined, DEVO_INSTALL_ASSUME_YES: "1", ...extraEnv, VERSION: version, DEVO_RUNTIME_CACHE: cache, DEVO_RELEASE_BASE_URL: origin, DEVO_RUNTIME_BASE_URL: `${origin}/runtime-packs`, DEVO_INSTALL_DIR: destination, DEVO_NO_MODIFY_PATH: "1",
       ...(windows ? { PSModulePath: join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/Modules") } : {}) },
   });
   const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);

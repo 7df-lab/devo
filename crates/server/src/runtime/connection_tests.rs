@@ -3301,14 +3301,24 @@ async fn manual_compaction_interrupt_orphan_and_queue_push() -> Result<()> {
     );
     wait_turn_idle(&runtime, session_id).await;
     assert!(runtime.runtime_active_turn_id(session_id).await.is_none());
-    // The queued follow-up pushed above must be admitted after the interrupt:
-    // a manual compaction turn never runs the turn_exec post-turn pipeline,
-    // so finalize_manual_compaction_turn has to drain the pending queue once
-    // the session is idle again — otherwise the message strands and its
-    // presence makes TryBeginActiveTurn reject every later turn/compaction.
-    // The queued turn itself runs in milliseconds, so watch the queue drain
-    // (and a newer regular turn in the reservation) rather than the transient
-    // active-turn registry.
+    // Explicit Stop must leave the queued follow-up intact until another send.
+    let waiting = queue_list(&runtime, connection_id, session_id).await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].preview, "queued while compacting");
+    assert!(!waiting[0].recovery_required);
+    let response = history_request(
+        &runtime,
+        connection_id,
+        302,
+        "session/queue/push",
+        serde_json::json!({
+            "sessionId": session_id,
+            "input": [{"type":"text","text":"send after stop"}],
+            "idempotencyKey":"push-after-stop"
+        }),
+    )
+    .await;
+    assert_eq!(response["result"]["entry"]["position"], 2, "{response}");
     let session_handle = runtime.session(session_id).await.expect("session");
     let compaction_turn_id = _turn_id;
     let mut queued_turn_admitted = false;
@@ -3333,7 +3343,7 @@ async fn manual_compaction_interrupt_orphan_and_queue_push() -> Result<()> {
     }
     assert!(
         queued_turn_admitted,
-        "queued follow-up must be admitted after compaction interrupt"
+        "the next send must drain the queue after compaction Stop"
     );
     wait_turn_idle(&runtime, session_id).await;
 
@@ -4116,9 +4126,8 @@ async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Resu
     );
 
     // Interrupt the turn before the next injection boundary: the
-    // admitted steer is never consumed; it degrades back into the
-    // session queue, and the now-idle session drains it into a new
-    // turn — the message is never lost.
+    // admitted steer is never consumed and remains in the session queue.
+    // Only a new human send may wake the stopped FIFO.
     let interrupted = env
         .rpc(
             4,
@@ -4135,9 +4144,23 @@ async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Resu
         interrupted.get("error").is_none(),
         "interrupt: {interrupted}"
     );
-    // Open the gate: turn 1 settles as interrupted; the follow-up turn
-    // started by the queue drain runs to completion immediately.
+    let waiting = queue_list(&env.runtime, env.connection_id, session_id).await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].queue_item_id, entry.queue_item_id);
+    assert!(!waiting[0].recovery_required);
     open.store(true, std::sync::atomic::Ordering::SeqCst);
+    let woke = env
+        .rpc(
+            40,
+            "session/queue/push",
+            serde_json::json!({
+                "sessionId": session_id,
+                "input": [{"type":"text","text":"wake after stop"}],
+                "idempotencyKey":"wake-after-interrupt"
+            }),
+        )
+        .await;
+    assert_eq!(woke["result"]["entry"]["position"], 2, "{woke}");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let turns = session_turns_json(&env.runtime, env.connection_id, session_id).await;
@@ -4155,8 +4178,8 @@ async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Resu
         }
     })
     .await?;
-    // Turn 1 is interrupted; the degraded steer drained into a second,
-    // completed turn (two distinct turn ids, message processed).
+    // The interrupted turn was not reused. The original steer and the wake
+    // input each receive their own turn.
     let turns = session_turns_json(&env.runtime, env.connection_id, session_id).await;
     let statuses: Vec<&str> = turns
         .iter()
@@ -4170,8 +4193,13 @@ async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Resu
         .iter()
         .filter_map(|turn| turn["id"].as_str())
         .collect();
-    assert_eq!(turn_ids.len(), 2, "expected two distinct turns: {turns:?}");
+    assert_eq!(
+        turn_ids.len(),
+        3,
+        "expected three distinct turns: {turns:?}"
+    );
 
+    wait_turn_idle(&env.runtime, session_id).await;
     // Native semantics: steering after the turn ends degrades into the
     // session queue (message never lost). A fresh push on the now-idle
     // session starts a new turn.
@@ -4229,6 +4257,7 @@ async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Resu
     })
     .await
     .context("fresh push never drained into its own turn")?;
+    wait_turn_idle(&env.runtime, session_id).await;
     let items: devo_protocol::native::page::Page<devo_protocol::native::item::ItemEnvelope> =
         json_result(
             &env.rpc(
@@ -4357,28 +4386,11 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     );
     rebuilt.load_persisted_sessions().await?;
     let rebuilt_connection = initialized_connection(&rebuilt).await;
-    // Shutdown interrupted an admitted request. Its uncertainty must block
-    // the follow-up until the caller resolves both the input and its turn.
-    let recovered = queue_list(&rebuilt, rebuilt_connection, session_id).await;
-    assert!(
-        recovered
-            .first()
-            .is_some_and(|entry| entry.recovery_required)
-    );
-    let held = recovered[0].queue_item_id;
-    let removed = history_request(
-        &rebuilt,
-        rebuilt_connection,
-        7,
-        "session/queue/remove",
-        serde_json::json!({"sessionId": session_id, "queueItemId": held}),
-    )
-    .await;
-    assert!(
-        removed.get("error").is_none(),
-        "remove held input: {removed}"
-    );
-    // Removing the held input must leave the interrupted turn recoverable.
+    // The claimed input is not a waiter. The ordinary follow-up stays queued
+    // while the separate interrupted turn remains recoverable.
+    let waiting = queue_list(&rebuilt, rebuilt_connection, session_id).await;
+    assert_eq!(waiting.len(), 1);
+    assert!(!waiting[0].recovery_required);
     let recovery = history_request(
         &rebuilt,
         rebuilt_connection,
@@ -4389,8 +4401,6 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     .await;
     let recovery = &recovery["result"]["recovery"];
     assert_eq!(recovery["turnId"], serde_json::json!(interrupted_turn));
-    let waiting = queue_list(&rebuilt, rebuilt_connection, session_id).await;
-    assert_eq!(waiting.len(), 1);
     let discarded = history_request(
         &rebuilt,
         rebuilt_connection,
@@ -6853,7 +6863,7 @@ async fn resume_hydrates_child_sessions_for_approval_recovery() -> Result<()> {
     // so after a server restart a child turn parked on an approval checkpoint
     // never re-registered its waiting-approval lane and the approval was never
     // reissued — the parent flow waiting on the child stayed stuck forever.
-    // Resuming the root must hydrate its children.
+    // Resuming the root must restore pending lanes while leaving idle children cold.
     let (env, open, started) = NativeEnv::gated().await?;
     let parent_session_id = env.session().await?;
 
@@ -6959,21 +6969,109 @@ async fn resume_hydrates_child_sessions_for_approval_recovery() -> Result<()> {
         "parent and child turns should finish after the gate opens"
     );
 
+    let path = index.rollout_path.context("child journal")?;
+    let history = devo_core::read_canonical_history_for_session(&path, &child_session_id)?;
+    let turn_id = history.turns.last().context("child turn")?.id;
     env.runtime.sessions.lock().await.remove(&child_session_id);
-    assert!(
-        env.runtime.session(child_session_id).await.is_none(),
-        "child should be evicted before the recovery call"
-    );
-
+    env.runtime
+        .agent_registries
+        .lock()
+        .await
+        .remove(&parent_session_id);
     env.runtime
         .hydrate_child_sessions_for_approval_recovery(parent_session_id)
         .await;
-
     assert!(
-        env.runtime.session(child_session_id).await.is_some(),
-        "resume must re-hydrate the child so its waiting-approval lane can register"
+        env.runtime.session(child_session_id).await.is_none(),
+        "a finished child without pending controls should remain cold"
+    );
+    let restored = env
+        .rpc(
+            4,
+            "agent/list",
+            serde_json::json!({ "sessionId": parent_session_id }),
+        )
+        .await;
+    let restored: devo_protocol::native::rpc_turn::AgentListResult =
+        json_result(&restored, "agent/list");
+    assert_eq!(
+        restored
+            .agents
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec![listed.agents[0].id],
     );
 
+    // A waiting item can outlive its turn. A parent subscription must find the
+    // lane even if the most recent turn record is terminal.
+    let now = Utc::now();
+    let approval_id = "restart-approval".to_owned();
+    env.runtime.rollout_store.append_approval_checkpoint(
+        &path,
+        &devo_core::TurnApprovalCheckpointRecordedRecord {
+            schema_version: 1,
+            session_id: child_session_id,
+            owner_session_id: child_session_id,
+            host_session_id: Some(parent_session_id),
+            turn_id,
+            approval_id: approval_id.clone(),
+            permission_request: serde_json::json!({}),
+            messages: Vec::new(),
+            turn_config: serde_json::json!({}),
+            pending_tool_index: 0,
+            created_at: now,
+        },
+    )?;
+    env.runtime.rollout_store.append_canonical_item_at(
+        &path,
+        devo_protocol::native::item::ItemEnvelope {
+            id: NativeItemId::new(),
+            session_id: child_session_id,
+            turn_id,
+            seq: history
+                .items
+                .iter()
+                .map(|item| item.seq)
+                .max()
+                .unwrap_or_default()
+                + 1,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+            state: ItemState::Waiting,
+            item: devo_protocol::native::item::Item::Approval {
+                approval_id: approval_id.clone(),
+                target_item_id: None,
+                action_summary: "Run command".into(),
+                justification: String::new(),
+                resource: Some("ShellExec".into()),
+                available_scopes: vec!["once".to_string()],
+                command_pattern: None,
+                command_prefix: None,
+                target: None,
+                decision: None,
+            },
+            parent_id: None,
+        },
+    )?;
+    env.runtime
+        .hydrate_child_sessions_for_approval_recovery(parent_session_id)
+        .await;
+    assert!(env.runtime.session(child_session_id).await.is_some());
+    let pending = env
+        .runtime
+        .session_interactive
+        .pending_snapshot(parent_session_id)
+        .await;
+    assert_eq!(
+        pending
+            .approvals
+            .into_iter()
+            .map(|item| (item.owner_session_id, item.approval_id))
+            .collect::<Vec<_>>(),
+        vec![(child_session_id, approval_id)]
+    );
     Ok(())
 }
 

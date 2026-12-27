@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing — really appreciate it.
 
-This project is still in an early stage, so small, focused contributions are especially helpful.
+Contributions are especially helpful.
 
 ## How to Contribute
 

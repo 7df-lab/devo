@@ -241,6 +241,7 @@ fn session_compaction_notifications_serialize_expected_methods() {
     };
     let failed = ServerNotification::ContextCompactionFailed {
         session_id: SessionId::new(),
+        trigger: None,
         message: "boom".into(),
     };
 

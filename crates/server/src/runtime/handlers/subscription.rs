@@ -28,7 +28,7 @@ use devo_protocol::native::rpc_admin::RuntimePingResult;
 use devo_protocol::native::session::SessionStatus;
 
 use super::super::*;
-use super::queue::native_queue_entries;
+use super::queue::{native_queue_entries, queue_delivery_locked};
 use crate::db::QueueType;
 
 /// One server-side subscription record (registry entry, 08 §4).
@@ -517,13 +517,21 @@ impl ServerRuntime {
                 let Some(rollout_path) = self.snapshot_rollout_path(session_id).await? else {
                     return Ok(None);
                 };
-                let history = self
-                    .history_cache
-                    .load(*session_id, rollout_path)
-                    .await
-                    .map_err(|error| format!("failed to read session history: {error}"))?;
-                let Some(mut session) = history.session.clone() else {
-                    return Ok(None);
+                let mut session = if let Some(header) = self
+                    .rollout_store
+                    .projected_header(&rollout_path, *session_id)
+                {
+                    header
+                } else {
+                    let history = self
+                        .history_cache
+                        .load(*session_id, rollout_path)
+                        .await
+                        .map_err(|error| format!("failed to read session history: {error}"))?;
+                    let Some(session) = history.session.clone() else {
+                        return Ok(None);
+                    };
+                    session
                 };
                 // Durable history may still say InProgress after a crash; live
                 // ownership is ActiveTurnRegistry only (same rule as session/read).
@@ -643,11 +651,13 @@ impl ServerRuntime {
         let pending = self.deps.db.list_pending(session_id, QueueType::Turn)?;
         Ok(pending
             .into_iter()
+            .filter(|item| !super::queue_steer::is_parked_input(item))
             .enumerate()
             .map(|(index, item)| {
                 let (input, preview) = queue_entry_content(&item);
                 QueueEntry {
                     delivery: item.delivery(),
+                    delivery_locked: queue_delivery_locked(&item),
                     origin: item.host_message_origin(),
                     queue_item_id: item.id,
                     // 1-based, matching `native_queue_entries` (in-memory
@@ -656,7 +666,7 @@ impl ServerRuntime {
                     input,
                     preview,
                     enqueued_at: item.created_at,
-                    recovery_required: super::queue_steer::requires_queue_review(&item),
+                    recovery_required: false,
                 }
             })
             .collect())

@@ -1,10 +1,23 @@
 //! Single inbox admission serialization point. No await separates durable and live order.
-use super::handlers::queue_steer::{
-    hold_for_review, inbox_head_index, is_parked_host_input, requires_queue_review,
-};
+use super::handlers::queue_steer::inbox_head_index;
 use super::*;
 
 impl ServerRuntime {
+    /// Call under the state-change gate. Only a new human admission may wake a stopped FIFO.
+    pub(super) fn persist_human_inbox_item(
+        &self,
+        session_id: SessionId,
+        ephemeral: bool,
+        inbox: &Arc<std::sync::Mutex<std::collections::VecDeque<devo_protocol::PendingInputItem>>>,
+        item: &devo_protocol::PendingInputItem,
+    ) -> anyhow::Result<bool> {
+        let admitted = self.persist_inbox_item(session_id, ephemeral, inbox, item)?;
+        if admitted {
+            self.resume_background_input(session_id);
+        }
+        Ok(admitted)
+    }
+
     pub(super) fn persist_inbox_item(
         &self,
         session_id: SessionId,
@@ -61,6 +74,11 @@ impl ServerRuntime {
             .is_none_or(|turn| turn.turn_id() != turn_id)
             || handle.queue_steer_closed(turn_id)
             || self.background_input_suspended(session_id)
+            || self
+                .active_turns
+                .cancel_token(session_id)
+                .await
+                .is_some_and(|token| token.is_cancelled())
         {
             return Ok(());
         }
@@ -72,7 +90,16 @@ impl ServerRuntime {
             let mut claimed = Vec::new();
             while let Some(index) = inbox_head_index(&queue) {
                 let item = &queue[index];
-                if item.delivery() != HostMessageDelivery::Steer || requires_queue_review(item) {
+                if item.delivery() != HostMessageDelivery::Steer
+                    || (item.host_message_origin().is_some()
+                        && reservation.max_turns.is_some_and(|limit| {
+                            reservation
+                                .active_turn
+                                .as_ref()
+                                .is_some_and(|turn| turn.native.sequence >= limit)
+                        }))
+                    || super::inbox_session_command::InboxSessionCommand::from_item(item).is_some()
+                {
                     break;
                 }
                 if !reservation.ephemeral
@@ -184,20 +211,6 @@ impl ServerRuntime {
 impl ServerRuntime {
     /// Restore a claimed but unstarted input as an explicit FIFO barrier.
     /// The durable claim is retained: recovery must never silently execute it.
-    pub(super) async fn restore_claimed_inbox_head(
-        self: &Arc<Self>,
-        session_id: SessionId,
-        item: devo_protocol::PendingInputItem,
-        turn_id: TurnId,
-    ) {
-        let Some(handle) = self.session(session_id).await else {
-            return;
-        };
-        let _gate = handle.lock_state_change().await;
-        self.restore_claimed_inbox_head_locked(session_id, item, turn_id)
-            .await;
-    }
-
     /// Caller already holds the session state-change gate.
     pub(super) async fn restore_claimed_inbox_head_locked(
         self: &Arc<Self>,
@@ -230,12 +243,9 @@ impl ServerRuntime {
 }
 
 impl ServerRuntime {
-    /// Caller holds the admission gate. Park interrupted deliveries and report
-    /// whether the queue must stop draining.
-    pub(super) async fn hold_ineligible_inbox_head(
-        self: &Arc<Self>,
-        session_id: SessionId,
-    ) -> bool {
+    /// Caller holds the admission gate. A Stop leaves the whole FIFO intact;
+    /// a max-turn limit also leaves waiting input in place without claiming it.
+    pub(super) async fn inbox_dispatch_suspended(&self, session_id: SessionId) -> bool {
         let Some(reservation) = self.session_turn_reservation_snapshot(session_id).await else {
             return true;
         };
@@ -252,83 +262,19 @@ impl ServerRuntime {
         if !reached && !suspended {
             return false;
         }
-        let (ids, storage_blocked) = {
-            let mut queue = reservation
+        if let Some(parent) = reservation.summary.parent_session_id() {
+            let queue = reservation
                 .pending_turn_queue
                 .lock()
                 .expect("pending queue mutex poisoned");
-            if queue.is_empty() {
-                return false;
-            }
-            let mut ids = Vec::new();
-            let mut storage_blocked = false;
-            for item in queue.iter_mut() {
-                if !reached {
-                    if is_parked_host_input(item) {
-                        continue;
-                    }
-                    if requires_queue_review(item)
-                        || item.host_message_origin().is_none()
-                        || item
-                            .metadata
-                            .as_ref()
-                            .is_some_and(|metadata| metadata.get("goalContinuation").is_some())
-                    {
-                        break;
-                    }
-                }
-                let mut held = item.clone();
-                hold_for_review(&mut held);
-                held.metadata
-                    .as_mut()
-                    .and_then(serde_json::Value::as_object_mut)
-                    .expect("hold metadata object")
-                    .insert(
-                        if reached {
-                            "maxTurnsReached"
-                        } else {
-                            "ownerInterrupted"
-                        }
-                        .into(),
-                        true.into(),
-                    );
-                if !reservation.ephemeral {
-                    let persisted = self.deps.db.update_pending_content(
-                        &session_id,
-                        crate::db::QueueType::Turn,
-                        &held,
-                    );
-                    if !matches!(persisted, Ok(true)) {
-                        tracing::error!(%session_id, item_id = %item.id, ?persisted, "failed to persist held inbox input");
-                        if !reached {
-                            storage_blocked = true;
-                            break;
-                        }
-                    }
-                }
-                *item = held;
-                ids.push(item.id);
-            }
-            (ids, storage_blocked)
-        };
-        if let Some(parent) = reservation.summary.parent_session_id() {
-            for id in &ids {
+            for item in queue.iter() {
                 self.complete_background_work(
                     parent,
-                    format!("agent:{session_id}:queued:{id}"),
+                    format!("agent:{session_id}:queued:{}", item.id),
                     String::new(),
                 );
             }
         }
-        for id in ids {
-            self.broadcast_queue_updated(
-                session_id,
-                devo_protocol::native::queue::QueueChange::Updated,
-                id,
-                None,
-            )
-            .await;
-        }
-        reached || storage_blocked
+        true
     }
 }

@@ -8,6 +8,10 @@ use devo_protocol::{PendingInputItem, PendingInputKind};
 use crate::execution::RuntimeSession;
 use crate::runtime::session_actor::SessionActorState;
 
+pub(super) const PROCESS_EXITED_DURING_TURN: &str = "Application shut down during this turn.";
+pub(super) const PROCESS_LOST_DURING_TURN: &str =
+    "Execution was lost while the application was not running.";
+
 impl ServerRuntime {
     /// Replays one rollout file and applies SQLite side effects for a single session.
     pub(crate) async fn hydrate_runtime_session(
@@ -15,6 +19,28 @@ impl ServerRuntime {
         session_id: SessionId,
         rollout_path: &Path,
     ) -> anyhow::Result<RuntimeSession> {
+        if let Some(mut session) = self
+            .rollout_store
+            .idle_session(rollout_path, session_id, &self.deps)
+            .await?
+        {
+            self.apply_persisted_session_side_effects_with_history(session_id, &mut session, None)
+                .await?;
+            return Ok(session);
+        }
+        if let Some((mut session, history)) = self
+            .rollout_store
+            .projected_runtime(rollout_path, session_id, &self.deps)
+            .await?
+        {
+            self.apply_persisted_session_side_effects_with_history(
+                session_id,
+                &mut session,
+                Some(&history),
+            )
+            .await?;
+            return Ok(session);
+        }
         // Share one parsed projection with downstream restore work and Native
         // history pages while the rollout remains unchanged.
         let history = self
@@ -156,8 +182,13 @@ impl ServerRuntime {
 
         // The SQLite stats row is only a cache. Replay every admitted call,
         // including requests persisted before a crashed turn ever finalized.
-        self.usage_ledger.load_session(session_id)?;
-        if let Some(usage) = self.usage_ledger.session_usage(session_id) {
+        let accounting = if runtime_session.deferred_history {
+            self.usage_ledger.summary_for_read(session_id)?
+        } else {
+            self.usage_ledger.load_session(session_id)?;
+            self.usage_ledger.loaded_summary(session_id)
+        };
+        if let Some(usage) = accounting.usage {
             runtime_session.summary.usage = usage.clone();
             let mut core = runtime_session.core_session.lock().await;
             core.total_input_tokens = usage.total.input_tokens as usize;
@@ -165,15 +196,15 @@ impl ServerRuntime {
             core.total_tokens = usage.total.total_tokens as usize;
             core.total_cache_creation_tokens = usage.total.cache_creation_input_tokens as usize;
             core.total_cache_read_tokens = usage.total.cache_read_input_tokens as usize;
-            if let Some(latest) = self.usage_ledger.latest_query(session_id) {
+            if let Some(latest) = accounting.latest {
                 // Compaction lowers context without a TurnQuery. Compare durable
                 // checkpoint/call order, not equal counters (two requests may
                 // report identical usage on opposite sides of a compaction).
-                if self.usage_ledger.query_after_context_checkpoint(session_id)
+                if accounting.after_checkpoint
                     || runtime_session.summary.last_context_occupancy.is_none()
                 {
                     runtime_session.summary.last_context_occupancy = None;
-                    if let Some(input) = self.usage_ledger.latest_input(session_id) {
+                    if let Some(input) = accounting.latest_input {
                         core.last_input_tokens = input as usize;
                     }
                     core.last_turn_tokens = latest.display_total_tokens() as usize;
@@ -199,9 +230,9 @@ impl ServerRuntime {
             }
         }
 
-        // A receipt proves admission, not consumption. Recover these rows
-        // before legacy replay, without inferring execution from user bubbles.
-        self.deps.db.recover_interrupted_queue_steers(&session_id)?;
+        // Reconcile claimed inputs before loading the waiting FIFO. A started
+        // turn owns its input; an unstarted new-turn claim can run on resume.
+        self.deps.db.reconcile_queue_claims(&session_id, history)?;
 
         // Restore the turn queue non-destructively: SQLite stays the durable
         // mirror until items are consumed or removed, so a restart before the
@@ -352,37 +383,46 @@ impl ServerRuntime {
         Ok(())
     }
 
-    /// Hydrates the child sessions of `root_session_id` that are not yet
-    /// resident.
-    ///
-    /// A child turn parked on an approval checkpoint when the process died
-    /// can only recover if the child session is hydrated: hydration is what
-    /// re-registers its waiting-approval lane
-    /// (`restore_waiting_approvals_from_rollout`), which the resume-time
-    /// reissue then delivers to the controlling client. Children otherwise
-    /// load lazily (only when a parent tool awaits them), so without this
-    /// the approval — and any parent flow waiting on the child — stays
-    /// stuck forever after a server restart.
+    /// Only cold children with unfinished work or pending controls require
+    /// actors before the parent can reissue approvals and questions.
     pub(crate) async fn hydrate_child_sessions_for_approval_recovery(
         self: &Arc<Self>,
         root_session_id: SessionId,
     ) {
-        let children = match self.deps.db.list_sessions() {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|row| row.parent_session_id == Some(root_session_id))
-                .map(|row| row.session_id)
-                .collect::<Vec<_>>(),
+        let Ok(_admission) = self.begin_lifecycle_operation(root_session_id).await else {
+            return;
+        };
+        let mut children = match self.deps.db.direct_agent_ids(root_session_id) {
+            Ok(children) => children,
             Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "failed to list child sessions for approval recovery"
-                );
+                tracing::warn!(%error, "failed to list child sessions for approval recovery");
                 return;
             }
         };
+        {
+            let sessions = self.sessions.lock().await;
+            children.retain(|id| !sessions.contains_key(id));
+        }
+        if children.is_empty() {
+            return;
+        }
+        let store = self.rollout_store();
+        let db = self.deps_db();
+        let children_to_scan = children.clone();
+        let mut finished = tokio::task::spawn_blocking(move || {
+            store.finished_children(root_session_id, &children_to_scan, &db)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot read child roster; falling back to full replay");
+            HashMap::new()
+        });
         for child_session_id in children {
-            if self.session(child_session_id).await.is_some() {
+            if let Some((child, dir)) = finished.remove(&child_session_id) {
+                self.restore_child_registry_entry(child, dir.as_deref())
+                    .await;
                 continue;
             }
             match Arc::clone(self)
@@ -412,8 +452,6 @@ impl ServerRuntime {
         tracing::info!(session_count = sessions.len(), "loaded persisted sessions");
 
         for (session_id, mut runtime_session) in sessions {
-            self.apply_persisted_session_side_effects(session_id, &mut runtime_session)
-                .await?;
             // Cross-process lock: a rollout owned by a live Devo process is
             // skipped (its owner holds the authoritative state); bulk restore
             // continues with the rest instead of failing.
@@ -443,6 +481,8 @@ impl ServerRuntime {
                 }
                 None => None,
             };
+            self.apply_persisted_session_side_effects(session_id, &mut runtime_session)
+                .await?;
             if runtime_session.summary.parent_session_id().is_none() {
                 self.insert_root_session_actor(runtime_session, session_lock)
                     .await
@@ -484,7 +524,7 @@ impl ServerRuntime {
             session_id,
             saved.recovery.turn_id,
             devo_core::durable_execution::RecoveryDisposition::Available,
-            "Execution was lost while the application was not running.",
+            PROCESS_LOST_DURING_TURN,
         )
         .await?;
         self.broadcast_recovery_state(session_id).await;
@@ -548,7 +588,7 @@ impl ServerRuntime {
                     session_id,
                     turn_id,
                     devo_core::durable_execution::RecoveryDisposition::Available,
-                    "Application shut down during this turn.",
+                    PROCESS_EXITED_DURING_TURN,
                 )
                 .await
             {

@@ -232,3 +232,182 @@ async fn session_interrupt_cancels_a_drained_followup_turn() -> Result<()> {
 async fn session_interrupt_preserves_idle_queue_push_cancellation() -> Result<()> {
     assert_queued_turn_interrupt(QueuedStart::IdlePush).await
 }
+
+#[tokio::test]
+async fn queued_session_commands_run_at_the_idle_head_before_later_input() -> Result<()> {
+    let data_root = TempDir::new()?;
+    let provider = Arc::new(GatedQueuedProvider {
+        scripted: support::ScriptedProvider::new([support::ScriptedProvider::completed(
+            "first turn finished",
+        )]),
+        requests: AtomicUsize::new(0),
+        first_started: Semaphore::new(0),
+        finish_first: Semaphore::new(0),
+        queued_started: Semaphore::new(0),
+        queued_start: QueuedStart::AfterFirstTurn,
+    });
+    let runtime = support::build_runtime(data_root.path(), Arc::clone(&provider) as _)?;
+    let (connection_id, mut notifications) = support::initialize_connection(&runtime).await?;
+    let session_id =
+        support::start_parent_session(&runtime, connection_id, data_root.path()).await?;
+    let rpc = |method, params| {
+        runtime.handle_incoming(
+            connection_id,
+            json!({"id": 99, "method": method, "params": params}),
+        )
+    };
+    let subscribed = rpc(
+        "subscription/create",
+        json!({
+            "selectors": [{"kind": "session", "sessionId": session_id}], "includeSnapshot": false
+        }),
+    )
+    .await
+    .context("subscribe")?;
+    assert_eq!(subscribed.get("error"), None, "{subscribed}");
+    let first = support::start_turn_with_approval_policy(
+        &runtime,
+        connection_id,
+        session_id,
+        "first gated turn",
+        Some("never"),
+    )
+    .await?;
+    timeout(Duration::from_secs(15), provider.first_started.acquire())
+        .await??
+        .forget();
+
+    let mut queue_ids = Vec::new();
+    for (index, (method, text, session_command, delivery)) in [
+        ("turn/steer", "/COMPACT keep decisions", true, "steer"),
+        (
+            "session/queue/push",
+            "/refine rollback nonexistent-id",
+            true,
+            "followUp",
+        ),
+        (
+            "session/queue/push",
+            "/compact edited initially",
+            true,
+            "followUp",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut params = json!({
+            "sessionId": session_id, "input": [{"type": "text", "text": text}],
+            "sessionCommand": session_command, "idempotencyKey": format!("queued-command-{index}"),
+        });
+        if method == "turn/steer" {
+            params["expectedTurnId"] = json!(first.turn.id);
+        }
+        let response = rpc(method, params).await.context("queue response")?;
+        assert_eq!(response.get("error"), None, "{response}");
+        let entry = &response["result"]["entry"];
+        assert_eq!(
+            (&entry["delivery"], &entry["position"]),
+            (&json!(delivery), &json!(index + 1))
+        );
+        queue_ids.push(entry["queueItemId"].clone());
+    }
+    let edited = rpc(
+        "session/queue/update",
+        json!({
+            "sessionId": session_id, "queueItemId": queue_ids[2],
+            "input": [{"type": "text", "text": "ordinary edited follow-up"}]
+        }),
+    )
+    .await
+    .context("edit queued command")?;
+    assert_eq!(edited.get("error"), None, "{edited}");
+    let queued = rpc("session/queue/list", json!({"sessionId": session_id}))
+        .await
+        .context("list queue")?;
+    let entries = queued["result"]["entries"]
+        .as_array()
+        .context("queue list entries")?;
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry["queueItemId"].clone())
+            .collect::<Vec<_>>(),
+        queue_ids
+    );
+
+    provider.finish_first.add_permits(1);
+    let mut drained = Vec::new();
+    let mut compaction = None;
+    let mut echoed = Vec::new();
+    let mut refinement_finished = false;
+    timeout(Duration::from_secs(20), async {
+        while let Some(event) = notifications.recv().await {
+            let p = &event["params"];
+            if event["method"] == "queue/sessionCommandStarted" {
+                assert_eq!(p["sessionId"], json!(session_id));
+                echoed.push((p["queueItemId"].clone(), p["text"].clone()));
+            }
+            if event["method"] == "turn/started" && p["turn"]["kind"] == "compaction" {
+                assert_eq!(
+                    compaction.replace(p["turn"]["id"].clone()),
+                    None,
+                    "only one compaction may run"
+                );
+            }
+            if event["method"] == "item/completed"
+                && p["item"]["item"]["code"] == "refinement_not_applied"
+            {
+                refinement_finished = true;
+            }
+            if event["method"] == "item/completed" && p["item"]["item"]["type"] == "userMessage" {
+                assert!(
+                    p["item"]["item"]["content"]
+                        .to_string()
+                        .find("/compact")
+                        .is_none()
+                );
+                assert!(
+                    p["item"]["item"]["content"]
+                        .to_string()
+                        .find("/refine")
+                        .is_none()
+                );
+            }
+            if event["method"] == "queue/updated" && p["change"] == "drained" {
+                let id = p["queueItemId"].clone();
+                if id == queue_ids[0] {
+                    assert_eq!(compaction, Some(p["startedTurnId"].clone()));
+                }
+                if id == queue_ids[2] {
+                    assert!(
+                        refinement_finished,
+                        "refinement must finish before starting the next input"
+                    );
+                }
+                drained.push(id);
+                if drained.len() == 3 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .context("queued commands and edited follow-up did not drain")?;
+    assert_eq!(drained, queue_ids);
+    assert_eq!(
+        echoed,
+        vec![
+            (queue_ids[0].clone(), json!("/COMPACT keep decisions")),
+            (
+                queue_ids[1].clone(),
+                json!("/refine rollback nonexistent-id")
+            ),
+        ]
+    );
+    timeout(Duration::from_secs(15), provider.queued_started.acquire())
+        .await??
+        .forget();
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
+    Ok(())
+}

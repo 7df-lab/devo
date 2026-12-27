@@ -90,7 +90,7 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 	private readonly viewport: MenuViewportProvider;
 	private readonly getHeaderRows: () => number;
 	private readonly inline: boolean;
-	private readonly emptyMessage?: string;
+	private emptyMessage?: string;
 
 	constructor(
 		mode: "login" | "logout",

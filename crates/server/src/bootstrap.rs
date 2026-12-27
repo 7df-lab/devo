@@ -31,6 +31,8 @@ use crate::transport::DEFAULT_WEBSOCKET_BIND_ADDRESS;
 use crate::transport::InternalProxyControl;
 use crate::transport::InternalProxyEndpoint;
 
+mod startup;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ServerTransportMode {
     Config,
@@ -330,12 +332,21 @@ pub async fn run_server_process(
     tracing::info!(db_path = %db_path.display(), "opening database");
     let db = Arc::new(Database::open(db_path)?);
 
-    // A due job must not be retired as missing while the durable journal index
-    // is still rebuilding. Finish recovery before constructing the wake loop.
-    let index_store =
+    let rollout_store =
         crate::persistence::RolloutStore::new(resolver.user_config_dir(), Some(Arc::clone(&db)));
+    // The TUI forwards the CLI's explicit resume ID to the stdio server.
+    // This is a priority hint only. Protocol admission and trust are unchanged.
+    let resume = (args.transport == ServerTransportMode::Stdio)
+        .then(|| std::env::var("DEVO_RESUME_SESSION_ID").ok())
+        .flatten()
+        .filter(|id| !id.is_empty())
+        .map(devo_core::SessionId::from_string);
+    let index_store = rollout_store.clone();
     let index_db = Arc::clone(&db);
-    tokio::task::spawn_blocking(move || index_store.index_rollout_metadata(&index_db)).await??;
+    let discovery = tokio::task::spawn_blocking(move || {
+        startup::Discovery::prepare(&index_store, &index_db, resume)
+    })
+    .await??;
 
     let registry = Arc::new(registry);
     let provider_router = Arc::clone(&provider.provider_router);
@@ -356,8 +367,12 @@ pub async fn run_server_process(
     let mut deps = ServerRuntimeDependencies::new(process_context, db);
     deps.reload_mcp_from_disk = true;
     deps.tui_mcp_snapshot = std::sync::Mutex::new(tui_mcp);
-    let runtime =
-        ServerRuntime::with_protocols(resolver.user_config_dir(), deps, args.protocols.clone());
+    let runtime = ServerRuntime::with_rollout_store(
+        resolver.user_config_dir(),
+        deps,
+        args.protocols.clone(),
+        rollout_store,
+    );
     // Serve user-configured models immediately; network updates never delay startup.
     {
         let runtime = runtime.clone();
@@ -375,31 +390,8 @@ pub async fn run_server_process(
             serde_json::Map::from_iter([("trigger".to_string(), serde_json::json!("init"))]),
         )
         .await;
-    // Delivery-log reconciliation (08 §7): backfill event_log rows a crash
-    // prevented the append path from writing. Runs in the background;
-    // session/list correctness never depends on it.
-    {
-        let rollout_store = runtime.rollout_store();
-        let db = runtime.deps_db();
-        tokio::task::spawn_blocking(move || {
-            match crate::event_reconcile::reconcile_event_log(&rollout_store, &db) {
-                Ok(stats) => {
-                    if stats.rows_inserted > 0 || stats.files_damaged > 0 {
-                        tracing::info!(
-                            rows_inserted = stats.rows_inserted,
-                            files_damaged = stats.files_damaged,
-                            "event_log reconciliation completed"
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "event_log reconciliation failed");
-                }
-            }
-        });
-    }
-
     let shutdown_signal = tokio_util::sync::CancellationToken::new();
+    let _migration = discovery.start_background(Arc::clone(&runtime), shutdown_signal.clone());
     let internal_proxy_control = if args.transport == ServerTransportMode::Daemon {
         InternalProxyControl::daemon(shutdown_signal.clone())
     } else {

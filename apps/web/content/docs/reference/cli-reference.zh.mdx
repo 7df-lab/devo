@@ -84,15 +84,18 @@ devo server --protocols native,acp
 
 如果 singleton 已经运行，再次执行 `devo server` 会把请求的 protocols 合并到当前集合中。Protocols 会一直保持启用，直到 server 重启。使用 `devo server --status` 可以查看状态且不会修改 protocol 集合。
 
-## Health Check
+## MCP servers and skills
 
-诊断配置、provider connectivity 和系统健康：
+Use `--scope project` in the project directory or `--scope global` (the default)
+for the current user. Each command operates on one scope. Both support `add`,
+`list`, `enable`, `disable` and `remove`.
 
 ```bash
-devo doctor
+devo mcp add --scope project docs --transport http http://localhost:8080/mcp
+devo mcp list --scope project
+devo skill add ./review
+devo skill list
 ```
-
-修改 provider config、credentials 或本地 tool setup 后运行它。
 
 ## Upgrade
 

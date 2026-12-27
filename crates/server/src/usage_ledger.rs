@@ -1,5 +1,6 @@
 mod journal;
 mod projection;
+mod summary;
 mod totals;
 
 use chrono::Utc;
@@ -78,47 +79,22 @@ impl UsageLedger {
     /// records; the index also finds pre-upgrade independent child journals.
     pub(crate) fn load_session(&self, session_id: SessionId) -> Result<()> {
         let mut state = self.state.lock().expect("usage ledger lock");
-        let rows = self.db.list_sessions()?;
-        let mut ids = std::collections::HashSet::from([session_id]);
-        // Include the actual agent ancestors and descendants, never user forks.
-        loop {
-            let count = ids.len();
-            for row in &rows {
-                if row.agent_path.is_some()
-                    && let Some(parent) = row.parent_session_id
-                    && (ids.contains(&parent) || ids.contains(&row.session_id))
-                {
-                    ids.insert(parent);
-                    ids.insert(row.session_id);
-                }
-            }
-            if ids.len() == count {
-                break;
-            }
-        }
-        for id in ids {
-            let Some(index) = self.db.get_session_index(&id)? else {
-                continue;
-            };
-            // New child metadata may be appended to an already-loaded root file.
-            let parent = index
-                .session
-                .clone()
-                .into_native_session()
-                .parent
-                .map(|parent| {
-                    let devo_protocol::native::session::SessionParent::Agent { session_id, .. } =
-                        parent;
-                    session_id
-                });
+        let mut paths = std::collections::BTreeSet::new();
+        for source in self.db.usage_sources(session_id)? {
             state
                 .projection
-                .register_session(id, parent, index.session.updated_at);
-            let Some(path) = index.rollout_path else {
-                continue;
-            };
+                .register_session(source.id, source.parent, source.updated_at);
+            if let Some(path) = source.rollout_path {
+                paths.insert(path);
+            }
+        }
+        // A root and all its modern descendants share one physical journal.
+        // Register every owner above, then open each journal only once.
+        for path in paths {
             let mut cursor = state.loaded_paths.remove(&path).unwrap_or_default();
-            let replay = cursor.read_new(&path, |line| state.projection.observe(line));
+            let replay = cursor.read_indexed(&path, Some(&self.rollout_store), |line| {
+                state.projection.observe(line);
+            });
             state.loaded_paths.insert(path, cursor);
             replay?;
         }
@@ -166,6 +142,7 @@ impl UsageLedger {
             .turn(session_id, turn_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn query_after_context_checkpoint(&self, session_id: SessionId) -> bool {
         self.state
             .lock()
@@ -174,6 +151,7 @@ impl UsageLedger {
             .query_after_context_checkpoint(session_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn latest_input(&self, session_id: SessionId) -> Option<u64> {
         self.state
             .lock()
@@ -532,5 +510,7 @@ impl Stream for MeteredStream {
     }
 }
 
+#[cfg(test)]
+mod load_tests;
 #[cfg(test)]
 mod tests;

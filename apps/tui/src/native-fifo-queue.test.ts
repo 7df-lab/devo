@@ -26,9 +26,28 @@ test("queue browsing follows admission order instead of regrouping delivery lane
   const queue = { steering: ["first", "third"], followUp: ["second"], ordered };
   assert.equal(selection.move(queue, "draft", -1), "third");
   assert.deepEqual(selection.selected, { id: "c", lane: "steering", index: 1, text: "third" });
-  assert.equal(selection.refreshAt(queue, "steering", 1, "third"), undefined);
+  assert.equal(selection.refreshAt(queue, "steering", 1, "third"), true);
   assert.equal(selection.move(queue, "third", -1), "second");
   assert.equal(selection.move(queue, "second", -1), "first");
+});
+
+test("a selected input survives earlier queue consumption but not replacement", () => {
+  const selection = new QueueSelection();
+  const queue = {
+    steering: ["first", "third"], followUp: ["second"],
+    ordered,
+  };
+  assert.equal(selection.move(queue, "draft", -1), "third");
+  const shortened = { ...queue, steering: ["third"], ordered: queue.ordered.slice(1) };
+  assert.equal(selection.refreshAt(shortened, "steering", 1, "third"), true);
+  assert.deepEqual(selection.selected, { id: "c", lane: "steering", index: 0, text: "third" });
+  const replaced = { ...shortened, ordered: shortened.ordered.map(item => item.id === "c" ? { ...item, id: "new-id" } : item) };
+  assert.equal(selection.refreshAt(replaced, "steering", 0, "third"), false);
+  assert.equal(selection.selected, undefined);
+  assert.equal(selection.isBrowsing, true);
+  assert.equal(selection.move(replaced, "third", -1), undefined);
+  assert.equal(selection.move(replaced, "third", 1), "draft");
+  assert.equal(selection.isBrowsing, false);
 });
 
 test("accepted steering remains visible until server consumption; editing never removes and requeues", async () => {

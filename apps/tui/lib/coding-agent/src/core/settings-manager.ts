@@ -162,7 +162,6 @@ export interface Settings {
 	enableBuiltinSkills?: boolean; // default: true - load built-in skills shipped with Devo
 	terminal?: TerminalSettings;
 	images?: ImageSettings;
-	enabledModels?: string[]; // Model patterns for cycling (same format as --models CLI flag)
 	treeFilterMode?: "default" | "no-tools" | "user-only" | "labeled-only" | "all"; // Default: "user-only"
 	conversationDetail?: ConversationDetailSetting; // User-level TUI transcript detail preference; default: collapsed
 	thinkingBudgets?: ThinkingBudgetsSettings; // Custom token budgets for thinking levels
@@ -1212,10 +1211,6 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getEnabledModels(): string[] | undefined {
-		return this.settings.enabledModels;
-	}
-
 	/** MCP execution is intentionally restricted to user/global settings. */
 	getGlobalMcpServers(): Record<string, McpServerConfig> | undefined {
 		return structuredClone(this.globalSettings.mcpServers);
@@ -1238,12 +1233,6 @@ export class SettingsManager {
 		this.markModified("mcpServers", name);
 		this.save();
 		return true;
-	}
-
-	setEnabledModels(patterns: string[] | undefined): void {
-		this.globalSettings.enabledModels = patterns;
-		this.markModified("enabledModels");
-		this.save();
 	}
 
 	getTreeFilterMode(): "default" | "no-tools" | "user-only" | "labeled-only" | "all" {

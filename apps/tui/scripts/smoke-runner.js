@@ -210,7 +210,7 @@ async function run() {
     // The isolated test home has no saved approvals; admit only this test repo.
     await waitFor("workspace trust", (_events, text) => text.includes("Trust this workspace?"));
     mux(["send-keys", "-t", session, "Down", "Enter"]);
-    await waitFor("ready chat chrome", (events, text) => rpcSucceeded(events, "session/new") && text.includes("Subagents") && text.includes("Scheduled") && text.includes("Shells"));
+    await waitFor("ready chat chrome", (events, text) => rpcSucceeded(events, "session/new") && /subagents/i.test(text) && /scheduled/i.test(text) && /shells/i.test(text));
     console.log("=== boot ===\n" + pane);
     switch (scenario) {
       case "T1": break;
@@ -405,6 +405,10 @@ async function run() {
         await waitFor("own turn interrupted and live abort visible", events => events.some(event => event.method === "turn/completed"
           && event.payload?.params?.turn?.id === original.id && event.payload.params.turn.status === "interrupted")
           && screen().includes("Operation aborted"));
+        const live = screen();
+        if (live.match(/Operation aborted/g)?.length !== 1 || live.match(/ABORT_PARTIAL_MARKER/g)?.length !== 1) {
+          throw new Error(`Expected a single live abort and partial reply: ${live}`);
+        }
         const cloneStart = records().length;
         await send("/clone");
         await waitFor("clone clears original UI", events => rpcSucceeded(events.slice(cloneStart), "session/fork") && screen().includes("Cloned to new session"));

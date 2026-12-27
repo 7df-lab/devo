@@ -16,6 +16,7 @@ export function queuedMessageLaneDeliveryPolicy(lane: QueuedMessageLane): Delive
 export type QueuedMessageMutation = (
 	| { type: "delete" }
 	| { type: "move"; direction: -1 | 1 }
+	| { type: "delivery"; delivery: OrderedQueuedMessage["delivery"]; queueItemId: string }
 	| { type: "replace"; text: string; images?: ImageContent[]; lane: QueuedMessageLane }
 ) & { queueItemId?: string };
 export type QueuedMessageMutationStatus = "applied" | "rejected" | "invalid";
@@ -26,10 +27,14 @@ export interface OrderedQueuedMessage {
 	preview?: string;
 	/** False when the editor cannot round-trip the complete queued payload. */
 	editable?: boolean;
+	/** True for user payloads that can change delivery but cannot be re-encoded by the editor. */
+	deliveryEditable?: true;
+	/** The daemon owns delivery for session commands and other fixed-mode inputs. */
+	deliveryLocked?: true;
 	delivery: "steer" | "followUp";
 	blocked: boolean;
-	/** Consumption is uncertain after recovery; never retry automatically. */
-	recoveryRequired?: boolean;
+	/** An older daemon still reports this entry as waiting and unavailable for mutation. */
+	waitingReadOnly?: true;
 }
 
 export interface SessionActionSnapshot {

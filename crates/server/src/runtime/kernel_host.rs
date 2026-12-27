@@ -104,6 +104,8 @@ pub async fn dispatch_host_request_with_bridge(bridge: &HostBridge, data: Value)
         }
         "rlm.run" => super::kernel_host_models::spawn(bridge, &params).await,
         "rlm.collect" => super::kernel_host_controls::collect(bridge, &params).await,
+        "rlm.queue.list" => super::kernel_host_bridge::handle_queue_list(bridge, &params).await,
+        "rlm.queue.remove" => super::kernel_host_bridge::handle_queue_remove(bridge, &params).await,
         "rlm.progress.note" => super::kernel_host_controls::progress_note(bridge, &params).await,
         "rlm.end_turn" => super::kernel_host_controls::end_turn(bridge).await,
         "rlm.find_models" => super::kernel_host_models::find_models(bridge, &params).await,

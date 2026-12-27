@@ -347,7 +347,7 @@ async fn background_steering_does_not_overtake_an_explicit_followup() -> Result<
 }
 
 #[tokio::test]
-async fn background_after_owner_interrupt_stays_held_until_explicit_retry() -> Result<()> {
+async fn background_after_owner_interrupt_waits_for_new_human_input() -> Result<()> {
     let home = tempfile::tempdir()?;
     let env = BackgroundEnv::new(home.path()).await?;
     let interrupted = env
@@ -371,28 +371,25 @@ async fn background_after_owner_interrupt_stays_held_until_explicit_retry() -> R
         .list_pending(&env.session, QueueType::Turn)?
         .remove(0);
     assert_eq!(item.delivery(), HostMessageDelivery::Steer);
-    assert!(super::super::handlers::queue_steer::requires_queue_review(
+    assert!(!super::super::handlers::queue_steer::requires_queue_review(
         &item
     ));
-    assert_eq!(
-        item.metadata.as_ref().context("metadata")?["ownerInterrupted"],
-        json!(true)
-    );
     env.runtime.drain_queue_if_idle(env.session).await;
     assert!(env.provider.requests.lock().unwrap().is_empty());
-    let retried = env
+    let wake = env
         .runtime
         .handle_incoming(
             env.connection,
             json!({
-                "id": 5, "method": "session/queue/retry", "params": {
-                    "sessionId": env.session, "queueItemId": item.id
+                "id": 5, "method": "turn/steer", "params": {
+                    "sessionId": env.session, "expectedTurnId": TurnId::new(),
+                    "idempotencyKey": "wake", "input": [{"type": "text", "text": "wake input"}]
                 }
             }),
         )
         .await
-        .context("retry held background")?;
-    assert!(retried.get("error").is_none(), "{retried}");
+        .context("wake stopped queue")?;
+    assert_eq!(wake["result"]["entry"]["position"], 2, "{wake}");
     tokio::time::timeout(
         Duration::from_secs(/*secs*/ 15),
         env.provider.started.acquire(),

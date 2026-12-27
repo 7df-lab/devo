@@ -228,6 +228,77 @@ async fn concurrent_sibling_spawns_cannot_share_a_routing_address() -> Result<()
     Ok(())
 }
 
+async fn wait_for_finished_child(runtime: &ServerRuntime, child: SessionId) -> Result<()> {
+    let handle = runtime.session(child).await.context("child actor")?;
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        loop {
+            if !runtime.active_turns.has_session(child).await
+                && let Some(snapshot) = handle.turn_reservation_snapshot().await
+                && let Some(turn) = snapshot.latest_turn
+                && matches!(
+                    turn.native.status,
+                    devo_protocol::native::turn::TurnStatus::Completed
+                        | devo_protocol::native::turn::TurnStatus::Failed
+                        | devo_protocol::native::turn::TurnStatus::Interrupted
+                )
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_child_actions_load_only_the_addressed_actor() -> Result<()> {
+    let home = TempDir::new()?;
+    let (first, root) = family(&home).await?;
+    let left = first
+        .spawn_agent_inner(task(root, "left"))
+        .await?
+        .child_session_id;
+    let right = first
+        .spawn_agent_inner(task(root, "right"))
+        .await?
+        .child_session_id;
+    wait_for_finished_child(&first, left).await?;
+    wait_for_finished_child(&first, right).await?;
+    let db = first.deps_db();
+    first.shutdown().await;
+    drop(first);
+
+    let runtime = resume_from_index(&home, db, root).await?;
+    assert!(runtime.session(left).await.is_none());
+    assert!(runtime.session(right).await.is_none());
+    let sent = Arc::clone(&runtime)
+        .send_message(devo_protocol::AgentMessageParams {
+            session_id: root,
+            target: "left".to_owned(),
+            message: "Follow up".to_owned(),
+        })
+        .await?;
+    assert_eq!(
+        sent,
+        devo_protocol::AgentMessageResult {
+            delivered: true,
+            task_id: devo_protocol::TaskId::from(left),
+        }
+    );
+    assert!(runtime.session(left).await.is_some());
+    assert!(runtime.session(right).await.is_none());
+    let closed = Arc::clone(&runtime)
+        .close_agent(devo_protocol::CloseAgentParams {
+            session_id: root,
+            target: "right".to_owned(),
+        })
+        .await?;
+    assert!(closed.closed);
+    assert!(runtime.session(right).await.is_some());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cold_nested_coordinator_reclaims_its_workers_before_the_first_spawn() -> Result<()> {
     let home = TempDir::new()?;
@@ -240,15 +311,22 @@ async fn cold_nested_coordinator_reclaims_its_workers_before_the_first_spawn() -
         .spawn_agent_inner(task(lead, "worker"))
         .await?
         .child_session_id;
+    wait_for_finished_child(&first, lead).await?;
     let db = first.deps_db();
     first.shutdown().await;
     drop(first);
 
-    // Resume hydrates the root's children, not its grandchildren.
+    // Resume restores the lead's address. Its first spawn must lazily
+    // restore the lead and reserve the existing worker's name.
     let runtime = resume_from_index(&home, db, root).await?;
-    assert!(runtime.session(lead).await.is_some());
+    assert_eq!(
+        runtime.resolve_child_agent(root, "lead").await?.session_id,
+        lead
+    );
+    assert!(runtime.session(lead).await.is_none());
     assert!(runtime.session(worker).await.is_none());
     let duplicate = runtime.spawn_agent_inner(task(lead, "worker")).await;
+    assert!(runtime.session(lead).await.is_some());
     assert!(
         matches!(&duplicate, Err(ToolCallError::InvalidInput(message)) if message.contains("already in use")),
         "{duplicate:?}"

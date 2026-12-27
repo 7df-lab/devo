@@ -17,6 +17,10 @@ use legacy::{Candidate, Component, LegacyComponent};
 #[derive(Default)]
 pub(super) struct Projection {
     records: HashMap<String, UsageRecord>,
+    // Parent links are immutable per child turn. Index the calls charged to
+    // each turn, including nested agents that may load before their owners.
+    call_owners: HashMap<(SessionId, Option<TurnId>), UsageAttribution>,
+    turn_calls: HashMap<(SessionId, Option<TurnId>), HashSet<String>>,
     sessions: HashSet<SessionId>,
     session_usage_timestamps: HashMap<SessionId, DateTime<Utc>>,
     parents: HashMap<SessionId, SessionId>,
@@ -148,15 +152,8 @@ impl Projection {
     ) -> Option<UsageAttribution> {
         // A resumed/retried child turn keeps its recorded owner even if a new
         // message has since queued work for the same child under another turn.
-        self.records
-            .values()
-            .find(|record| {
-                turn_id.is_some()
-                    && record.session_id == session_id
-                    && record.turn_id == turn_id
-                    && record.parent.is_some()
-            })
-            .and_then(|record| record.parent.clone())
+        turn_id
+            .and_then(|turn| self.call_owners.get(&(session_id, Some(turn))).cloned())
             .or_else(|| self.owners.get(&session_id).cloned())
     }
 
@@ -188,16 +185,70 @@ impl Projection {
             );
         }
         // The terminal record for an attempt is immutable, including unknown usage.
-        let affected = self
-            .legacy_candidates
-            .keys()
-            .copied()
-            .filter(|(session, turn)| self.belongs_to_turn(&record, *session, *turn))
-            .collect::<Vec<_>>();
-        self.records.entry(record.call_id.clone()).or_insert(record);
-        for (session, turn) in affected {
-            self.refresh_legacy(session, turn);
+        let key = (record.session_id, record.turn_id);
+        let mut affected = HashSet::new();
+        if let Some(owner) = &record.parent
+            && let std::collections::hash_map::Entry::Vacant(entry) = self.call_owners.entry(key)
+        {
+            entry.insert(owner.clone());
+            // Descendant records may have arrived from a separate journal
+            // before this connecting edge. Attribute them transitively now.
+            if let Some(earlier) = self.turn_calls.get(&key).cloned() {
+                for call in earlier {
+                    let prior = &self.records[&call];
+                    if prior.session_id != record.session_id {
+                        self.attribute(&call, owner.clone(), &mut affected);
+                    }
+                }
+            }
         }
+        self.turn_calls
+            .entry(key)
+            .or_default()
+            .insert(record.call_id.clone());
+        if let Some(turn) = record.turn_id {
+            affected.insert((record.session_id, turn));
+        }
+        if let Some(owner) = &record.parent {
+            self.attribute(&record.call_id, owner.clone(), &mut affected);
+        }
+        self.records.insert(record.call_id.clone(), record);
+        for (session, turn) in affected {
+            if self.legacy_candidates.contains_key(&(session, turn)) {
+                self.refresh_legacy(session, turn);
+            }
+        }
+    }
+
+    fn attribute(
+        &mut self,
+        call: &str,
+        mut owner: UsageAttribution,
+        affected: &mut HashSet<(SessionId, TurnId)>,
+    ) {
+        let mut visited = HashSet::new();
+        while visited.insert(owner.session_id) {
+            let key = (owner.session_id, owner.turn_id);
+            self.turn_calls
+                .entry(key)
+                .or_default()
+                .insert(call.to_owned());
+            if let Some(turn) = owner.turn_id {
+                affected.insert((owner.session_id, turn));
+            }
+            let Some(next) = self.call_owners.get(&key) else {
+                break;
+            };
+            owner = next.clone();
+        }
+    }
+
+    fn calls_for(&self, session: SessionId, turn: TurnId) -> impl Iterator<Item = &UsageRecord> {
+        self.turn_calls
+            .get(&(session, Some(turn)))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.records[id])
     }
 
     pub(super) fn ancestors(&self, session_id: SessionId) -> Vec<SessionId> {
@@ -368,48 +419,15 @@ impl Projection {
                 .map(|legacy| legacy.totals.clone())
                 .unwrap_or_default(),
         };
-        for record in self.records.values() {
-            if self.belongs_to_turn(record, session_id, turn_id) {
-                let target = if record.purpose == UsagePurpose::TurnQuery {
-                    &mut result.query
-                } else {
-                    &mut result.overhead
-                };
-                add_totals(target, &record_totals(record));
-            }
+        for record in self.calls_for(session_id, turn_id) {
+            let target = if record.purpose == UsagePurpose::TurnQuery {
+                &mut result.query
+            } else {
+                &mut result.overhead
+            };
+            add_totals(target, &record_totals(record));
         }
         result
-    }
-
-    fn belongs_to_turn(
-        &self,
-        record: &UsageRecord,
-        session_id: SessionId,
-        turn_id: TurnId,
-    ) -> bool {
-        if record.session_id == session_id && record.turn_id == Some(turn_id) {
-            return true;
-        }
-        let mut parent = record.parent.as_ref();
-        let mut visited = HashSet::new();
-        while let Some(owner) = parent {
-            if !visited.insert(owner.session_id) {
-                break;
-            }
-            if owner.session_id == session_id && owner.turn_id == Some(turn_id) {
-                return true;
-            }
-            parent = self
-                .records
-                .values()
-                .find(|r| {
-                    r.session_id == owner.session_id
-                        && r.turn_id == owner.turn_id
-                        && r.parent.is_some()
-                })
-                .and_then(|r| r.parent.as_ref());
-        }
-        false
     }
 
     fn observe_context(

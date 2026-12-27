@@ -176,11 +176,13 @@ impl KernelSessionConfig {
 
         let (python, python_path_entries, extra_env) =
             if let Some(bundle) = RuntimeBundle::current() {
-                (
-                    bundle.python,
-                    vec![bundle.python_site],
-                    vec![("PYTHONNOUSERSITE".to_string(), "1".to_string())],
-                )
+                let mut extra_env = vec![("PYTHONNOUSERSITE".to_string(), "1".to_string())];
+                extra_env.extend(bundle.node_environment_overrides(
+                    std::env::var_os("PATH").as_deref(),
+                    std::env::var_os("NODE_PATH").as_deref(),
+                    std::env::var_os("NODE_OPTIONS").as_deref(),
+                ));
+                (bundle.python, vec![bundle.python_site], extra_env)
             } else {
                 let override_source = std::env::var_os("DEVO_RLM_RUNTIME_SRC")
                     .map(PathBuf::from)

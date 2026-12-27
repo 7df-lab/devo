@@ -393,11 +393,12 @@ async fn self_send_cannot_overtake_an_earlier_followup() -> Result<()> {
 }
 
 #[tokio::test]
-async fn self_steer_restart_recovers_claimed_input_and_preserves_later_delivery() -> Result<()> {
+async fn self_steer_restart_does_not_replay_claimed_input_and_preserves_later_delivery()
+-> Result<()> {
     let home = tempfile::tempdir()?;
     let env = SelfMessageEnv::new(home.path()).await?;
     let turn = env.start().await?;
-    let mut claimed = env.send_self("CLAIMED_SELF").await?;
+    let claimed = env.send_self("CLAIMED_SELF").await?;
     env.runtime.claim_inbox_steers(env.session, turn).await?;
     let later = env.send_self("LATER_SELF").await?;
     // Simulate loss after durable claim/history but before model consumption.
@@ -416,51 +417,24 @@ async fn self_steer_restart_recovers_claimed_input_and_preserves_later_delivery(
     runtime.load_persisted_sessions().await?;
     let (connection, _notifications) = initialized_connection(&runtime).await?;
     let restored = runtime.deps.db.list_pending(&session, QueueType::Turn)?;
-    super::handlers::queue_steer::hold_for_review(&mut claimed);
-    let restored_self = restored
-        .iter()
-        .filter(|item| item.host_message_origin().is_some())
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(json!(restored_self), json!([claimed, later]));
-    let snapshot = runtime
-        .session_turn_reservation_snapshot(session)
+    assert!(restored.iter().any(|item| item.id == later.id));
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let listed = runtime
+        .handle_incoming(
+            connection,
+            json!({"id":4,"method":"session/queue/list","params":{"sessionId":session}}),
+        )
         .await
-        .context("restored actor")?;
+        .context("list waiting input")?;
     assert_eq!(
-        json!(
-            snapshot
-                .pending_turn_queue
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        ),
-        json!(restored)
+        listed["result"]["entries"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
     );
-    assert!(provider.requests.lock().unwrap().is_empty());
-    // The interrupted initial request is also a recovery barrier. Removing it
-    // must not make the uncertain self message run without explicit retry.
-    for item in restored
-        .iter()
-        .filter(|item| item.host_message_origin().is_none())
-    {
-        let removed = runtime
-            .handle_incoming(
-                connection,
-                json!({
-                    "id": 4, "method": "session/queue/remove", "params": {
-                        "sessionId": session, "queueItemId": item.id
-                    }
-                }),
-            )
-            .await
-            .context("remove initial recovery input")?;
-        assert!(removed.get("error").is_none(), "{removed}");
-    }
-    runtime.drain_queue_if_idle(session).await;
-    assert!(provider.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        listed["result"]["entries"][0]["queueItemId"],
+        json!(later.id)
+    );
     let recovery = runtime
         .handle_incoming(
             connection,
@@ -480,9 +454,8 @@ async fn self_steer_restart_recovers_claimed_input_and_preserves_later_delivery(
         )
         .await
         .context("explicit recovery retry")?;
-    assert!(retried.get("error").is_none(), "{retried}");
-    // Retrying the claimed message must not implicitly abandon its original
-    // turn. Resolve that separate recovery decision through the Native API.
+    assert!(retried.get("error").is_some(), "{retried}");
+    // Queue compatibility cannot abandon the original turn or replay the claim.
     runtime.drain_queue_if_idle(session).await;
     assert!(provider.requests.lock().unwrap().is_empty());
     let discarded = runtime
@@ -506,23 +479,32 @@ async fn self_steer_restart_recovers_claimed_input_and_preserves_later_delivery(
         .await??
         .forget();
     let next = serde_json::to_string(&provider.requests.lock().unwrap()[0])?;
-    assert!(
-        next.rfind("CLAIMED_SELF").context("retried self")?
-            < next.find("LATER_SELF").context("later self")?
-    );
-    assert!(
-        runtime
-            .deps
-            .db
-            .list_pending(&session, QueueType::Turn)?
-            .is_empty()
-    );
+    assert!(next.contains("LATER_SELF"));
+    let new_turn_id = runtime
+        .runtime_active_turn_id(session)
+        .await
+        .context("new turn")?;
+    assert_ne!(new_turn_id, turn);
+    let history = runtime
+        .load_canonical_history(&json!(8), session)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let new_items = history
+        .items
+        .iter()
+        .filter(|item| item.turn_id == new_turn_id)
+        .collect::<Vec<_>>();
+    let new_items = serde_json::to_string(&new_items)?;
+    // The journaled steer may survive as context, but it must not become a
+    // user message in the new turn or a runnable queue entry.
+    assert!(new_items.contains("LATER_SELF"));
+    assert!(!new_items.contains("CLAIMED_SELF"));
     runtime.shutdown().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn self_send_after_owner_interrupt_stays_held_until_explicit_retry() -> Result<()> {
+async fn self_send_after_owner_interrupt_waits_for_new_human_input() -> Result<()> {
     let home = tempfile::tempdir()?;
     let env = SelfMessageEnv::new(home.path()).await?;
     let interrupted = env
@@ -540,26 +522,23 @@ async fn self_send_after_owner_interrupt_stays_held_until_explicit_retry() -> Re
     assert!(interrupted.get("error").is_none(), "{interrupted}");
     let item = env.send_self("HELD_SELF").await?;
     assert_eq!(item.delivery(), HostMessageDelivery::Steer);
-    assert!(super::handlers::queue_steer::requires_queue_review(&item));
-    assert_eq!(
-        item.metadata.as_ref().context("metadata")?["ownerInterrupted"],
-        json!(true)
-    );
+    assert!(!super::handlers::queue_steer::requires_queue_review(&item));
     env.runtime.drain_queue_if_idle(env.session).await;
     assert!(env.provider.requests.lock().unwrap().is_empty());
-    let retried = env
+    let wake = env
         .runtime
         .handle_incoming(
             env.connection,
             json!({
-                "id": 5, "method": "session/queue/retry", "params": {
-                    "sessionId": env.session, "queueItemId": item.id
+                "id": 5, "method": "turn/steer", "params": {
+                    "sessionId": env.session, "expectedTurnId": TurnId::new(),
+                    "idempotencyKey": "wake", "input": [{"type": "text", "text": "wake input"}]
                 }
             }),
         )
         .await
-        .context("retry held self")?;
-    assert!(retried.get("error").is_none(), "{retried}");
+        .context("wake stopped queue")?;
+    assert_eq!(wake["result"]["entry"]["position"], 2, "{wake}");
     tokio::time::timeout(
         Duration::from_secs(/*secs*/ 15),
         env.provider.started.acquire(),
@@ -575,7 +554,7 @@ async fn self_send_after_owner_interrupt_stays_held_until_explicit_retry() -> Re
 }
 
 #[tokio::test]
-async fn self_at_turn_limit_is_held_while_parent_send_remains_followup() -> Result<()> {
+async fn self_at_turn_limit_waits_while_parent_send_remains_followup() -> Result<()> {
     let home = tempfile::tempdir()?;
     let env = SelfMessageEnv::new(home.path()).await?;
     env.start().await?;
@@ -614,13 +593,9 @@ async fn self_at_turn_limit_is_held_while_parent_send_remains_followup() -> Resu
     let held = env.runtime.deps.db.list_pending(&child, QueueType::Turn)?;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].delivery(), HostMessageDelivery::Steer);
-    assert!(super::handlers::queue_steer::requires_queue_review(
+    assert!(!super::handlers::queue_steer::requires_queue_review(
         &held[0]
     ));
-    assert_eq!(
-        held[0].metadata.as_ref().context("metadata")?["maxTurnsReached"],
-        json!(true)
-    );
     let parent = env
         .runtime
         .deps

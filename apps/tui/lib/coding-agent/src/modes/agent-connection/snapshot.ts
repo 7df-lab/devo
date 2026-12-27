@@ -48,10 +48,6 @@ export function createAgentConnectionState(
 		sessionActions: session.getSessionActionSnapshot(),
 		compactionCount: sessionManager.getEntries().filter((entry) => entry.type === "compaction").length,
 		goal: session.goalState,
-		scopedModels: session.scopedModels.map((scoped) => ({
-			model: toConnectionModel(scoped.model),
-			thinkingLevel: scoped.thinkingLevel,
-		})),
 		activeToolNames: session.getActiveToolNames(),
 		contextUsage: session.getContextUsage(),
 		// Baseline recap; the daemon overlays the live summary when attaching.

@@ -1,4 +1,4 @@
-import { Text, TruncatedText, type Component } from "@earendil-works/pi-tui";
+import { TruncatedText, type Component } from "@earendil-works/pi-tui";
 import { AGENT_MESSAGE_RECEIVED_PREVIEW_LABEL } from "../../core/agent-messages.js";
 import { GOAL_CONTEXT_PREVIEW_LABEL } from "../../core/goals.js";
 import {
@@ -17,6 +17,10 @@ function isLabeledQueuedPreview(message: string): boolean {
 		message.startsWith(`${AGENT_MESSAGE_RECEIVED_PREVIEW_LABEL}: `) ||
 		message.startsWith(`${ASYNC_BASH_COMPLETION_PREVIEW_LABEL}: `)
 	);
+}
+
+export function queueDeliveryLabel(delivery: OrderedQueuedMessage["delivery"]): "follow" | "steer" {
+	return delivery === "steer" ? "steer" : "follow";
 }
 
 export function formatQueuedMessagePreview(message: string, label: string): string {
@@ -58,27 +62,20 @@ export class QueuedMessagesPreview implements Component {
 		const previewLimit = summaryOnly ? 0 : rows < 20 ? 2 : 4;
 		const visible = this.entries.slice(0, previewLimit);
 		const hidden = this.entries.length - visible.length;
-		const held = this.entries.filter((entry) => entry.recoveryRequired);
 		const oneLine = (text: string) => new TruncatedText(text, 1, 0).render(width);
 		const lines = rows >= 20 ? [""] : [];
 		for (const [index, entry] of visible.entries()) {
-			const mode = entry.recoveryRequired ? "Held · review required" : entry.delivery === "steer" ? "Steering" : "Follow-up";
-			const label = this.options.numbered ? `${index + 1}. ${mode}${entry.blocked ? " · waiting behind earlier input" : ""}` : mode;
-			lines.push(...oneLine(styleQueuedMessagePreview(entry.preview ?? entry.text, label, this.options.isRecognizedSlashCommand)));
+			const mode = queueDeliveryLabel(entry.delivery);
+			const state = entry.waitingReadOnly ? " · waiting" : entry.blocked ? " · waiting behind earlier input" : "";
+			const label = `${this.options.numbered ? `${index + 1}. ` : ""}${mode}${state}`;
+			const message = entry.preview ?? entry.text;
+			const preview = styleQueuedMessagePreview(message, label, this.options.isRecognizedSlashCommand);
+			lines.push(...oneLine(isLabeledQueuedPreview(message) ? `${label} · ${preview}` : preview));
 		}
-		if (held.length && !summaryOnly) {
-			const subject = held.length === 1 ? "Held input" : `${held.length} held inputs`;
-			if (rows >= 20 && width >= 72) {
-				const label = held.length === 1 ? `${subject} ${held[0].id}` : subject;
-				const warning = `${label} requires review. Check the prior turn for possible effects before retrying. Browse the queue to remove the item. Retry through Native session/queue/retry is explicit and remains subject to turn limits.`;
-				lines.push(...new Text(theme.fg("warning", warning), 1, 0).render(width));
-			} else {
-				lines.push(...oneLine(theme.fg("warning", `${subject} · review before retry`)));
-			}
-		}
-		const count = summaryOnly ? `${hidden} queued${held.length ? ` (${held.length} held)` : ""} · ` : hidden ? `+${hidden} more · ` : "";
-		const editHint = this.entries.some((entry) => entry.editable !== false) ? " and edit" : "";
-		lines.push(...oneLine(theme.fg("dim", `╰─ ${count}${this.options.browseKey} to browse${editHint}${count ? "" : " queued messages"}`)));
+		const count = summaryOnly ? `${hidden} queued` : hidden ? `+${hidden} more` : "";
+		const action = this.entries.some((entry) => entry.editable !== false) ? "browse and edit" : "browse";
+		const summary = `${count ? `${count} · ` : ""}${this.options.browseKey} to ${action}`;
+		lines.push(...oneLine(theme.fg("dim", `╰─ ${summary}`)));
 		return lines;
 	}
 }

@@ -6797,6 +6797,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -11875,6 +11879,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -16716,6 +16724,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -20658,6 +20670,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -24031,6 +24047,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -27669,6 +27689,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -29356,6 +29380,16 @@
         },
         "sessionId": {
           "$ref": "#/definitions/SessionId"
+        },
+        "trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CompactionTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "definitions": {
@@ -31028,6 +31062,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -34392,6 +34430,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -37851,6 +37893,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -41214,6 +41260,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -44785,6 +44835,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -49502,6 +49556,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -52849,6 +52907,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -56206,6 +56268,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -59554,6 +59620,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -62901,6 +62971,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -66258,6 +66332,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -69605,6 +69683,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -72969,6 +73051,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -76324,6 +76410,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -80112,6 +80202,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -84342,6 +84436,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -87746,6 +87844,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -93929,6 +94031,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -97290,6 +97396,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -101817,6 +101927,3374 @@
         }
       }
     },
+    "QueueSessionCommandStartedNotificationParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "QueueSessionCommandStartedNotificationParams",
+      "type": "object",
+      "required": [
+        "queueItemId",
+        "sessionId",
+        "text"
+      ],
+      "properties": {
+        "queueItemId": {
+          "$ref": "#/definitions/QueueItemId"
+        },
+        "sessionId": {
+          "$ref": "#/definitions/SessionId"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "definitions": {
+        "AgentError": {
+          "type": "object",
+          "required": [
+            "errorCode",
+            "message",
+            "requiresSnapshot",
+            "retryable"
+          ],
+          "properties": {
+            "currentVersion": {
+              "description": "Current resource version when reporting a version conflict.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "details": {
+              "description": "Must never contain secrets or restricted content."
+            },
+            "errorCode": {
+              "description": "Stable machine-readable code, see `codes`.",
+              "type": "string"
+            },
+            "fieldViolations": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/FieldViolation"
+              }
+            },
+            "message": {
+              "description": "Developer-facing message.",
+              "type": "string"
+            },
+            "requiresSnapshot": {
+              "description": "Whether the client must re-fetch a snapshot before retrying.",
+              "type": "boolean"
+            },
+            "retryAfterMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          }
+        },
+        "ApprovalDecision": {
+          "type": "object",
+          "required": [
+            "decidedAt",
+            "decision",
+            "scope"
+          ],
+          "properties": {
+            "decidedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "decision": {
+              "$ref": "#/definitions/ApprovalDecisionKind"
+            },
+            "decisionSource": {
+              "description": "The authority that produced this decision. Legacy records predate this field and deserialize as `user`, which is the only decision source they could persist.",
+              "default": "user",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ApprovalDecisionSource"
+                }
+              ]
+            },
+            "scope": {
+              "$ref": "#/definitions/ApprovalScope"
+            }
+          }
+        },
+        "ApprovalDecisionKind": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "denied",
+            "cancelled"
+          ]
+        },
+        "ApprovalDecisionSource": {
+          "type": "string",
+          "enum": [
+            "staticPolicy",
+            "execPolicy",
+            "user",
+            "autoReview",
+            "hook",
+            "externalPolicy"
+          ]
+        },
+        "ApprovalScope": {
+          "type": "string",
+          "enum": [
+            "once",
+            "turn",
+            "session",
+            "pathPrefix",
+            "host",
+            "tool",
+            "commandPrefix",
+            "commandPrefixPersist",
+            "pathPrefixPersist",
+            "hostPersist"
+          ]
+        },
+        "ApprovalTarget": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "path"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "path"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "host",
+                "kind"
+              ],
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "host"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "command",
+                "kind"
+              ],
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "command"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "BackgroundTaskKind": {
+          "description": "v1 only has shell background tasks; new kinds are backward-compatible variant additions.",
+          "type": "string",
+          "enum": [
+            "shell"
+          ]
+        },
+        "CollaborationMode": {
+          "type": "string",
+          "enum": [
+            "build",
+            "plan"
+          ]
+        },
+        "CommandExecOutputStream": {
+          "type": "string",
+          "enum": [
+            "pty"
+          ]
+        },
+        "CompactionTrigger": {
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "autoThreshold",
+                "manual",
+                "providerRetry"
+              ]
+            },
+            {
+              "description": "Agent scheduled via `compact.run` / `host_request` (turn-end).",
+              "type": "string",
+              "enum": [
+                "agentRequested"
+              ]
+            }
+          ]
+        },
+        "ContextCategoryId": {
+          "description": "Category buckets for model-visible context occupancy.",
+          "type": "string",
+          "enum": [
+            "base",
+            "skills",
+            "toolsBuiltin",
+            "toolsMcp",
+            "conversation"
+          ]
+        },
+        "ContextCategoryUsage": {
+          "description": "One category's share of the current context window occupancy.",
+          "type": "object",
+          "required": [
+            "id",
+            "shareBps",
+            "tokens"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/ContextCategoryId"
+            },
+            "shareBps": {
+              "description": "Share in basis points (0..=10_000); categories sum to 10_000 when `total_tokens > 0`.",
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "tokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "ContextOccupancy": {
+          "description": "Category breakdown of how full the effective context window is.\n\nDistinct from billing usage: this answers \"what fills the window\", not \"how much was spent\".",
+          "type": "object",
+          "required": [
+            "categories",
+            "contextWindowTokens",
+            "totalTokens"
+          ],
+          "properties": {
+            "categories": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ContextCategoryUsage"
+              }
+            },
+            "contextWindowTokens": {
+              "description": "Effective context window (`context_window * percent / 100`).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "totalTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "ContextUsage": {
+          "description": "Context-window occupancy snapshot (distinct from billing usage, see the usage module). `measured = false` marks parts that were not precisely metered.\n\nUsed on compaction items (`before` / `after`). Prefer [`ContextOccupancy`] for `context/usage/read` and `context/usageUpdated`.",
+          "type": "object",
+          "required": [
+            "cachedInputTokens",
+            "inputTokens",
+            "measured",
+            "outputTokens",
+            "reasoningOutputTokens",
+            "totalTokens"
+          ],
+          "properties": {
+            "cachedInputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "contextWindowTokens": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "inputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "measured": {
+              "type": "boolean"
+            },
+            "outputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "reasoningOutputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "totalTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "CredentialChange": {
+          "type": "string",
+          "enum": [
+            "added",
+            "updated",
+            "deleted"
+          ]
+        },
+        "ExecOrigin": {
+          "description": "Who initiated a command execution: a model tool call, or the user's `!` shell escape.",
+          "type": "string",
+          "enum": [
+            "agentTool",
+            "userShell"
+          ]
+        },
+        "ExecutionMode": {
+          "type": "string",
+          "enum": [
+            "foreground",
+            "background"
+          ]
+        },
+        "FieldViolation": {
+          "type": "object",
+          "required": [
+            "field",
+            "message"
+          ],
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "FileChangeEntry": {
+          "description": "One file touched by a write/edit/patch tool call.",
+          "type": "object",
+          "required": [
+            "change",
+            "path"
+          ],
+          "properties": {
+            "change": {
+              "$ref": "#/definitions/FileChangeKind"
+            },
+            "path": {
+              "type": "string"
+            }
+          }
+        },
+        "FileChangeKind": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "content",
+                "type"
+              ],
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "add"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "content",
+                "type"
+              ],
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "delete"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "unifiedDiff"
+              ],
+              "properties": {
+                "movePath": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "update"
+                  ]
+                },
+                "unifiedDiff": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "GitInfo": {
+          "description": "Snapshot semantics: the current value is *copied* into the record at observation time; later changes to the source do not affect the copy.",
+          "type": "object",
+          "required": [
+            "observedAt"
+          ],
+          "properties": {
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "dirty": {
+              "description": "`None` = unknown (e.g. converted from legacy data that never recorded the dirty flag); fresh snapshots always compute it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "observedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "originUrl": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "Goal": {
+          "type": "object",
+          "required": [
+            "createdAt",
+            "id",
+            "objective",
+            "sessionId",
+            "status",
+            "timeUsedSeconds",
+            "tokensUsed",
+            "updatedAt"
+          ],
+          "properties": {
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "id": {
+              "$ref": "#/definitions/GoalId"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "progressSummary": {
+              "description": "Human-readable progress summary; no percentage (a value that cannot be honestly computed does not enter the protocol).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "status": {
+              "$ref": "#/definitions/GoalStatus"
+            },
+            "timeUsedSeconds": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "tokenBudget": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "tokensUsed": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "GoalId": {
+          "type": "string"
+        },
+        "GoalStatus": {
+          "description": "State machine: `active ⇄ paused / blocked / usageLimited / budgetLimited` (the latter two are NOT terminal — topping up quota or resuming returns to `active`); terminal states are `completed / failed / canceled`.",
+          "type": "string",
+          "enum": [
+            "active",
+            "paused",
+            "blocked",
+            "usageLimited",
+            "budgetLimited",
+            "completed",
+            "failed",
+            "canceled"
+          ]
+        },
+        "HostMessageDelivery": {
+          "type": "string",
+          "enum": [
+            "followUp",
+            "steer"
+          ]
+        },
+        "HostMessageOrigin": {
+          "type": "object",
+          "required": [
+            "delivery",
+            "eventId",
+            "sender",
+            "source"
+          ],
+          "properties": {
+            "delivery": {
+              "$ref": "#/definitions/HostMessageDelivery"
+            },
+            "eventId": {
+              "type": "string"
+            },
+            "sender": {
+              "description": "Host-resolved sender session or background task identity, never a claim extracted from the message body.",
+              "type": "string"
+            },
+            "senderName": {
+              "description": "Host-resolved display name, captured at delivery for stable replay.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "$ref": "#/definitions/HostMessageSource"
+            }
+          }
+        },
+        "HostMessageSource": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "backgroundTask",
+            "schedule"
+          ]
+        },
+        "ImageDetail": {
+          "type": "string",
+          "enum": [
+            "low",
+            "high",
+            "auto"
+          ]
+        },
+        "Item": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "content",
+                "type"
+              ],
+              "properties": {
+                "clientUserMessageId": {
+                  "description": "Domain-level dedup key: the same logical message materializes only once across steer/queue races and RPC retries.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "content": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/UserInput"
+                  }
+                },
+                "entry": {
+                  "description": "Records the path this message actually took (absorbs the legacy `SteerInput` variant). Input still sitting in the queue is not yet an item of any turn.",
+                  "default": "turnStart",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/UserMessageEntry"
+                    }
+                  ]
+                },
+                "origin": {
+                  "description": "Host-owned provenance. Absent for human and legacy input; never a grant of authority.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HostMessageOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "userMessage"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "text",
+                "type"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "assistantMessage"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "The provider's encrypted reasoning payload is stored by reference and re-attached when building outbound context.",
+              "type": "object",
+              "required": [
+                "text",
+                "type"
+              ],
+              "properties": {
+                "providerPayloadRef": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "reasoning"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Typed projection of the `update_plan` tool: the tool call/result pair remains the replay truth (hidden from display); this variant is the single UI-facing plan truth and evolves over the whole turn.",
+              "type": "object",
+              "required": [
+                "entries",
+                "type"
+              ],
+              "properties": {
+                "callId": {
+                  "description": "Tool-call id when this plan item came from an `update_plan` call. Clients key the running tool row by call id; without it the plan completion cannot be correlated and the row stays open forever. `None` for proposed-plan markdown (plan mode) and legacy persisted items written before the field existed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "entries": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/PlanEntry"
+                  }
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "plan"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "callId",
+                "source",
+                "toolName",
+                "type"
+              ],
+              "properties": {
+                "callId": {
+                  "type": "string"
+                },
+                "input": true,
+                "serverName": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "$ref": "#/definitions/ToolSource"
+                },
+                "toolName": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "toolCall"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "callId",
+                "isError",
+                "output",
+                "truncated",
+                "type"
+              ],
+              "properties": {
+                "callId": {
+                  "type": "string"
+                },
+                "displayContent": {
+                  "description": "Compressed UI rendering; does not change replay semantics.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "isError": {
+                  "type": "boolean"
+                },
+                "output": true,
+                "truncated": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "toolResult"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Specialized result variant for the exec tool family (`exec_command`/`write_stdin`). Model-initiated shell calls are the majority; user `!` commands land in the same variant with `origin = userShell`. Displaying the command plus prompt replay needs the original model input, hence a dedicated variant.",
+              "type": "object",
+              "required": [
+                "callId",
+                "command",
+                "cwd",
+                "executionMode",
+                "isError",
+                "origin",
+                "type"
+              ],
+              "properties": {
+                "argv": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "callId": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "cwd": {
+                  "type": "string"
+                },
+                "executionHandle": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executionMode": {
+                  "$ref": "#/definitions/ExecutionMode"
+                },
+                "exitCode": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32"
+                },
+                "input": true,
+                "isError": {
+                  "type": "boolean"
+                },
+                "origin": {
+                  "$ref": "#/definitions/ExecOrigin"
+                },
+                "output": true,
+                "sandbox": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/SandboxExecutionSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "commandExecution"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Generalizes the legacy `WebSearch`/`ImageGeneration` variants: future provider-hosted tools (code_interpreter, ...) need zero protocol changes; clients render by `tool_name`.",
+              "type": "object",
+              "required": [
+                "callId",
+                "toolName",
+                "type"
+              ],
+              "properties": {
+                "callId": {
+                  "type": "string"
+                },
+                "input": true,
+                "output": true,
+                "toolName": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "hostedToolCall"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Specialized result for the write/edit/patch tool family. Per-file granularity (one apply_patch may touch many files), approval is per change, and a stable item lets diff-review UIs update in place.",
+              "type": "object",
+              "required": [
+                "callId",
+                "changes",
+                "type"
+              ],
+              "properties": {
+                "callId": {
+                  "type": "string"
+                },
+                "changes": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/FileChangeEntry"
+                  }
+                },
+                "sandbox": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/SandboxExecutionSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "fileChange"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "One logical approval interaction = one item (merges the legacy `ApprovalRequest` + `ApprovalDecision` pair); `decision = None` is the waiting state, filled in place on response.",
+              "type": "object",
+              "required": [
+                "actionSummary",
+                "approvalId",
+                "justification",
+                "type"
+              ],
+              "properties": {
+                "actionSummary": {
+                  "type": "string"
+                },
+                "approvalId": {
+                  "type": "string"
+                },
+                "availableScopes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "commandPattern": {
+                  "description": "Normalized command pattern used by session-scoped approval labels.",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "commandPrefix": {
+                  "description": "Suggested command prefix for persistent exec-policy approval.",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "decision": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ApprovalDecision"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "justification": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "target": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ApprovalTarget"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "targetItemId": {
+                  "description": "Points at the action item being approved (CommandExecution/FileChange/ToolCall).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ItemId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "approval"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Structured questions from a tool (options/forms). Must be persisted so pending questions survive reconnect/resume and remain answerable.",
+              "type": "object",
+              "required": [
+                "questions",
+                "requestId",
+                "type"
+              ],
+              "properties": {
+                "answers": true,
+                "questions": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/UserQuestion"
+                  }
+                },
+                "requestId": {
+                  "type": "string"
+                },
+                "targetItemId": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ItemId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "userInputRequest"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Not merged into `BackgroundTask`: the control planes are disjoint (process stdin/stdout vs. a full session's message channel and permission inheritance). Both share `SpawnedWorkState`.",
+              "type": "object",
+              "required": [
+                "agentSessionId",
+                "parentSessionId",
+                "state",
+                "task",
+                "type"
+              ],
+              "properties": {
+                "agentSessionId": {
+                  "$ref": "#/definitions/SessionId"
+                },
+                "agent_nickname": {
+                  "description": "Host-assigned child name; older journals may omit it.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "originCallId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parentSessionId": {
+                  "$ref": "#/definitions/SessionId"
+                },
+                "role": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/definitions/SpawnedWorkState"
+                },
+                "task": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "subAgent"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "state",
+                "taskKind",
+                "type"
+              ],
+              "properties": {
+                "command": {
+                  "description": "User `!` shell command text when `task_kind` is `Shell`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executionHandle": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "exitCode": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32"
+                },
+                "originCallId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "output": {
+                  "description": "Retained stdout/stderr tail for resume / task reads.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/definitions/SpawnedWorkState"
+                },
+                "taskKind": {
+                  "$ref": "#/definitions/BackgroundTaskKind"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "backgroundTask"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "before",
+                "trigger",
+                "type"
+              ],
+              "properties": {
+                "after": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ContextUsage"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "before": {
+                  "$ref": "#/definitions/ContextUsage"
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "trigger": {
+                  "$ref": "#/definitions/CompactionTrigger"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "contextCompaction"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Human-readable milestone summary only; no percentage — a value that cannot be honestly computed does not enter the protocol.",
+              "type": "object",
+              "required": [
+                "goalId",
+                "summary",
+                "type"
+              ],
+              "properties": {
+                "goalId": {
+                  "$ref": "#/definitions/GoalId"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "goalProgress"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Continual Harness refine outcome (L2-DES-HARNESS-001). Not a memory browser.",
+              "type": "object",
+              "required": [
+                "refinementId",
+                "summary",
+                "trigger",
+                "type"
+              ],
+              "properties": {
+                "changes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "evidence": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "outcome": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "refinementId": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "trigger": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "refinement"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Non-fatal events (model retry, capability downgrade, quota pressure) that must leave a trace without failing the turn.",
+              "type": "object",
+              "required": [
+                "code",
+                "message",
+                "retryable",
+                "type"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "warning"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Summary of an abandoned branch after in-session tree navigate (`branch_summary` item). Tree-visible; parent is the new leaf.",
+              "type": "object",
+              "required": [
+                "summary",
+                "type"
+              ],
+              "properties": {
+                "details": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "branchSummary"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "ItemDelta": {
+          "type": "object",
+          "required": [
+            "baseRevision",
+            "chunkIndex",
+            "delta",
+            "itemId",
+            "sessionId"
+          ],
+          "properties": {
+            "baseRevision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "chunkIndex": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "delta": {
+              "type": "string"
+            },
+            "itemId": {
+              "$ref": "#/definitions/ItemId"
+            },
+            "sessionId": {
+              "description": "Owning session: lets subscribers route child-session deltas (subagent monitor) instead of folding them into the main transcript.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SessionId"
+                }
+              ]
+            }
+          }
+        },
+        "ItemEnvelope": {
+          "description": "Persistence-and-event shared header for every item. The item payload does not embed an id; identity, ordering, revision and the common lifecycle state live here.",
+          "type": "object",
+          "required": [
+            "createdAt",
+            "id",
+            "item",
+            "revision",
+            "seq",
+            "sessionId",
+            "state",
+            "turnId",
+            "updatedAt"
+          ],
+          "properties": {
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "id": {
+              "$ref": "#/definitions/ItemId"
+            },
+            "item": {
+              "$ref": "#/definitions/Item"
+            },
+            "parentId": {
+              "description": "Parent in the session transcript tree (`None` = root). Legacy lines omit the field; readers infer a linear chain by `seq` when missing.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "revision": {
+              "description": "Strictly increasing per `id`; `1` on first appearance. Readers fold updates by `(id, revision)`.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "seq": {
+              "description": "Sequence position assigned on first appearance; strictly increasing within a session. Later updates reuse the same `seq`.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "state": {
+              "$ref": "#/definitions/ItemState"
+            },
+            "turnId": {
+              "$ref": "#/definitions/TurnId"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "ItemId": {
+          "type": "string"
+        },
+        "ItemState": {
+          "description": "Common delivery lifecycle of an item, owned by the envelope. Variants must not duplicate their own status field (linked-work state on `SubAgent`/`BackgroundTask` describes the external work, not delivery).",
+          "type": "string",
+          "enum": [
+            "running",
+            "waiting",
+            "completed",
+            "failed",
+            "interrupted",
+            "lost"
+          ]
+        },
+        "JobId": {
+          "type": "string"
+        },
+        "ModelBinding": {
+          "type": "object",
+          "required": [
+            "model",
+            "provider"
+          ],
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "reasoningEffort": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReasoningEffort"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "variant": {
+              "description": "Optional named variant from the provider model directory.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "ModelQueryRetryPhase": {
+          "description": "Phase of a provider retry cycle (ratified vocabulary, L2-DES-APP-009 DD-3): a retry is first `Scheduled`, then `Resumed` when the next attempt starts.",
+          "type": "string",
+          "enum": [
+            "scheduled",
+            "resumed"
+          ]
+        },
+        "Money": {
+          "description": "Monetary amount in micro-units (1/1_000_000) of `currency`.",
+          "type": "object",
+          "required": [
+            "currency",
+            "micros"
+          ],
+          "properties": {
+            "currency": {
+              "type": "string"
+            },
+            "micros": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        },
+        "PermissionProfile": {
+          "description": "Permission presets selectable per session (`permission/profile/*`).",
+          "type": "string",
+          "enum": [
+            "default",
+            "autoReview",
+            "fullAccess"
+          ]
+        },
+        "PlanEntry": {
+          "type": "object",
+          "required": [
+            "status",
+            "step"
+          ],
+          "properties": {
+            "status": {
+              "$ref": "#/definitions/PlanStepStatus"
+            },
+            "step": {
+              "type": "string"
+            }
+          }
+        },
+        "PlanStepStatus": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "inProgress",
+            "completed"
+          ]
+        },
+        "PurposeUsage": {
+          "type": "object",
+          "required": [
+            "cacheCreationInputTokens",
+            "cacheReadInputTokens",
+            "callCount",
+            "cancelledCallCount",
+            "failedCallCount",
+            "inputTokens",
+            "meteredCallCount",
+            "outputTokens",
+            "purpose",
+            "reasoningTokens"
+          ],
+          "properties": {
+            "cacheCreationInputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "cacheReadInputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "callCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "cancelledCallCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "estimatedCost": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Money"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "failedCallCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "inputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "meteredCallCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "outputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "purpose": {
+              "$ref": "#/definitions/UsagePurpose"
+            },
+            "reasoningTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "unreportedFields": {
+              "description": "`None` is legacy/unknown coverage; an empty list means all fields known.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/UsageField"
+              }
+            }
+          }
+        },
+        "QueueChange": {
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "added",
+                "updated",
+                "removed"
+              ]
+            },
+            {
+              "description": "Promoted out of the queue into the running turn as a steer.",
+              "type": "string",
+              "enum": [
+                "promoted"
+              ]
+            },
+            {
+              "description": "Dequeued to start its own new turn.",
+              "type": "string",
+              "enum": [
+                "drained"
+              ]
+            }
+          ]
+        },
+        "QueueEntry": {
+          "type": "object",
+          "required": [
+            "enqueuedAt",
+            "input",
+            "position",
+            "preview",
+            "queueItemId"
+          ],
+          "properties": {
+            "delivery": {
+              "default": "followUp",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/HostMessageDelivery"
+                }
+              ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
+            "enqueuedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "input": {
+              "description": "Full editable content; `session/queue/update` replaces it wholesale.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/UserInput"
+              }
+            },
+            "origin": {
+              "description": "Host-owned provenance for queued notifications; not editable user input.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HostMessageOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "position": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "preview": {
+              "description": "Short single-line preview for list rendering.",
+              "type": "string"
+            },
+            "queueItemId": {
+              "$ref": "#/definitions/QueueItemId"
+            },
+            "recoveryRequired": {
+              "description": "Admission happened before a crash, but consumption is uncertain. Never auto-drain; explicit retry or discard requires user review.",
+              "type": "boolean"
+            }
+          }
+        },
+        "QueueItemId": {
+          "type": "string"
+        },
+        "ReasoningEffort": {
+          "description": "OpenAI models support reasoning effort. See <https://platform.openai.com/docs/guides/reasoning?api-mode=responses#get-started-with-reasoning>",
+          "type": "string",
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        "RequestUserInputNotification": {
+          "description": "Live notification payload for `item/tool/requestUserInput`.",
+          "type": "object",
+          "required": [
+            "requestId",
+            "requestKind",
+            "sessionId"
+          ],
+          "properties": {
+            "itemId": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "requestKind": {
+              "type": "string"
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "turnId": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "RequestUserInputOption": {
+          "type": "object",
+          "required": [
+            "description",
+            "label"
+          ],
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          }
+        },
+        "RequestUserInputQuestion": {
+          "type": "object",
+          "required": [
+            "header",
+            "id",
+            "question"
+          ],
+          "properties": {
+            "header": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "isOther": {
+              "default": false,
+              "type": "boolean"
+            },
+            "isSecret": {
+              "default": false,
+              "type": "boolean"
+            },
+            "options": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/RequestUserInputOption"
+              }
+            },
+            "question": {
+              "type": "string"
+            }
+          }
+        },
+        "RestorePlanId": {
+          "type": "string"
+        },
+        "SandboxExecutionSummary": {
+          "description": "Compact description of how a sandboxed execution ran.",
+          "type": "object",
+          "required": [
+            "backend",
+            "escalated",
+            "networkAccess"
+          ],
+          "properties": {
+            "backend": {
+              "description": "Sandbox backend, e.g. `seatbelt` / `landlock` / `windows` / `none`.",
+              "type": "string"
+            },
+            "escalated": {
+              "description": "Whether the execution ran outside the sandbox after approval.",
+              "type": "boolean"
+            },
+            "networkAccess": {
+              "type": "boolean"
+            }
+          }
+        },
+        "ScheduleDeliveryMode": {
+          "type": "string",
+          "enum": [
+            "steer",
+            "followUp"
+          ]
+        },
+        "ScheduleJob": {
+          "description": "Durable scheduled job (cron or heartbeat).",
+          "type": "object",
+          "required": [
+            "createdAt",
+            "deliveryMode",
+            "jobId",
+            "kind",
+            "runCount",
+            "sessionId",
+            "status",
+            "updatedAt"
+          ],
+          "properties": {
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliveryMode": {
+              "$ref": "#/definitions/ScheduleDeliveryMode"
+            },
+            "instruction": {
+              "description": "Instruction text for heartbeat jobs.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "intervalMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "jobId": {
+              "$ref": "#/definitions/JobId"
+            },
+            "kind": {
+              "$ref": "#/definitions/ScheduleJobKind"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lastRunAt": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            },
+            "nextRunAt": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            },
+            "prompt": {
+              "description": "Prompt text for cron jobs.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "runCount": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "schedule": {
+              "description": "Cron / \"every 5m\"-style expression when [`Self::kind`] is Cron or when the heartbeat was created from a schedule string.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "status": {
+              "$ref": "#/definitions/ScheduleJobStatus"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "ScheduleJobKind": {
+          "type": "string",
+          "enum": [
+            "cron",
+            "heartbeat"
+          ]
+        },
+        "ScheduleJobStatus": {
+          "type": "string",
+          "enum": [
+            "active",
+            "paused",
+            "stopped"
+          ]
+        },
+        "SearchFailedPayload": {
+          "type": "object",
+          "required": [
+            "message",
+            "query",
+            "searchId"
+          ],
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            },
+            "searchId": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        },
+        "SearchResult": {
+          "type": "object",
+          "required": [
+            "displayName",
+            "insertText",
+            "kind"
+          ],
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disabledReason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "filePath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "insertText": {
+              "type": "string"
+            },
+            "isDisabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "kind": {
+              "$ref": "#/definitions/SearchResultKind"
+            },
+            "matchIndices": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0.0
+              }
+            },
+            "mentionPath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "SearchResultKind": {
+          "type": "string",
+          "enum": [
+            "skill",
+            "mcp",
+            "file"
+          ]
+        },
+        "SearchSnapshot": {
+          "type": "object",
+          "required": [
+            "fileSearchComplete",
+            "query",
+            "results",
+            "scannedFileCount",
+            "searchId",
+            "totalFileMatchCount"
+          ],
+          "properties": {
+            "fileSearchComplete": {
+              "type": "boolean"
+            },
+            "query": {
+              "type": "string"
+            },
+            "results": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SearchResult"
+              }
+            },
+            "scannedFileCount": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "searchId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "totalFileMatchCount": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        "Session": {
+          "type": "object",
+          "required": [
+            "archived",
+            "createdAt",
+            "cwd",
+            "ephemeral",
+            "flags",
+            "id",
+            "lastActivityAt",
+            "model",
+            "preview",
+            "queuedCount",
+            "settings",
+            "status",
+            "usage",
+            "version"
+          ],
+          "properties": {
+            "activeTurnId": {
+              "description": "Invariant: `status == Active` iff `active_turn_id.is_some()`; updated atomically by the single session actor.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "activity": {
+              "description": "Agents View / list tray activity. Server-maintained from `status` + `flags` so clients do not re-derive (L2-DES-RLM-001 Agents View).",
+              "default": "idle",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SessionActivity"
+                }
+              ]
+            },
+            "additionalDirectories": {
+              "description": "Additional absolute workspace roots associated with the session.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "archived": {
+              "type": "boolean"
+            },
+            "atTurnId": {
+              "description": "Cut turn for a user fork (`through` that turn); absent for tip forks.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "cwd": {
+              "description": "Execution scope of the session: normalized absolute path. It is part of the session's identity, not the client's location; resuming from a different cwd does not change it.",
+              "type": "string"
+            },
+            "ephemeral": {
+              "type": "boolean"
+            },
+            "flags": {
+              "description": "Stackable blocking reasons; deduplicated and serialized in enum order so equivalent snapshots produce stable JSON.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/SessionFlag"
+              }
+            },
+            "forkFromId": {
+              "description": "Source session when this session was created by user `session/fork`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "gitInfo": {
+              "description": "Computed at creation and recomputed on `session/cwd/change`; clients treat it as potentially stale.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/GitInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "lastActivityAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "messageCount": {
+              "description": "Approximate user+assistant item count for list / Agents View trays. Optional so older snapshots and non-list reads stay compact.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "model": {
+              "description": "Current binding: what the next turn will use.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ModelBinding"
+                }
+              ]
+            },
+            "parent": {
+              "description": "Sub-agent parent only. User forks use `fork_from_id` instead.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SessionParent"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "preview": {
+              "type": "string"
+            },
+            "queuedCount": {
+              "description": "The queue is session state, not turn state.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "settings": {
+              "$ref": "#/definitions/SessionSettings"
+            },
+            "status": {
+              "$ref": "#/definitions/SessionStatus"
+            },
+            "summary": {
+              "description": "Idle-session summary line for Agents View (may be stale).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "taskState": {
+              "description": "Coarse task/agent state label when known (`idle`, `working`, …).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "titleState": {
+              "default": "unset",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SessionTitleState"
+                }
+              ]
+            },
+            "transcriptSizeBytes": {
+              "description": "Current on-disk size of the owning physical journal, when known. Root sessions report the shared journal size; a child sharing that journal reports `None` so the tree size is never presented as the child's transcript size. This is a list-view cache: servers may omit it from non-list responses or when no readable rollout exists.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "usage": {
+              "description": "Redundant aggregate of turn usages for list views; the ledger wins on any disagreement.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SessionUsage"
+                }
+              ]
+            },
+            "version": {
+              "description": "Optimistic concurrency token for `expectedVersion` writes.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "SessionActivity": {
+          "description": "List / Agents View activity. Derived from [`SessionStatus`] + [`SessionFlag`] on the server (`Session::sync_activity`) so first-party clients read it directly from Native wire — no client-side projection adapters.",
+          "type": "string",
+          "enum": [
+            "idle",
+            "working"
+          ]
+        },
+        "SessionFlag": {
+          "description": "Blocking reasons, stackable on top of `status`. \"Waiting\" is a flag, not a status: clients can tell \"working\" apart from \"blocked on you\".",
+          "oneOf": [
+            {
+              "description": "A pending approval request.",
+              "type": "string",
+              "enum": [
+                "waitingApproval"
+              ]
+            },
+            {
+              "description": "An unanswered structured question.",
+              "type": "string",
+              "enum": [
+                "waitingUserInput"
+              ]
+            },
+            {
+              "description": "Compaction in progress.",
+              "type": "string",
+              "enum": [
+                "compacting"
+              ]
+            },
+            {
+              "description": "Goal-internal orchestration in progress.",
+              "type": "string",
+              "enum": [
+                "updatingGoal"
+              ]
+            }
+          ]
+        },
+        "SessionId": {
+          "type": "string"
+        },
+        "SessionParent": {
+          "description": "Sub-agent parentage only. User forks use `Session.fork_from_id` / `Session.at_turn_id` so list/delete/resume treat them as independent parallel history rather than child executors.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "sessionId"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "agent"
+                  ]
+                },
+                "role": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sessionId": {
+                  "$ref": "#/definitions/SessionId"
+                }
+              }
+            }
+          ]
+        },
+        "SessionScheduleChange": {
+          "type": "string",
+          "enum": [
+            "upserted",
+            "updated",
+            "deleted"
+          ]
+        },
+        "SessionSettings": {
+          "type": "object",
+          "required": [
+            "permissionProfile"
+          ],
+          "properties": {
+            "autoRefineEnabled": {
+              "description": "Root auto-refine enable (default on when unset). Persist-first via patch.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "autoRefineTurnInterval": {
+              "description": "Successful user-visible turns between auto-refine runs (default 25).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "effectiveContextWindow": {
+              "description": "Session override for the absolute effective context window (tokens). When set, takes precedence over the model-derived effective window and is clamped to `model.context_window` at resolve time. Also drives the automatic-compaction boundary.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "mode": {
+              "description": "ACP-style session mode id, if one is active.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "permissionProfile": {
+              "$ref": "#/definitions/PermissionProfile"
+            },
+            "pythonCellFirstWaitMs": {
+              "description": "First foreground wait (ms) before Python cell wait-policy. Default 180_000 when unset.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "reasoningEffort": {
+              "description": "User's reasoning-effort selection as persisted, including the toggle keywords `on`/`off` used by toggle/variant-style models — the typed `ReasoningEffort` enum cannot express those, so the snapshot carries the raw selection string (same contract as `SessionSettingsPatch.reasoning_effort`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sandboxProfile": {
+              "description": "Active sandbox profile description; needed to restore the sandbox when resuming the session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "webSearch": {
+              "description": "Explicit search backend for future turns; absent means inherit defaults.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/WebSearchChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "SessionStatus": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "active"
+          ]
+        },
+        "SessionTitleFinalSource": {
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "ModelGenerated",
+                "UserRename",
+                "ExplicitCreate"
+              ]
+            },
+            {
+              "description": "Truncated first user message applied before optional LLM polish.",
+              "type": "string",
+              "enum": [
+                "Heuristic"
+              ]
+            }
+          ]
+        },
+        "SessionTitleState": {
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "unset",
+                "generating"
+              ]
+            },
+            {
+              "type": "object",
+              "required": [
+                "final"
+              ],
+              "properties": {
+                "final": {
+                  "$ref": "#/definitions/SessionTitleFinalSource"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "SessionUsage": {
+          "description": "Derived cache aggregated from the usage ledger (truth = ledger sum). Exists solely so list views need not page through turn details; on any disagreement the ledger wins.",
+          "type": "object",
+          "required": [
+            "byPurpose",
+            "total",
+            "updatedAt"
+          ],
+          "properties": {
+            "byPurpose": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/PurposeUsage"
+              }
+            },
+            "legacy": {
+              "description": "Pre-upgrade historical totals that cannot be decomposed into calls; not disguised as call records. `total = legacy + ledger`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/UsageTotals"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "total": {
+              "$ref": "#/definitions/UsageTotals"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "SpawnedWorkState": {
+          "description": "State of spawned external work referenced by `SubAgent`/`BackgroundTask`. Distinct from the parent item envelope's delivery lifecycle. `Lost` makes spawned work whose terminal state cannot be confirmed after a runtime restart recognizable instead of pretending it completed.",
+          "type": "string",
+          "enum": [
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "lost"
+          ]
+        },
+        "ToolSource": {
+          "type": "string",
+          "enum": [
+            "builtin",
+            "mcp",
+            "plugin"
+          ]
+        },
+        "Turn": {
+          "type": "object",
+          "required": [
+            "id",
+            "kind",
+            "model",
+            "sequence",
+            "sessionId",
+            "startedAt",
+            "status"
+          ],
+          "properties": {
+            "collaborationMode": {
+              "description": "Collaboration mode captured for this turn. Older servers may omit it; clients may then fall back to the session's current mode.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CollaborationMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "completedAt": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AgentError"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "$ref": "#/definitions/TurnId"
+            },
+            "kind": {
+              "$ref": "#/definitions/TurnKind"
+            },
+            "model": {
+              "description": "Snapshot: the binding this turn actually ran with. `session.model` may change afterwards; history must faithfully answer \"what did this turn run with\".",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ModelBinding"
+                }
+              ]
+            },
+            "sequence": {
+              "description": "Nth turn within the session.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "startedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "status": {
+              "$ref": "#/definitions/TurnStatus"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TurnUsage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "TurnId": {
+          "type": "string"
+        },
+        "TurnKind": {
+          "description": "Completion invariants are defined per kind (07 §4.3): all kinds require foreground items terminal and no pending approval/question; `Regular` and `GoalContinuation` successes additionally require a final assistant message; `Compaction` requires a terminal `ContextCompaction` instead.\n\nv1 keeps exactly three variants: the legacy `Review` kind was dead code and an open `Other(String)` variant breaks exhaustive client matching.",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "regular",
+                "compaction"
+              ]
+            },
+            {
+              "description": "Goal-driven autonomous turn. Has no user message by design and is not steerable; only `Regular + InProgress` turns may be steered.",
+              "type": "string",
+              "enum": [
+                "goalContinuation"
+              ]
+            }
+          ]
+        },
+        "TurnRecovery": {
+          "description": "A saved turn can be recoverable without any live execution task.",
+          "type": "object",
+          "required": [
+            "attempt",
+            "reason",
+            "revision",
+            "turnId"
+          ],
+          "properties": {
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "reason": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "turnId": {
+              "$ref": "#/definitions/TurnId"
+            }
+          }
+        },
+        "TurnStatus": {
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "inProgress",
+                "completed",
+                "interrupted",
+                "failed"
+              ]
+            },
+            {
+              "description": "Execution is paused until a first-party approval decision arrives.",
+              "type": "string",
+              "enum": [
+                "waitingApproval"
+              ]
+            }
+          ]
+        },
+        "TurnUsage": {
+          "description": "Split so that \"how much did this turn cost\" and \"the bill\" reconcile: `query` covers only `TurnQuery`; `overhead` covers the turn's `AutoReview + Compaction`.",
+          "type": "object",
+          "required": [
+            "overhead",
+            "query"
+          ],
+          "properties": {
+            "overhead": {
+              "$ref": "#/definitions/UsageTotals"
+            },
+            "query": {
+              "$ref": "#/definitions/UsageTotals"
+            }
+          }
+        },
+        "UsageField": {
+          "description": "A provider counter that was not reported. Counts remain available as known subtotals, but consumers must not present these fields as complete totals.",
+          "type": "string",
+          "enum": [
+            "inputTokens",
+            "outputTokens",
+            "reasoningTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+            "totalTokens"
+          ]
+        },
+        "UsagePurpose": {
+          "oneOf": [
+            {
+              "description": "Main loop, including model retries and post-tool follow-ups.",
+              "type": "string",
+              "enum": [
+                "turnQuery"
+              ]
+            },
+            {
+              "description": "Model reviewer before approval.",
+              "type": "string",
+              "enum": [
+                "autoReview"
+              ]
+            },
+            {
+              "description": "History compaction summary.",
+              "type": "string",
+              "enum": [
+                "compaction"
+              ]
+            },
+            {
+              "description": "Session title generation.",
+              "type": "string",
+              "enum": [
+                "titleGeneration"
+              ]
+            },
+            {
+              "description": "Continual Harness refine planning (`L2-DES-HARNESS-001`).",
+              "type": "string",
+              "enum": [
+                "refine"
+              ]
+            },
+            {
+              "description": "Mid-tool Python cell wait-policy decision.",
+              "type": "string",
+              "enum": [
+                "pythonCellWatch"
+              ]
+            }
+          ]
+        },
+        "UsageTotals": {
+          "description": "Aggregated token/call totals. `call_count` includes failed and cancelled attempts; `metered_call_count` counts attempts with reported usage.",
+          "type": "object",
+          "required": [
+            "cacheCreationInputTokens",
+            "cacheReadInputTokens",
+            "callCount",
+            "cancelledCallCount",
+            "failedCallCount",
+            "inputTokens",
+            "meteredCallCount",
+            "outputTokens",
+            "reasoningTokens",
+            "totalTokens"
+          ],
+          "properties": {
+            "cacheCreationInputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "cacheReadInputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "callCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "cancelledCallCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "estimatedCost": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Money"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "failedCallCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "inputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "meteredCallCount": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "outputTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "reasoningTokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "totalTokens": {
+              "description": "Aggregate tokens, preferring each call's provider-reported total and otherwise using `input_tokens + output_tokens`. For legacy lumps it is the only known number (the input/output split was never recorded).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "unreportedFields": {
+              "description": "`None` is legacy/unknown coverage; an empty list means all fields known.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/UsageField"
+              }
+            }
+          }
+        },
+        "UserInput": {
+          "description": "One submission = one `UserMessage` item whose content is a list of parts.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "text",
+                "type"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "text"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "uri"
+              ],
+              "properties": {
+                "detail": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ImageDetail"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mimeType": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "image"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "path",
+                "type"
+              ],
+              "properties": {
+                "detail": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ImageDetail"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "localImage"
+                  ]
+                }
+              }
+            },
+            {
+              "description": "Experimental; not part of the v1 guaranteed modalities.",
+              "type": "object",
+              "required": [
+                "type",
+                "uri"
+              ],
+              "properties": {
+                "mimeType": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "audio"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "name",
+                "type"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "skill"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "uri"
+              ],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "mention"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "UserMessageEntry": {
+          "description": "How a user message entered the system.",
+          "oneOf": [
+            {
+              "description": "Submitted while idle; immediately started a new turn.",
+              "type": "string",
+              "enum": [
+                "turnStart"
+              ]
+            },
+            {
+              "description": "Submitted while busy into the queue; started its own turn when drained.",
+              "type": "string",
+              "enum": [
+                "queue"
+              ]
+            },
+            {
+              "description": "Injected into a running turn (including promotion from the queue).",
+              "type": "string",
+              "enum": [
+                "steer"
+              ]
+            }
+          ]
+        },
+        "UserQuestion": {
+          "type": "object",
+          "required": [
+            "header",
+            "id",
+            "question"
+          ],
+          "properties": {
+            "header": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "isOther": {
+              "default": false,
+              "type": "boolean"
+            },
+            "isSecret": {
+              "default": false,
+              "type": "boolean"
+            },
+            "options": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/UserQuestionOption"
+              }
+            },
+            "question": {
+              "type": "string"
+            }
+          }
+        },
+        "UserQuestionOption": {
+          "type": "object",
+          "required": [
+            "description",
+            "label"
+          ],
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          }
+        },
+        "WebBackendChoice": {
+          "description": "One backend for both capabilities. Each capability still requires support by that backend; an unavailable capability does not fall back.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "provider"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "off"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "server_id",
+                "tool_name"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "mcp"
+                  ]
+                },
+                "server_id": {
+                  "type": "string"
+                },
+                "tool_name": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "WebSearchChoice": {
+          "description": "Session web preference. Legacy values change only search; keeping their original meaning prevents upgrades from silently rerouting page URLs.",
+          "oneOf": [
+            {
+              "description": "Clear the explicit override and use the configured settings again.",
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "inherit"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "provider"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "off"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "server_id",
+                "tool_name"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "mcp"
+                  ]
+                },
+                "server_id": {
+                  "type": "string"
+                },
+                "tool_name": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "backend",
+                "kind"
+              ],
+              "properties": {
+                "backend": {
+                  "$ref": "#/definitions/WebBackendChoice"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "unified"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "WorkspaceChangeCoverage": {
+          "type": "string",
+          "enum": [
+            "full",
+            "git_visible",
+            "bounded_filesystem",
+            "partial",
+            "none"
+          ]
+        },
+        "WorkspaceChangeScope": {
+          "type": "string",
+          "enum": [
+            "branch",
+            "staged",
+            "unstaged",
+            "uncommitted",
+            "turn"
+          ]
+        },
+        "WorkspaceChangeSetStatus": {
+          "type": "string",
+          "enum": [
+            "accumulating",
+            "finalized"
+          ]
+        },
+        "WorkspaceChangeStatsNotification": {
+          "type": "object",
+          "required": [
+            "additions",
+            "deletions",
+            "filesChanged"
+          ],
+          "properties": {
+            "additions": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "deletions": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "filesChanged": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "WorkspaceChangeViewStatus": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "empty",
+            "unsupported",
+            "partial",
+            "error"
+          ]
+        },
+        "WorkspaceChangesUpdatedNotification": {
+          "type": "object",
+          "required": [
+            "changeSetStatus",
+            "coverage",
+            "generatedAt",
+            "scope",
+            "sessionId",
+            "stats",
+            "status",
+            "turnId",
+            "version"
+          ],
+          "properties": {
+            "changeSetStatus": {
+              "$ref": "#/definitions/WorkspaceChangeSetStatus"
+            },
+            "coverage": {
+              "$ref": "#/definitions/WorkspaceChangeCoverage"
+            },
+            "generatedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "scope": {
+              "$ref": "#/definitions/WorkspaceChangeScope"
+            },
+            "sessionId": {
+              "$ref": "#/definitions/SessionId"
+            },
+            "stats": {
+              "$ref": "#/definitions/WorkspaceChangeStatsNotification"
+            },
+            "status": {
+              "$ref": "#/definitions/WorkspaceChangeViewStatus"
+            },
+            "turnId": {
+              "$ref": "#/definitions/TurnId"
+            },
+            "version": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        }
+      }
+    },
     "QueueUpdatedNotificationParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "QueueUpdatedNotificationParams",
@@ -103530,6 +107008,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -106944,6 +110426,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -110307,6 +113793,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -113675,6 +117165,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -117022,6 +120516,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -120859,6 +124357,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -124218,6 +127720,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -127588,6 +131094,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -131910,6 +135420,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -135265,6 +138779,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -138639,6 +142157,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -142962,6 +146484,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -146346,6 +149872,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -150782,6 +154312,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -154137,6 +157671,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -157758,6 +161296,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -161425,6 +164967,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -168367,6 +171913,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -171109,6 +174659,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -171325,6 +174879,13 @@
           "items": {
             "$ref": "#/definitions/UserInput"
           }
+        },
+        "sessionCommand": {
+          "description": "Opt in to an editable `/compact` or `/refine` command. Commands wait for the idle FIFO head even when submitted as steering.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "sessionId": {
           "$ref": "#/definitions/SessionId"
@@ -171754,6 +175315,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -172416,6 +175981,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -172613,14 +176182,26 @@
     "SessionQueueUpdateParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "SessionQueueUpdateParams",
-      "description": "Queue entries are pre-items and freely editable; `input` is replaced wholesale, `queueItemId` is stable.",
+      "description": "Patch a queued entry without changing its identity or FIFO position.",
       "type": "object",
       "required": [
         "queueItemId",
         "sessionId"
       ],
       "properties": {
+        "delivery": {
+          "description": "Change how a queued human message is delivered when it reaches the head. This does not promote it or bypass any earlier entry.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HostMessageDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "input": {
+          "description": "If present, replaces the input wholesale.",
           "type": [
             "array",
             "null"
@@ -172630,6 +176211,7 @@
           }
         },
         "position": {
+          "description": "If present, must match the entry's current position.",
           "type": [
             "integer",
             "null"
@@ -172645,6 +176227,13 @@
         }
       },
       "definitions": {
+        "HostMessageDelivery": {
+          "type": "string",
+          "enum": [
+            "followUp",
+            "steer"
+          ]
+        },
         "ImageDetail": {
           "type": "string",
           "enum": [
@@ -172891,6 +176480,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -176987,6 +180580,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -181958,6 +185555,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -187002,6 +190603,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -191724,6 +195329,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -192977,6 +196586,41 @@
               }
             },
             {
+              "description": "Live echo of an opted-in command at the idle FIFO boundary. This is not a conversation item and is never sent to the session model.",
+              "type": "object",
+              "required": [
+                "method",
+                "params"
+              ],
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "enum": [
+                    "queue/sessionCommandStarted"
+                  ]
+                },
+                "params": {
+                  "type": "object",
+                  "required": [
+                    "queueItemId",
+                    "sessionId",
+                    "text"
+                  ],
+                  "properties": {
+                    "queueItemId": {
+                      "$ref": "#/definitions/QueueItemId"
+                    },
+                    "sessionId": {
+                      "$ref": "#/definitions/SessionId"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            {
               "type": "object",
               "required": [
                 "method",
@@ -193476,6 +197120,16 @@
                     },
                     "sessionId": {
                       "$ref": "#/definitions/SessionId"
+                    },
+                    "trigger": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/definitions/CompactionTrigger"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   }
                 }
@@ -197288,6 +200942,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -200653,6 +204311,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -205645,6 +209307,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -210804,6 +214470,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -214210,6 +217880,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -217641,6 +221315,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -221530,6 +225208,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -225493,6 +229175,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -229435,6 +233121,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -232795,6 +236485,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -234503,6 +238197,13 @@
             "$ref": "#/definitions/UserInput"
           }
         },
+        "sessionCommand": {
+          "description": "Opt in to an editable `/compact` or `/refine` command. Commands wait for the idle FIFO head even when submitted as steering.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "sessionId": {
           "$ref": "#/definitions/SessionId"
         }
@@ -234815,6 +238516,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -236708,6 +240413,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -240096,6 +243805,10 @@
                   "$ref": "#/definitions/HostMessageDelivery"
                 }
               ]
+            },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
             },
             "enqueuedAt": {
               "type": "string",
@@ -244137,6 +247850,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -247511,6 +251228,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -250871,6 +254592,10 @@
                 }
               ]
             },
+            "deliveryLocked": {
+              "description": "Delivery is read-only, for example for an opted-in session command.",
+              "type": "boolean"
+            },
             "enqueuedAt": {
               "type": "string",
               "format": "date-time"
@@ -252862,6 +256587,9 @@
     "provider/validate": {
       "outgoingRequest": "ProviderValidateParams",
       "incomingResult": "ProviderValidateResult"
+    },
+    "queue/sessionCommandStarted": {
+      "incomingNotification": "QueueSessionCommandStartedNotificationParams"
     },
     "queue/updated": {
       "incomingNotification": "QueueUpdatedNotificationParams"

@@ -24,6 +24,7 @@ impl SessionActorState {
     pub(crate) fn checkout_turn_working_set(&self, _turn: &RuntimeTurn) -> TurnWorkingSet {
         TurnWorkingSet {
             state: SessionActorState {
+                deferred_history: false,
                 runtime_context: std::sync::Arc::clone(&self.runtime_context),
                 rollout_path: self.rollout_path.clone(),
                 // Turn-working checkout: OS locks are not cloneable and must

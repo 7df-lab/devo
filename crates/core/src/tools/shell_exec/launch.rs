@@ -36,6 +36,66 @@ use tokio::process::Command;
 
 use super::resolve::ShellSpec;
 
+fn command_with_agent_node_path(shell: &ShellSpec, command: &str) -> String {
+    let Some(bundle) = devo_util_paths::runtime::RuntimeBundle::current() else {
+        return command.to_string();
+    };
+    let Some(node_parent) = bundle.node.parent() else {
+        return command.to_string();
+    };
+    let overrides = bundle.node_environment_overrides(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("NODE_PATH").as_deref(),
+        std::env::var_os("NODE_OPTIONS").as_deref(),
+    );
+    if overrides.is_empty() {
+        return command.to_string();
+    }
+    let environment = overrides
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    match shell.program.to_ascii_lowercase().as_str() {
+        "bash" | "zsh" | "sh" => {
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+            let paths = if bundle.node_global_bin == node_parent {
+                quote(&bundle.node_global_bin.to_string_lossy())
+            } else {
+                format!(
+                    "{}:{}",
+                    quote(&bundle.node_global_bin.to_string_lossy()),
+                    quote(&node_parent.to_string_lossy())
+                )
+            };
+            format!(
+                "export PATH={paths}:\"$PATH\"; export NODE_PATH={}; export DEVO_NODE_MODULES={}; export NODE_OPTIONS={}; {command}",
+                quote(&environment["NODE_PATH"]),
+                quote(&environment["DEVO_NODE_MODULES"]),
+                quote(&environment["NODE_OPTIONS"]),
+            )
+        }
+        "powershell" => {
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            let prefix = if bundle.node_global_bin == node_parent {
+                bundle.node_global_bin.to_string_lossy().into_owned()
+            } else {
+                format!(
+                    "{};{}",
+                    bundle.node_global_bin.display(),
+                    node_parent.display()
+                )
+            };
+            format!(
+                "$env:Path = {} + $env:Path; $env:NODE_PATH = {}; $env:DEVO_NODE_MODULES = {}; $env:NODE_OPTIONS = {}; {command}",
+                quote(&format!("{prefix};")),
+                quote(&environment["NODE_PATH"]),
+                quote(&environment["DEVO_NODE_MODULES"]),
+                quote(&environment["NODE_OPTIONS"]),
+            )
+        }
+        _ => command.to_string(),
+    }
+}
+
 /// Resolved sandbox launch configuration for one shell spawn.
 ///
 /// See the module docs for how this plan maps onto macOS Seatbelt, Linux
@@ -130,14 +190,17 @@ impl SandboxLaunchPlan {
         };
 
         #[cfg(not(unix))]
-        let windows_launch = try_windows_sandbox_launch(
-            sandbox_profile,
-            sandbox_permission_overlay,
-            sandbox_workspace,
-            workdir,
-            shell,
-            command,
-        )?;
+        let windows_launch = {
+            let command = command_with_agent_node_path(shell, command);
+            try_windows_sandbox_launch(
+                sandbox_profile,
+                sandbox_permission_overlay,
+                sandbox_workspace,
+                workdir,
+                shell,
+                &command,
+            )?
+        };
         #[cfg(unix)]
         let _ = (shell, command);
 
@@ -201,6 +264,14 @@ impl SandboxLaunchPlan {
 
     /// Build a tokio pipe [`Command`] from this plan (shell + command args).
     pub(crate) fn build_tokio_command(&self, shell: &ShellSpec, command: &str) -> Command {
+        #[cfg(unix)]
+        let command = command_with_agent_node_path(shell, command);
+        #[cfg(not(unix))]
+        let command = if self.windows_launch.is_some() {
+            command.to_string()
+        } else {
+            command_with_agent_node_path(shell, command)
+        };
         // Prefer OS wrapper (`sandbox-exec` / `bwrap` / Windows launcher); else bare shell.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut child = match &self.wrap {
@@ -210,7 +281,7 @@ impl SandboxLaunchPlan {
                     .args(&wrapped.prefix_args)
                     .arg(shell.program)
                     .args(shell.args)
-                    .arg(command);
+                    .arg(&command);
                 child
             }
             devo_sandbox::SandboxWrap::None => {
@@ -224,17 +295,27 @@ impl SandboxLaunchPlan {
                     child
                 } else {
                     let mut child = Command::new(shell.program);
-                    child.args(shell.args).arg(command);
+                    child.args(shell.args).arg(&command);
                     child
                 }
                 #[cfg(unix)]
                 {
                     let mut child = Command::new(shell.program);
-                    child.args(shell.args).arg(command);
+                    child.args(shell.args).arg(&command);
                     child
                 }
             }
         };
+
+        if let Some(bundle) = devo_util_paths::runtime::RuntimeBundle::current() {
+            for (key, value) in bundle.node_environment_overrides(
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("NODE_PATH").as_deref(),
+                std::env::var_os("NODE_OPTIONS").as_deref(),
+            ) {
+                child.env(key, value);
+            }
+        }
 
         #[cfg(unix)]
         {
@@ -269,6 +350,14 @@ impl SandboxLaunchPlan {
         shell: &ShellSpec,
         command: &str,
     ) -> CommandBuilder {
+        #[cfg(unix)]
+        let command = command_with_agent_node_path(shell, command);
+        #[cfg(not(unix))]
+        let command = if self.windows_launch.is_some() {
+            command.to_string()
+        } else {
+            command_with_agent_node_path(shell, command)
+        };
         let mut builder = match &self.wrap {
             devo_sandbox::SandboxWrap::Wrapped(wrapped) => {
                 let mut builder = CommandBuilder::new(&wrapped.program);
@@ -303,12 +392,22 @@ impl SandboxLaunchPlan {
         #[cfg(not(unix))]
         if self.windows_launch.is_none() {
             builder.args(shell.args);
-            builder.arg(command);
+            builder.arg(&command);
         }
         #[cfg(unix)]
         {
             builder.args(shell.args);
-            builder.arg(command);
+            builder.arg(&command);
+        }
+
+        if let Some(bundle) = devo_util_paths::runtime::RuntimeBundle::current() {
+            for (key, value) in bundle.node_environment_overrides(
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("NODE_PATH").as_deref(),
+                std::env::var_os("NODE_OPTIONS").as_deref(),
+            ) {
+                builder.env(key, value);
+            }
         }
 
         #[cfg(unix)]

@@ -317,6 +317,8 @@ export class TUI extends Container {
 	public onCopy?: (text: string) => void;
 	/** Opens hyperlinks clicked in the fullscreen viewport; when unset, the platform opener is used. */
 	public onOpenUrl?: (url: string) => void;
+	/** Runs on explicit upward navigation, never on redraw or stream append. */
+	public onScrollNearTop?: () => void;
 	private renderRequested = false;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
@@ -744,19 +746,38 @@ export class TUI extends Container {
 	/** Scroll the fullscreen transcript window (negative = up). */
 	scrollBy(lines: number): void {
 		if (!this.fullscreen) return;
-		this.fullscreen.viewport.scrollBy(lines);
+		const { viewport } = this.fullscreen;
+		viewport.scrollBy(lines);
+		if (lines < 0 && viewport.scrollInfo().linesAbove <= viewport.pageSize()) this.onScrollNearTop?.();
 		this.requestRender();
 	}
 
 	scrollToTop(): void {
 		if (!this.fullscreen) return;
 		this.fullscreen.viewport.scrollToTop();
+		this.onScrollNearTop?.();
 		this.requestRender();
 	}
 
 	scrollToBottom(): void {
 		if (!this.fullscreen) return;
 		this.fullscreen.viewport.scrollToBottom();
+		this.requestRender();
+	}
+
+	/** Account for prepended wrapped rows at the current width, independently of live appends. */
+	prependTranscript(component: Component, change: () => void): void {
+		const viewport = this.fullscreen?.viewport;
+		if (viewport) {
+			const width = this.terminal.columns;
+			withFullscreenImageFallback(() => {
+				const before = component.render(width).length;
+				change();
+				viewport.shiftForPrepend(component.render(width).length - before);
+			});
+		} else {
+			change();
+		}
 		this.requestRender();
 	}
 

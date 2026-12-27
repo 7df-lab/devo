@@ -1,11 +1,18 @@
-/** Apply explicit CLI flags only after the Native session exists. */
-export async function applyCliSessionOverrides(
-  connection: { updatePermissionProfile(profile: "fullAccess"): Promise<unknown> },
-  fullAccessFlag: string | undefined,
+import type { NativeAgentConnection } from "./native-agent-connection.js";
+
+/** Attach to the CLI target before starting InteractiveMode. */
+export async function openCliSession(
+  connection: Pick<NativeAgentConnection, "newSession" | "switchSession">,
+  resumeTarget: string | undefined,
 ): Promise<void> {
-  if (fullAccessFlag === "1") {
-    await connection.updatePermissionProfile("fullAccess");
+  const sessionId = resumeTarget?.trim();
+  if (!sessionId) {
+    await connection.newSession();
+    return;
   }
+  // InteractiveMode consumes this same in-flight history in getInitialSnapshot().
+  const resumed = await connection.switchSession(sessionId, { historyLoadMode: "paged" });
+  if (resumed.cancelled) throw new Error(`Failed to resume session ${sessionId}`);
 }
 
 /** Forward the CLI's explicit log level to the stdio server subprocess. */

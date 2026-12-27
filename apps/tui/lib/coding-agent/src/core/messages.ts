@@ -71,6 +71,8 @@ export function sanitizeMessageHeaderValue(value: string): string {
 
 export interface SessionSlashCommandDetails {
 	command: SessionSlashCommand;
+	/** Native queue execution supplies its own outcome rather than the local command loader. */
+	queued?: boolean;
 	commandEntryId?: string;
 }
 

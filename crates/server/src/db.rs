@@ -15,6 +15,8 @@ mod inbox;
 mod inbox_consumption;
 pub(crate) use inbox_consumption::InboxConsumption;
 mod queue_steer;
+mod startup;
+mod usage;
 
 /// Queue type for pending messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +41,7 @@ impl QueueType {
 /// This is not a first-party runtime session model. It contains only columns
 /// stored by the rebuildable SQLite index; callers must convert it to Native
 /// `Session` (or the legacy ACP adapter) at this boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionIndexRow {
     pub session_id: SessionId,
     pub cwd: PathBuf,
@@ -330,8 +332,25 @@ impl Database {
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 pending_input_id TEXT NOT NULL,
                 turn_id TEXT NOT NULL,
+                starts_turn INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (session_id, pending_input_id)
             );
+
+            CREATE TABLE IF NOT EXISTS queue_claim_archive (
+                pending_row_id INTEGER PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                pending_input_id TEXT,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS delete_queue_claim_archive
+                AFTER DELETE ON sessions
+                BEGIN
+                    DELETE FROM queue_claim_archive WHERE session_id = OLD.id;
+                END;
 
             CREATE TRIGGER IF NOT EXISTS delete_queue_steer_receipts
                 AFTER DELETE ON sessions
@@ -354,6 +373,11 @@ impl Database {
                 "pending_messages",
                 "pending_input_id",
                 "ALTER TABLE pending_messages ADD COLUMN pending_input_id TEXT",
+            ),
+            (
+                "queue_steer_receipts",
+                "starts_turn",
+                "ALTER TABLE queue_steer_receipts ADD COLUMN starts_turn INTEGER NOT NULL DEFAULT 0",
             ),
             (
                 "session_stats",
@@ -529,6 +553,21 @@ impl Database {
             );",
         )
         .context("failed to create event_log tables")?;
+        // Disposable startup caches. Neither a cached header nor a completed
+        // event scan is authoritative for a different physical journal version.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS rollout_metadata_cache (
+                rollout_path TEXT PRIMARY KEY,
+                stamp TEXT NOT NULL,
+                candidates BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_reconcile_cache (
+                rollout_path TEXT PRIMARY KEY,
+                stamp TEXT NOT NULL,
+                watermark INTEGER
+            );",
+        )
+        .context("failed to create journal startup caches")?;
         Ok(())
     }
 
@@ -648,19 +687,40 @@ impl Database {
         Ok(value.map(|value| value as u64))
     }
 
-    /// Advances the projection watermark for a rollout file.
+    /// Reconciliation has visited every physical line up to this index.
     pub fn set_projection_watermark(
         &self,
         rollout_path: &Path,
         last_line_index: u64,
     ) -> Result<()> {
+        self.advance_projection_watermark(
+            rollout_path,
+            /*first_line_index*/ 0,
+            last_line_index,
+        )
+    }
+
+    /// A live writer may overtake crash recovery. Advance only through a
+    /// contiguous projected prefix, and never regress behind another writer.
+    pub(crate) fn advance_projection_watermark(
+        &self,
+        rollout_path: &Path,
+        first_line_index: u64,
+        last_line_index: u64,
+    ) -> Result<()> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         conn.execute(
-            "INSERT INTO projection_watermark (rollout_path, last_line_index) VALUES (?1, ?2)
-             ON CONFLICT(rollout_path) DO UPDATE SET last_line_index = excluded.last_line_index",
+            "INSERT INTO projection_watermark (rollout_path, last_line_index)
+             SELECT ?1, ?3 WHERE ?2 = 0 OR EXISTS (
+                 SELECT 1 FROM projection_watermark
+                 WHERE rollout_path = ?1 AND last_line_index >= ?2 - 1
+             )
+             ON CONFLICT(rollout_path) DO UPDATE
+                 SET last_line_index = MAX(last_line_index, excluded.last_line_index)",
             params![
-                rollout_path.to_string_lossy().as_ref(),
-                last_line_index as i64
+                rollout_path.to_string_lossy(),
+                first_line_index,
+                last_line_index
             ],
         )
         .context("failed to update projection watermark")?;

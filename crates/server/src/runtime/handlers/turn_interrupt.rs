@@ -88,14 +88,16 @@ impl ServerRuntime {
         // Cancel via a clone rather than `remove`: see the comment in
         // `interrupt_child_runtime_work` for why removing here races with
         // `run_turn_model_query` fetching the same token.
-        if let Err(error) = self
-            .persist_recovery_disposition(
-                session_id,
-                turn_id,
-                devo_core::durable_execution::RecoveryDisposition::Canceled,
-                "Stopped by user.",
-            )
-            .await
+        let cancel_token = self.active_turns.cancel_token(session_id).await;
+        if self.runtime_active_turn_id(session_id).await == Some(turn_id)
+            && let Err(error) = self
+                .persist_recovery_disposition(
+                    session_id,
+                    turn_id,
+                    devo_core::durable_execution::RecoveryDisposition::Canceled,
+                    "Stopped by user.",
+                )
+                .await
         {
             return self.error_response(
                 request_id,
@@ -103,7 +105,11 @@ impl ServerRuntime {
                 error.to_string(),
             );
         }
-        self.signal_active_turn_interrupt(session_id).await;
+        if self.runtime_active_turn_id(session_id).await == Some(turn_id)
+            && let Some(cancel_token) = cancel_token
+        {
+            cancel_token.cancel();
+        }
 
         // Abort clears pending compact + refine first (deadlock class).
         let native_id = session_handle
@@ -158,6 +164,21 @@ impl ServerRuntime {
                 } else {
                     // Cooperative cancel timed out: hard-abort, then claim
                     // or recover any leftover active_turn without MergeTurn.
+                    let admission_guard = session_handle.lock_state_change().await;
+                    if self.runtime_active_turn_id(session_id).await != Some(turn_id) {
+                        if let Some(snapshot) = self.recent_terminal_turn_status(turn_id).await {
+                            return self.turn_interrupt_success(
+                                request_id,
+                                turn_id,
+                                snapshot.status,
+                            );
+                        }
+                        return self.error_response(
+                            request_id,
+                            ProtocolErrorCode::TurnNotFound,
+                            "turn is not active",
+                        );
+                    }
                     self.active_turns.abort_task(session_id).await;
                     if let Some(snapshot) = self.recent_terminal_turn_status(turn_id).await {
                         snapshot
@@ -171,6 +192,7 @@ impl ServerRuntime {
                                 "turn does not exist",
                             );
                         }
+                        drop(admission_guard);
                         return self
                             .finalize_claimed_interrupted_turn(
                                 request_id,
@@ -251,6 +273,7 @@ impl ServerRuntime {
         self.broadcast_notification(
             devo_protocol::native::event::ServerNotification::ContextCompactionFailed {
                 session_id: interrupted_turn.native.session_id,
+                trigger: Some(devo_protocol::native::item::CompactionTrigger::Manual),
                 message: "compaction canceled".to_string(),
             },
         )
@@ -338,6 +361,7 @@ impl ServerRuntime {
             self.broadcast_notification(
                 devo_protocol::native::event::ServerNotification::ContextCompactionFailed {
                     session_id: interrupted_turn.native.session_id,
+                    trigger: Some(devo_protocol::native::item::CompactionTrigger::Manual),
                     message: "compaction canceled".to_string(),
                 },
             )

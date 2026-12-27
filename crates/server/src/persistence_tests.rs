@@ -539,7 +539,7 @@ fn strict_reader_snapshot_ignores_concurrent_partial_append() {
     appender.flush().expect("flush");
 
     let mut seen = 0usize;
-    let saw_tail = super::visit_open_rollout_lines_snapshot(
+    let read = super::visit_open_rollout_lines_snapshot(
         &path,
         file,
         snapshot_len,
@@ -550,7 +550,10 @@ fn strict_reader_snapshot_ignores_concurrent_partial_append() {
         },
     )
     .expect("snapshot read");
-    assert!(!saw_tail, "append beyond snapshot must not be read");
+    assert!(
+        !read.saw_crash_tail,
+        "append beyond snapshot must not be read"
+    );
     assert_eq!(seen, 1);
 }
 
@@ -938,6 +941,12 @@ fn index_rollout_metadata_reads_session_meta_only() {
         .get_session_index(&session_id)
         .expect("get index")
         .expect("indexed session");
+    // A lenient startup scan must never mask the damaged row for strict readers.
+    assert!(
+        rollout_store
+            .journal_session_membership(&record.rollout_path, &session_id)
+            .is_err()
+    );
     assert_eq!(index.session.title.as_deref(), Some("Indexed session"));
     assert_eq!(index.rollout_path, Some(record.rollout_path));
     assert_eq!(index.session.parent_session_id, None);
@@ -2758,3 +2767,133 @@ fn session_settings_line_roundtrips_through_store_and_projectors() {
 
 #[path = "persistence_seeded_settings_tests.rs"]
 mod seeded_settings_tests;
+
+#[test]
+fn cold_child_roster_preserves_identity_after_header_update() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = super::RolloutStore::new(dir.path().to_path_buf(), /*event_log*/ None);
+    let root = sample_record(&store, dir.path().to_path_buf(), /*title*/ None);
+    store.append_session_meta(&root)?;
+    let mut child = sample_record(&store, dir.path().to_path_buf(), Some("Original title"));
+    child.parent_session_id = Some(root.id);
+    child.agent_path = Some("root/worker".into());
+    child.agent_nickname = Some("worker".into());
+    child.agent_role = Some("default".into());
+    let mut renamed = devo_core::native_session_from_record(&child)?;
+    renamed.title = Some("New title".into());
+    store.append_rollout_lines(
+        &root.rollout_path,
+        vec![
+            devo_core::session_line_from_record(&child, child.created_at)?,
+            devo_core::turn_line_from_record(
+                &test_turn_record(child.id, TurnId::new()),
+                Utc::now(),
+            )?,
+            devo_core::session_line(renamed, /*extras*/ None, Utc::now()),
+        ],
+    )?;
+    let index = store.journal_membership_index(&root.rollout_path)?;
+    assert_eq!(
+        index.finished_children,
+        HashMap::from([(
+            child.id,
+            super::ChildRegistration {
+                session_id: child.id,
+                parent_session_id: root.id,
+                agent_path: child.agent_path,
+                nickname: child.agent_nickname,
+                role: child.agent_role,
+                spawned_at: child.created_at,
+                latest_status: Some(devo_protocol::native::turn::TurnStatus::Completed),
+            }
+        )])
+    );
+    Ok(())
+}
+
+#[test]
+fn cold_child_roster_follows_question_revisions_and_turn_state() -> anyhow::Result<()> {
+    use devo_protocol::native::item::{ItemEnvelope, ItemState};
+    use devo_protocol::native::turn::TurnStatus as NativeStatus;
+
+    let dir = tempfile::tempdir()?;
+    let store = super::RolloutStore::new(dir.path().to_path_buf(), /*event_log*/ None);
+    let root = sample_record(&store, dir.path().to_path_buf(), /*title*/ None);
+    store.append_session_meta(&root)?;
+    let mut child = sample_record(&store, dir.path().to_path_buf(), Some("worker"));
+    child.parent_session_id = Some(root.id);
+    child.agent_path = Some("root/worker".into());
+    let turn = test_turn_record(child.id, TurnId::new());
+    let path = &root.rollout_path;
+    store.append_rollout_lines(
+        path,
+        vec![
+            devo_core::session_line_from_record(&child, child.created_at)?,
+            devo_core::turn_line_from_record(&turn, Utc::now())?,
+        ],
+    )?;
+    let finished = store.journal_membership_index(path)?;
+    assert!(finished.finished_children.contains_key(&child.id));
+    let mut question = ItemEnvelope {
+        id: NativeItemId::new(),
+        session_id: child.id,
+        turn_id: turn.id,
+        seq: 1,
+        revision: 1,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        state: ItemState::Waiting,
+        item: NativeItem::UserInputRequest {
+            request_id: "question".into(),
+            target_item_id: None,
+            questions: Vec::new(),
+            answers: None,
+        },
+        parent_id: None,
+    };
+    store.append_canonical_item_at(path, question.clone())?;
+    assert!(
+        store
+            .journal_membership_index(path)?
+            .finished_children
+            .is_empty()
+    );
+    question.revision += 1;
+    question.state = ItemState::Interrupted;
+    store.append_canonical_item_at(path, question)?;
+    assert_eq!(
+        store.journal_membership_index(path)?.finished_children,
+        finished.finished_children
+    );
+
+    let mut parked = devo_core::canonical_turn_from_record(&turn)?;
+    parked.status = NativeStatus::WaitingApproval;
+    parked.completed_at = None;
+    store.append_turn_at(path, &parked, /*extras*/ None)?;
+    assert!(
+        store
+            .journal_membership_index(path)?
+            .finished_children
+            .is_empty()
+    );
+    store.append_turn_at(
+        path,
+        &devo_core::canonical_turn_from_record(&turn)?,
+        /*extras*/ None,
+    )?;
+    store.append_session_deleted_at(path, child.id, Utc::now())?;
+    assert_eq!(
+        store.journal_session_membership(path, &child.id)?,
+        (true, true)
+    );
+    assert!(
+        store
+            .journal_membership_index(path)?
+            .finished_children
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[path = "persistence/projection_tests.rs"]
+mod projection_tests;

@@ -28,6 +28,20 @@ pub(super) async fn run_session_actor(
 ) {
     while let Some(command) = mailbox.recv().await {
         match command {
+            SessionCommand::InstallHistory { archive, reply } => {
+                if state.deferred_history {
+                    let core = Arc::try_unwrap(archive.core_session)
+                        .unwrap_or_else(|_| panic!("expected single-owner restored conversation"))
+                        .into_inner();
+                    state.core.install_replayed_messages(core);
+                    state.turns_by_id = archive.turns_by_id;
+                    state.persisted_turn_items = archive.persisted_turn_items;
+                    state.history_items = archive.history_items;
+                    state.latest_compaction_snapshot = archive.latest_compaction_snapshot;
+                    state.deferred_history = false;
+                }
+                let _ = reply.send(());
+            }
             SessionCommand::CheckoutTurnWorkingSet { turn, reply } => {
                 let working = state.checkout_turn_working_set(&turn);
                 {
@@ -134,7 +148,7 @@ pub(super) async fn run_session_actor(
                 let pending_count = queue
                     .iter()
                     .filter(|item| {
-                        !crate::runtime::handlers::queue_steer::is_parked_host_input(item)
+                        !crate::runtime::handlers::queue_steer::is_parked_input(item)
                             && matches!(
                                 &item.kind,
                                 devo_core::PendingInputKind::UserText { .. }

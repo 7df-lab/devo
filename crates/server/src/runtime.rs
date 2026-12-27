@@ -120,6 +120,7 @@ mod history_cache;
 mod hooks;
 mod host_messages;
 mod inbox;
+mod inbox_session_command;
 #[cfg(test)]
 mod inbox_tests;
 mod interaction_items;
@@ -306,6 +307,9 @@ pub struct ServerRuntime {
     /// Durable cron/heartbeat jobs (`$DEVO_HOME/schedules.json`).
     schedule_store: crate::schedule_store::ScheduleStore,
     schedule_wake_cancel: CancellationToken,
+    /// Signaled once startup discovery has finished. Only list operations
+    /// need to wait for metadata in unrelated journals.
+    pub(crate) session_index_ready: CancellationToken,
     /// Short MCP registry publication and disable critical sections; never transport I/O.
     mcp_publication_gate: Mutex<()>,
     mcp_reconnecting: std::sync::Mutex<HashSet<String>>,
@@ -433,6 +437,19 @@ impl ServerRuntime {
         protocols: ProtocolSet,
     ) -> Arc<Self> {
         let rollout_store = RolloutStore::new(server_home.clone(), Some(Arc::clone(&deps.db)));
+        let runtime = Self::with_rollout_store(server_home, deps, protocols, rollout_store);
+        runtime.session_index_ready.cancel();
+        runtime.start_schedule_wake_loop();
+        runtime
+    }
+
+    /// The standalone server starts the scheduler after metadata discovery.
+    pub(crate) fn with_rollout_store(
+        server_home: PathBuf,
+        deps: ServerRuntimeDependencies,
+        protocols: ProtocolSet,
+        rollout_store: RolloutStore,
+    ) -> Arc<Self> {
         let goal_durable_store = GoalDurableStore::with_primary(
             server_home.clone(),
             rollout_store.clone(),
@@ -539,11 +556,11 @@ impl ServerRuntime {
             sandbox_network_proxy,
             schedule_store: crate::schedule_store::ScheduleStore::new(server_home),
             schedule_wake_cancel: CancellationToken::new(),
+            session_index_ready: CancellationToken::new(),
             mcp_publication_gate: Mutex::new(()),
             mcp_reconnecting: std::sync::Mutex::new(HashSet::new()),
         });
         runtime.start_usage_updates();
-        runtime.start_schedule_wake_loop();
         runtime
     }
 

@@ -73,12 +73,7 @@ Provider 记录在 `providers.json` 中存放 credential 引用：
 如果 provider 引用了不存在的 credential id，Devo 会在解析阶段报错并指出 `auth.json`。
 不要把 `apiKey` 或 `api_key` 写进 `providers.json`。
 
-## 检查配置
+## Verify your setup
 
-运行：
-
-```bash
-devo doctor
-```
-
-`devo doctor` 会输出 config home、配置状态、provider 状态和模型目录状态。手动编辑配置后应运行它。
+Restart `devo` after editing the configuration. Choose a model with `/model`
+and send a short prompt to check that the provider responds.

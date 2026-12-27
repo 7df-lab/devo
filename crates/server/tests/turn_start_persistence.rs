@@ -132,6 +132,11 @@ async fn turn_start_append_failure_does_not_launch_model_turn_or_leave_session_a
     let session = start_session(&runtime, connection_id, data_root.path()).await?;
     let rollout_path = rollout_path_for_session(data_root.path(), &session);
     let original_journal = std::fs::read(&rollout_path)?;
+    let failed_params = serde_json::json!({
+        "sessionId": session.id,
+        "input": [{ "type": "text", "text": "input with failed journal append" }],
+        "idempotencyKey": "failed-turn-start"
+    });
 
     std::fs::remove_file(&rollout_path)?;
     std::fs::create_dir(&rollout_path)?;
@@ -142,7 +147,7 @@ async fn turn_start_append_failure_does_not_launch_model_turn_or_leave_session_a
             serde_json::json!({
                 "id": 3,
                 "method": "turn/start",
-                "params": turn_start_params(&session.id)
+                "params": failed_params
             }),
         )
         .await
@@ -177,42 +182,18 @@ async fn turn_start_append_failure_does_not_launch_model_turn_or_leave_session_a
             }),
         )
         .await
-        .context("held inbox")?;
-    let entries = listed["result"]["entries"].as_array().context("entries")?;
-    assert_eq!(entries.len(), 1, "{listed}");
-    assert_eq!(entries[0]["recoveryRequired"], true);
-    // SQLite admission committed before the separate rollout append failed.
-    // Reopen the DB independently: this is a durable held input, not a phantom
-    // entry in the actor's memory. No provider work happened before the failure.
-    let database =
-        devo_server::db::Database::open(data_root.path().join("turn_start_persistence.db"))?;
-    let claimed = database.list_pending(&session.id, devo_server::db::QueueType::Steer)?;
-    assert_eq!(claimed.len(), 1);
+        .context("waiting inbox")?;
     assert_eq!(
-        serde_json::to_value(claimed[0].id)?,
-        entries[0]["queueItemId"]
-    );
-    // Exercise the same conservative recovery transaction as process startup.
-    database.recover_interrupted_queue_steers(&session.id)?;
-    let durable = database.list_pending(&session.id, devo_server::db::QueueType::Turn)?;
-    assert_eq!(durable.len(), 1);
-    assert_eq!(
-        serde_json::to_value(durable[0].id)?,
-        entries[0]["queueItemId"]
-    );
-    assert_eq!(
-        durable[0]
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("queueSteerRecoveryRequired")),
-        Some(&serde_json::json!(true))
+        listed["result"]["entries"],
+        serde_json::json!([]),
+        "{listed}"
     );
 
     let replay = runtime
         .handle_incoming(
             connection_id,
             serde_json::json!({
-                "id": 5, "method": "turn/start", "params": turn_start_params(&session.id)
+                "id": 5, "method": "turn/start", "params": failed_params
             }),
         )
         .await
@@ -224,26 +205,37 @@ async fn turn_start_append_failure_does_not_launch_model_turn_or_leave_session_a
     assert!(
         timeout(Duration::from_millis(150), stream_calls_rx.recv())
             .await
-            .is_err()
+            .is_err(),
+        "duplicate of the uncertain input unexpectedly invoked provider streaming"
     );
-    let retried = runtime
+
+    let fresh = runtime
         .handle_incoming(
             connection_id,
             serde_json::json!({
-                "id": 6, "method": "session/queue/retry",
-                "params": {"sessionId": session.id, "queueItemId": entries[0]["queueItemId"]}
+                "id": 6,
+                "method": "turn/start",
+                "params": {
+                    "sessionId": session.id,
+                    "input": [{ "type": "text", "text": "fresh after journal repair" }],
+                    "idempotencyKey": "fresh-turn-start"
+                }
             }),
         )
         .await
-        .context("explicit retry")?;
-    assert!(retried.get("error").is_none(), "{retried}");
-    timeout(Duration::from_secs(10), stream_calls_rx.recv())
+        .context("new admission after journal repair")?;
+    assert!(fresh.get("error").is_none(), "{fresh}");
+    let request = timeout(Duration::from_secs(10), stream_calls_rx.recv())
         .await?
-        .context("provider stream after explicit recovery")?;
+        .context("provider stream after journal repair")?;
+    let messages = request_messages_json(&request)?;
     assert!(
-        timeout(Duration::from_millis(150), stream_calls_rx.recv())
-            .await
-            .is_err()
+        messages.contains("fresh after journal repair"),
+        "{messages}"
+    );
+    assert!(
+        !messages.contains("input with failed journal append"),
+        "{messages}"
     );
     interrupt_session(&runtime, connection_id, &session.id, TurnId::new()).await?;
 

@@ -87,6 +87,7 @@ impl ContextCompactionLifecycle {
         runtime
             .broadcast_notification(ServerNotification::ContextCompactionFailed {
                 session_id,
+                trigger: None,
                 message,
             })
             .await;

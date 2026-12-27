@@ -13,12 +13,14 @@
 //! and runs `install.ps1`, which can safely copy the new binary over the old one
 //! after the lock has been released.
 
+use std::env;
+use std::io::{IsTerminal, Write};
 use std::process::Command;
 
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(unix)]
 use anyhow::bail;
+use devo_util_paths::runtime::RuntimeBundle;
 
 #[cfg(unix)]
 const INSTALL_SH_URL: &str = "https://raw.githubusercontent.com/7df-lab/devo/main/install.sh";
@@ -26,14 +28,77 @@ const INSTALL_SH_URL: &str = "https://raw.githubusercontent.com/7df-lab/devo/mai
 const INSTALL_PS1_URL: &str = "https://raw.githubusercontent.com/7df-lab/devo/main/install.ps1";
 
 pub fn run_upgrade() -> Result<()> {
+    confirm_upgrade_target()?;
     run_platform_upgrade()
+}
+
+fn confirm_upgrade_target() -> Result<()> {
+    let Some(bundle) = RuntimeBundle::current() else {
+        return Ok(());
+    };
+    println!("Target installation: {}", bundle.root.display());
+    println!("Node runtime: {}", bundle.node.display());
+    println!("Node packages: {}", bundle.node_global_modules.display());
+    println!("Python runtime: {}", bundle.python.display());
+    println!("Python packages: {}", bundle.python_site.display());
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "Cannot confirm this upgrade without a terminal. Run the installer with --yes after reviewing the target."
+        );
+    }
+    print!("Upgrade this installation? [y/N] ");
+    std::io::stdout()
+        .flush()
+        .context("flush upgrade confirmation prompt")?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("read upgrade confirmation")?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+        bail!("Upgrade cancelled; the installation was not changed.");
+    }
+    Ok(())
+}
+
+fn configure_installer(command: &mut Command) {
+    if let Some(bundle) = RuntimeBundle::current() {
+        // Self-upgrade always replaces the bundle that launched this command.
+        // Do not let an inherited install-dir override redirect the confirmed
+        // operation to a second installation.
+        command
+            .env("DEVO_INSTALL_DIR", &bundle.root)
+            .env("DEVO_INSTALL_ASSUME_YES", "1");
+        if env::var_os("DEVO_NO_MODIFY_PATH").is_none() {
+            command.env("DEVO_NO_MODIFY_PATH", "1");
+        }
+        for (kind, variable, executable) in [
+            ("node", "DEVO_NODE", bundle.node),
+            ("python", "DEVO_PYTHON", bundle.python),
+        ] {
+            if bundle
+                .root
+                .join(format!("runtime/{kind}.external"))
+                .is_file()
+            {
+                command.env(variable, executable);
+            } else {
+                command.env_remove(variable);
+            }
+        }
+    } else {
+        // Source builds do not have a bundle root to confirm. Let the installer
+        // handle its own existing-install prompt instead of bypassing it.
+        command.env_remove("DEVO_INSTALL_ASSUME_YES");
+    }
 }
 
 #[cfg(unix)]
 fn run_platform_upgrade() -> Result<()> {
     println!("Downloading install.sh from {INSTALL_SH_URL} ...");
 
-    let status = Command::new("sh")
+    let mut installer = Command::new("sh");
+    configure_installer(&mut installer);
+    let status = installer
         .arg("-c")
         .arg(unix_upgrade_script())
         .status()
@@ -68,7 +133,9 @@ fn run_platform_upgrade() -> Result<()> {
 
     let parent_pid = std::process::id();
     println!("Downloading install.ps1 from {INSTALL_PS1_URL} ...");
-    Command::new("powershell.exe")
+    let mut installer = Command::new("powershell.exe");
+    configure_installer(&mut installer);
+    installer
         .args([
             "-NoProfile",
             "-ExecutionPolicy",

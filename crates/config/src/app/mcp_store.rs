@@ -1,4 +1,4 @@
-//! Document-preserving MCP server mutations on the user `config.toml`.
+//! Document-preserving MCP server mutations on the selected `config.toml`.
 
 use std::fs;
 
@@ -8,7 +8,6 @@ use crate::McpServerRecordToml;
 use crate::read_provider_config_document;
 use crate::write_atomic;
 
-use super::AppConfigLoader;
 use super::AppConfigStore;
 use super::ensure_toml_table;
 
@@ -31,7 +30,7 @@ impl AppConfigStore {
             .unwrap_or_default())
     }
 
-    /// Upserts one MCP server record into the user-level `config.toml`.
+    /// Upserts one MCP server record into the selected `config.toml`.
     ///
     /// Replaces an existing server table with the same `id`, otherwise creates it.
     /// Creates the top-level `mcp_servers` table when missing.
@@ -40,7 +39,7 @@ impl AppConfigStore {
             anyhow::bail!("mcp server id must not be empty");
         }
 
-        let target_config_file = self.user_config_file.as_path();
+        let target_config_file = self.extension_config_file();
         if let Some(parent) = target_config_file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -54,18 +53,17 @@ impl AppConfigStore {
 
         let data = toml::to_string_pretty(&document)?;
         write_atomic(target_config_file, data.as_bytes())?;
-        self.reload_effective_config()?;
+        self.reload()?;
         Ok(())
     }
 
-    /// Removes one MCP server by id from the user-level `config.toml`.
+    /// Removes one MCP server by id from the selected `config.toml`.
     pub fn remove_mcp_server(&mut self, id: &str) -> anyhow::Result<()> {
-        let id = id.trim();
-        if id.is_empty() {
+        if id.trim().is_empty() {
             anyhow::bail!("mcp server id must not be empty");
         }
 
-        let target_config_file = self.user_config_file.as_path();
+        let target_config_file = self.extension_config_file();
         let mut document = read_provider_config_document(target_config_file)?;
         let mcp_servers = mcp_servers_table_mut(&mut document)?;
         if mcp_servers.remove(id).is_none() {
@@ -74,18 +72,17 @@ impl AppConfigStore {
 
         let data = toml::to_string_pretty(&document)?;
         write_atomic(target_config_file, data.as_bytes())?;
-        self.reload_effective_config()?;
+        self.reload()?;
         Ok(())
     }
 
-    /// Sets the `enabled` flag for one MCP server in the user-level `config.toml`.
+    /// Sets the `enabled` flag for one MCP server in the selected `config.toml`.
     pub fn set_mcp_server_enabled(&mut self, id: &str, enabled: bool) -> anyhow::Result<()> {
-        let id = id.trim();
-        if id.is_empty() {
+        if id.trim().is_empty() {
             anyhow::bail!("mcp server id must not be empty");
         }
 
-        let target_config_file = self.user_config_file.as_path();
+        let target_config_file = self.extension_config_file();
         let mut document = read_provider_config_document(target_config_file)?;
         let mcp_servers = mcp_servers_table_mut(&mut document)?;
         if !mcp_servers.contains_key(id) {
@@ -98,7 +95,7 @@ impl AppConfigStore {
 
         let data = toml::to_string_pretty(&document)?;
         write_atomic(target_config_file, data.as_bytes())?;
-        self.reload_effective_config()?;
+        self.reload()?;
         Ok(())
     }
 
@@ -107,17 +104,9 @@ impl AppConfigStore {
         &self.config.mcp_runtime.servers
     }
 
-    /// Returns the user-level config.toml path used for MCP mutations.
+    /// Returns the user-level config.toml path.
     pub fn user_config_file(&self) -> &std::path::Path {
         &self.user_config_file
-    }
-
-    fn reload_effective_config(&mut self) -> anyhow::Result<()> {
-        self.config = self
-            .loader
-            .load(self.workspace_root.as_deref())
-            .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(())
     }
 }
 

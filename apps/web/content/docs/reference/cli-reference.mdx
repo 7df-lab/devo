@@ -88,15 +88,18 @@ devo server --protocols native,acp
 
 If the singleton is already running, another `devo server` invocation adds the requested protocols to its current set. Protocols remain enabled until the server restarts. Use `devo server --status` to inspect the server without changing its protocols.
 
-## Health Check
+## MCP servers and skills
 
-Diagnose config, provider connectivity, and system health:
+Use `--scope project` in the project directory or `--scope global` (the default)
+for the current user. Each command operates on one scope. Both support `add`,
+`list`, `enable`, `disable` and `remove`.
 
 ```bash
-devo doctor
+devo mcp add --scope project docs --transport http http://localhost:8080/mcp
+devo mcp list --scope project
+devo skill add ./review
+devo skill list
 ```
-
-Run this after changing provider config, credentials, or local tool setup.
 
 ## Upgrade
 

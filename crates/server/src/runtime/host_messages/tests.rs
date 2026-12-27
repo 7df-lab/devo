@@ -118,7 +118,14 @@ async fn host_inputs_keep_origin_in_queue_live_model_and_replay() -> Result<()> 
     assert!(renamed.get("error").is_none(), "{renamed}");
     let agent = HostMessage::agent(sender, "agent-event".into(), AGENT_BODY.into());
     let mut agent_origin = agent.origin.clone();
-    agent_origin.sender_name = Some("reviewer".into());
+    agent_origin.sender_name = runtime
+        .session(sender)
+        .await
+        .context("sender actor")?
+        .summary()
+        .await
+        .context("sender summary")?
+        .agent_message_label();
     runtime
         .deliver_host_message(session, agent, /*queued_metadata*/ None)
         .await?;
@@ -868,7 +875,7 @@ fn legacy_and_managed_completion_share_durable_identity() {
 }
 
 #[tokio::test]
-async fn completed_child_at_turn_limit_keeps_result_held_without_restart() -> Result<()> {
+async fn completed_child_at_turn_limit_keeps_result_waiting_without_restart() -> Result<()> {
     use devo_core::tools::AgentToolCoordinator;
     let home = tempfile::TempDir::new()?;
     let provider = Arc::new(GatedProvider {
@@ -939,13 +946,7 @@ async fn completed_child_at_turn_limit_keeps_result_held_without_restart() -> Re
             .iter()
             .find(|item| item.id == receipt.queue_item_id)
             .context("durable result")?;
-        assert!(crate::runtime::handlers::queue_steer::requires_queue_review(item));
-        assert_eq!(
-            item.metadata
-                .as_ref()
-                .and_then(|m| m.get("maxTurnsReached")),
-            Some(&json!(true))
-        );
+        assert!(!crate::runtime::handlers::queue_steer::requires_queue_review(item));
     }
     let retry = runtime
         .handle_incoming(
@@ -1011,7 +1012,7 @@ async fn completed_child_at_turn_limit_keeps_result_held_without_restart() -> Re
                     .unwrap()
                     .front()
                     .is_some_and(|item| {
-                        crate::runtime::handlers::queue_steer::requires_queue_review(item)
+                        !crate::runtime::handlers::queue_steer::requires_queue_review(item)
                     });
             if stopped && !runtime.has_pending_subagent_work(second) {
                 break;

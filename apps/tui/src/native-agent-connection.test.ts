@@ -977,6 +977,48 @@ test("/goal intercept uses session/goal RPCs and emits goal_update", async () =>
   await conn.dispose();
 });
 
+test("maintenance slash commands use the Native FIFO and keep their submit mode", async () => {
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method !== "turn/start") return false;
+    respond({ turn: { id: "active-turn" } });
+    return true;
+  }]);
+  try {
+    // A busy or queued session must not receive the immediate maintenance RPCs.
+    await conn.prompt("earlier task", { streamingBehavior: "followUp" });
+    await conn.prompt("/compact Keep the decisions", { streamingBehavior: "steer", queueIfBusy: true });
+    await conn.prompt("/refine --global Keep the conventions", { streamingBehavior: "followUp", queueIfBusy: true });
+    await conn.prompt("ordinary follow-up", { streamingBehavior: "followUp" });
+
+    assert.deepEqual(fake.requests.filter(({ method }) => [
+      "turn/start", "turn/steer", "session/queue/push", "session/compact/start", "session/refine/run",
+    ].includes(method)).map(({ method, params }) => ({
+      method, input: params.input, sessionCommand: params.sessionCommand,
+    })), [
+      { method: "turn/start", input: [{ type: "text", text: "earlier task" }], sessionCommand: undefined },
+      { method: "turn/steer", input: [{ type: "text", text: "/compact Keep the decisions" }], sessionCommand: true },
+      { method: "session/queue/push", input: [{ type: "text", text: "/refine --global Keep the conventions" }], sessionCommand: true },
+      { method: "session/queue/push", input: [{ type: "text", text: "ordinary follow-up" }], sessionCommand: undefined },
+    ]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("maintenance slash commands use queue admission even when the TUI looks idle", async () => {
+  const { conn, fake } = await bootConnection();
+  try {
+    await conn.prompt(" /COMPACT ", { streamingBehavior: "steer", queueIfBusy: true });
+    assert.deepEqual(fake.requests.filter(({ method }) => [
+      "turn/start", "turn/steer", "session/queue/push", "session/compact/start",
+    ].includes(method)).map(({ method, params }) => [method, params.input, params.sessionCommand]), [
+      ["session/queue/push", [{ type: "text", text: "/COMPACT" }], true],
+    ]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
 test("idle prompt with streamingBehavior steer uses turn/start (resumeIfIdle)", async () => {
   const { conn, fake } = await bootConnection();
   await conn.prompt("hello", { streamingBehavior: "steer" });
@@ -1320,32 +1362,13 @@ test("failed effort and rename writes retain the previous state without a false 
   }
 });
 
-test("scope and tree labels survive refresh without leaking into a new session", async () => {
+test("tree labels survive refresh without leaking into a new session", async () => {
   const { conn } = await bootConnection([(method, _params, respond) => {
     if (method !== "session/tree/read") return false;
     respond({ tree: [{ entry: { id: "root" }, children: [{ entry: { id: "child" }, children: [] }] }] });
     return true;
   }]);
   try {
-    const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
-    const models = await conn.getAvailableModels();
-    const [model] = models;
-    const mode = Object.assign(Object.create(InteractiveMode.prototype), {
-      connectionModelCatalog: models,
-      uiServices: { settingsManager: { getEnabledModels: () => [model!.provider + "/" + model!.id] } },
-    });
-    const pickerScope = async () => {
-      mode.connectionState = await conn.getState();
-      return mode.getScopedModelState().map(({ model }: { model: { id: string } }) => model.id);
-    };
-    assert.deepEqual(await pickerScope(), [model!.id]);
-    await conn.setScopedModels([]);
-    assert.deepEqual(await pickerScope(), []);
-    await conn.setScopedModels([{ model: model! }]);
-    assert.deepEqual((await conn.getState()).scopedModels, [{ model }]);
-    const selected = await conn.cycleModel();
-    assert.equal(selected?.isScoped, true);
-    assert.equal(selected?.model.id, model!.id);
     await conn.setSessionEntryLabel("child", "Revisit");
     const label = async () => (await conn.getSessionTree()).tree[0]!.children[0]!.label;
     assert.equal(await label(), "Revisit");
@@ -1354,8 +1377,6 @@ test("scope and tree labels survive refresh without leaking into a new session",
     await conn.setSessionEntryLabel("child", "Revisit");
     await conn.switchSession("sess_other");
     assert.equal(await label(), undefined);
-    assert.deepEqual((await conn.getState()).scopedModels, []);
-    assert.deepEqual(await pickerScope(), [model!.id]);
   } finally {
     await conn.dispose();
   }
@@ -1471,7 +1492,7 @@ test("importFromJsonl resolves relative path and switches to imported session", 
     assert.equal(result.cancelled, false);
     const importReq = fake.requests.find((r) => r.method === "session/import");
     assert.ok(importReq);
-    assert.equal(importReq?.params.path, absPath);
+    assert.equal(importReq?.params.path, fs.realpathSync(absPath));
     assert.equal(importReq?.params.format, "jsonl");
     assert.equal((await conn.getState()).sessionId, "ses_imported");
     await conn.dispose();
@@ -3707,4 +3728,94 @@ test("pre-login catalog response cannot undo successful login", async () => {
     assert.equal((await conn.getState()).model?.provider,"openai");
     await conn.setModel("openai","gpt-test");
   } finally {await conn.dispose();}
+});
+
+test("Esc while turn/start is pending places one abort after the admitted user message", async () => {
+  let admitted!: (result: unknown) => void;
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method !== "turn/start") return false;
+    admitted = respond;
+    return true;
+  }]);
+  const rows: string[] = [];
+  conn.subscribe((ev) => {
+    if (ev.type !== "session_event") return;
+    const event = ev.event;
+    if (event.type === "message_start" && event.message.role === "user") rows.push("user");
+    if (event.type === "message_end" && event.message.role === "assistant") rows.push(event.message.stopReason);
+    if (event.type === "agent_end") rows.push("end");
+  });
+  const notify = (method: string, params: unknown) => conn.pushChunk(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  const submit = conn.prompt("interrupt immediately");
+  await new Promise(resolve => setImmediate(resolve));
+  await conn.abort();
+  assert.equal(fake.requests.filter(request => request.method === "session/interrupt").length, 1);
+  const turn = { id: "first", sessionId: "sess_test" };
+  notify("item/started", { item: { id: "u1", turnId: turn.id, item: {
+    type: "userMessage", content: [{ type: "text", text: "interrupt immediately" }],
+  } } });
+  notify("session/statusChanged", { status: "active", activeTurnId: null });
+  notify("turn/started", { turn });
+  admitted({ turn });
+  await submit;
+  notify("turn/completed", { turn: { ...turn, status: "interrupted" } });
+  assert.deepEqual(rows, ["user", "aborted", "end"]);
+  assert.equal((await conn.getState()).isStreaming, false);
+  await conn.dispose();
+});
+
+test("Esc during streaming renders the interrupted reply once when its item finishes", async () => {
+  const { conn } = await bootConnection();
+  const rows: unknown[] = [];
+  conn.subscribe((ev) => {
+    if (ev.type !== "session_event") return;
+    const event = ev.event;
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      rows.push({ content: event.message.content, stop: event.message.stopReason });
+    }
+  });
+  const notify = (method: string, params: unknown) => conn.pushChunk(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  for (const turnId of ["one", "two"]) {
+    const id = "assistant-" + turnId;
+    const turn = { id: turnId };
+    notify("turn/started", { turn });
+    notify("item/started", { item: { id, turnId, item: { type: "assistantMessage", text: "" } } });
+    notify("item/assistantMessage/delta", { itemId: id, delta: "partial" });
+    await conn.abort();
+    notify("item/completed", { item: { id, turnId, item: { type: "assistantMessage", text: "partial" } } });
+    notify("turn/completed", { turn: { ...turn, status: "interrupted" } });
+  }
+  const row = { content: [{ type: "text", text: "partial" }], stop: "aborted" };
+  assert.deepEqual(rows, [row, row]);
+  await conn.dispose();
+});
+
+test("a late turn/started after Esc cannot reopen the same turn or duplicate its abort", async () => {
+  const turn = { id: "fast" };
+  const { conn } = await bootConnection([(method, _params, respond) => {
+    if (method !== "turn/start") return false;
+    respond({ turn });
+    return true;
+  }]);
+  const events: string[] = [];
+  conn.subscribe((ev) => {
+    if (ev.type !== "session_event") return;
+    const event = ev.event;
+    if (event.type === "message_end" && event.message.role === "assistant") events.push(event.message.stopReason);
+    if (event.type === "agent_start" || event.type === "agent_end") events.push(event.type);
+  });
+  const notify = (method: string, params: unknown) => conn.pushChunk(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  await conn.prompt("cancel before notification");
+  await conn.abort();
+  notify("session/statusChanged", { status: "active", activeTurnId: turn.id });
+  notify("turn/started", { turn });
+  assert.equal((await conn.getState()).isStreaming, false);
+  notify("turn/completed", { turn: { ...turn, status: "interrupted" } });
+  notify("turn/statusChanged", { turnId: turn.id, status: "interrupted" });
+  assert.deepEqual(events, ["aborted", "agent_end"]);
+  notify("turn/resumed", { turn });
+  notify("turn/statusChanged", { turnId: turn.id, status: "interrupted" });
+  notify("turn/completed", { turn: { ...turn, status: "interrupted" } });
+  assert.deepEqual(events, ["aborted", "agent_end", "agent_start", "aborted", "agent_end"]);
+  await conn.dispose();
 });

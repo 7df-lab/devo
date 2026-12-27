@@ -18,7 +18,7 @@ use devo_protocol::native::turn::{Turn, TurnStatus as NativeTurnStatus};
 use crate::turn::{RuntimeTurn, RuntimeTurnExtras};
 
 /// Session snapshot accumulated during Native-first resume.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReplayedSession {
     pub(crate) native: Session,
     pub(crate) extras: SessionPersistenceExtras,
@@ -185,7 +185,7 @@ mod tests {
 
 /// Turn snapshot accumulated during Native-first resume (and kept live for
 /// fork/rollback cuts).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReplayedTurn {
     pub(crate) native: Turn,
     pub(crate) extras: TurnPersistenceExtras,

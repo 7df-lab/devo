@@ -303,11 +303,20 @@ export interface AgentConnectionParentMetadata {
 	childId?: string;
 }
 
-export interface AgentConnectionSnapshot {
+/** A chronological history window. Expanding it leaves live messages outside the window. */
+export interface AgentConnectionHistoryWindow {
+	messages: AgentMessage[];
+	loadOlderHistory?: () => Promise<AgentConnectionHistoryWindow | undefined>;
+	/** Completed durable items already represented by the transcript snapshot. */
+	completedItemRevisions?: Record<string, number>;
+	/** Turn starts/terminal states already represented by the snapshot. */
+	transcriptTurns?: Record<string, "started" | "terminal">;
+}
+
+export interface AgentConnectionSnapshot extends AgentConnectionHistoryWindow {
 	/** Authoritative start of the currently running turn, in Unix milliseconds. */
 	activeTurnStartedAt?: number;
 	state: AgentConnectionState;
-	messages: AgentMessage[];
 	/** In-flight assistant message, separate from finalized transcript messages. */
 	streamingMessage?: AgentMessage;
 	/** Native identities represented by the restored in-flight assistant row. */
@@ -322,22 +331,12 @@ export interface AgentConnectionSnapshot {
 	lastEventSequence?: number;
 	lastEventCursor?: AgentConnectionEventCursor;
 	replay?: AgentConnectionReplayInfo;
-	/** Completed durable items already represented by the transcript snapshot. */
-	completedItemRevisions?: Record<string, number>;
-	/** Turn starts/terminal states already represented by the snapshot. */
-	transcriptTurns?: Record<string, "started" | "terminal">;
-}
-
-export interface AgentConnectionScopedModel {
-	model: AgentConnectionModel;
-	thinkingLevel?: ThinkingLevel;
 }
 
 export interface AgentConnectionModelCycleResult {
 	model: AgentConnectionModel;
 	thinkingLevel: ThinkingLevel;
 	serviceTier: ServiceTier;
-	isScoped: boolean;
 }
 
 export interface AgentConnectionTurnRecovery {
@@ -377,9 +376,6 @@ export interface AgentConnectionState {
 	goal: GoalState;
 	/** Legacy state snapshot wire field; retain for daemon/client compatibility. */
 	heartbeat?: AgentCronJob | null;
-	scopedModels: AgentConnectionScopedModel[];
-	/** False if this session should inherit the saved model selection, including after restart. */
-	scopedModelsOverridden?: boolean;
 	activeToolNames: string[];
 	contextUsage: SessionStats["contextUsage"];
 	cumulativeUsage?: CumulativeUsage;
@@ -565,8 +561,8 @@ export interface AgentConnectionForkOptions {
 
 export interface AgentConnectionSwitchSessionOptions {
 	cwdOverride?: string;
-	/** Load the target session's history before resolving, or defer it to initial hydration. */
-	historyLoadMode?: "blocking" | "deferred";
+	/** Paged hydration defers history and exposes older pages on the initial snapshot. */
+	historyLoadMode?: "blocking" | "deferred" | "paged";
 }
 
 export interface AgentConnectionNavigateTreeOptions {
@@ -754,7 +750,7 @@ export interface AgentConnection {
 	getResourceSnapshot(): Promise<AgentConnectionResourceSnapshot>;
 	getModelCatalog(): Promise<AgentConnectionModelCatalog>;
 	/** Refresh remote directories in the background; retain the cached catalog on failure. */
-	refreshModelCatalog?(): Promise<AgentConnectionModelCatalog>;
+	refreshModelCatalog?(options?: { force?: boolean }): Promise<AgentConnectionModelCatalog>;
 	getAvailableModels(): Promise<AgentConnectionModel[]>;
 	getSessionStats(): Promise<SessionStats>;
 	getContextTree(): Promise<ContextTreeNode>;
@@ -833,7 +829,6 @@ export interface AgentConnection {
 
 	setModel(provider: string, modelId: string): Promise<AgentConnectionModel>;
 	cycleModel(direction?: "forward" | "backward"): Promise<AgentConnectionModelCycleResult | undefined>;
-	setScopedModels(scopedModels: AgentConnectionScopedModel[]): Promise<void>;
 	setThinkingLevel(level: ThinkingLevel): Promise<void>;
 	/** Current session permission profile (`session.settings.permissionProfile`). */
 	readPermissionProfile(): Promise<"default" | "autoReview" | "fullAccess">;

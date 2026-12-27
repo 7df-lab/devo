@@ -48,6 +48,8 @@ jobs:
           version: "0.11.13"
       - name: Packaging and installer unit tests
         run: bun test scripts/runtime
+      - name: Offline transfer kit tests
+        run: uv run --no-project --python 3.13 --with pip python -B -m unittest scripts.runtime.test_prepare_offline scripts.runtime.test_offline_presets
       - name: Create backend placeholders for runtime-only packaging checks
         shell: bash
         run: |

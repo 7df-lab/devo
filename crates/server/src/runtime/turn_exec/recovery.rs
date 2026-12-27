@@ -155,7 +155,7 @@ impl ServerRuntime {
     ) -> anyhow::Result<bool> {
         let gate = self.recovery_gate(session_id).await;
         let _guard = gate.lock().await;
-        let Some(mut saved) = self.saved_turn(session_id).await? else {
+        let Some(saved) = self.saved_turn(session_id).await? else {
             return Ok(false);
         };
         if expected_turn_id.is_some_and(|id| id != saved.turn.turn_id())
@@ -163,6 +163,74 @@ impl ServerRuntime {
         {
             return Ok(false);
         }
+        self.close_saved_turn(session_id, saved, "Canceled by user.")
+            .await?;
+        super::spawn_post_turn_scheduling(
+            Arc::clone(self),
+            session_id,
+            /*should_auto_continue_goal*/ false,
+        );
+        Ok(true)
+    }
+
+    /// On explicit session resume, let waiting input supersede a turn left
+    /// behind by the process. Do not replay that turn or override a live turn,
+    /// a pending approval, a provider failure, or an explicit cancellation.
+    pub(in crate::runtime) async fn advance_queue_past_crashed_turn(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> anyhow::Result<()> {
+        let gate = self.recovery_gate(session_id).await;
+        let _recovery_guard = gate.lock().await;
+        let Some(handle) = self.session(session_id).await else {
+            return Ok(());
+        };
+        let _admission_guard = handle.lock_state_change().await;
+        let Some(snapshot) = handle.turn_reservation_snapshot().await else {
+            return Ok(());
+        };
+        if snapshot.active_turn.is_some() || snapshot.parent_session_id.is_some() {
+            return Ok(());
+        }
+        {
+            use super::super::handlers::queue_steer::{inbox_head_index, requires_queue_review};
+            let queue = snapshot
+                .pending_turn_queue
+                .lock()
+                .expect("pending queue mutex poisoned");
+            if inbox_head_index(&queue).is_none_or(|index| requires_queue_review(&queue[index])) {
+                return Ok(());
+            }
+        }
+        let Some(saved) = self.saved_turn(session_id).await? else {
+            return Ok(());
+        };
+        if saved.turn.native.status == devo_protocol::native::turn::TurnStatus::InProgress
+            || saved.execution.recovery.as_ref().is_some_and(|state| {
+                state.disposition == RecoveryDisposition::Available
+                    && matches!(
+                        state.reason.as_str(),
+                        super::super::lifecycle::PROCESS_EXITED_DURING_TURN
+                            | super::super::lifecycle::PROCESS_LOST_DURING_TURN
+                    )
+            })
+        {
+            self.close_saved_turn(
+                session_id,
+                saved,
+                "Continued with waiting input after restart.",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn close_saved_turn(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        mut saved: SavedTurn,
+        reason: &str,
+    ) -> anyhow::Result<()> {
         let journal = RolloutToolJournal::new(
             Arc::clone(self),
             saved.rollout_path,
@@ -175,7 +243,7 @@ impl ServerRuntime {
                     revision: saved.recovery.revision + 1,
                     attempt: saved.recovery.attempt,
                     disposition: RecoveryDisposition::Canceled,
-                    reason: "Canceled by user.".into(),
+                    reason: reason.into(),
                     idempotency_key: None,
                 },
                 input: None,
@@ -202,12 +270,7 @@ impl ServerRuntime {
         )
         .await;
         self.broadcast_recovery_state(session_id).await;
-        super::spawn_post_turn_scheduling(
-            Arc::clone(self),
-            session_id,
-            /*should_auto_continue_goal*/ false,
-        );
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) async fn persist_recovery_disposition(

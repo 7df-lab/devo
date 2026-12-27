@@ -445,6 +445,14 @@ impl SessionState {
             .collect()
     }
 
+    /// Install a lazily restored transcript, keeping live settings, queue,
+    /// usage counters and permissions owned by the receiving actor.
+    pub fn install_replayed_messages(&mut self, source: Self) {
+        self.messages = source.messages;
+        self.prompt_messages = source.prompt_messages;
+        self.prompt_extensions = source.prompt_extensions;
+    }
+
     pub fn prompt_source_messages(&self) -> &[Message] {
         self.prompt_messages
             .as_deref()

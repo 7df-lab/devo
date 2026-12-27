@@ -31,7 +31,9 @@ The Unix installer accepts these options:
 | `--version <version>` | Pin the Devo release instead of installing the latest release. |
 | `--binary <path>` | Install a local `devo` binary instead of downloading a release archive. |
 | `--install-dir <dir>` | Install into a custom directory. |
-| `--offline` | Install from files placed next to `install.sh`. |
+| `--offline` | Install or upgrade from files placed next to `install.sh`. |
+| `--offline-packages <dir>` | Apply a separately prepared offline Python/Node package kit. |
+| `--yes` | Confirm the selected existing install for unattended installation or upgrade. |
 | `--no-modify-path` | Skip shell profile updates. |
 
 Useful environment variables:
@@ -40,7 +42,7 @@ Useful environment variables:
 | --- | --- |
 | `VERSION` | Same as `--version`. |
 | `DEVO_INSTALL_DIR` | Same as `--install-dir`. |
-| `DEVO_SKIP_RG_INSTALL=1` | Skip a separate legacy `rg` download; full bundles already include it. |
+| `DEVO_NO_MODIFY_PATH=1` | Skip shell profile and GitHub Actions PATH updates. |
 
 ## Windows
 
@@ -57,7 +59,27 @@ $env:VERSION = "v0.2.0"; irm 'https://raw.githubusercontent.com/7df-lab/devo/mai
 ```
 
 The Windows installer installs to the current user's local program directory
-and updates the user `Path`. It does not require an administrator shell.
+and updates the user `Path`. Set `$env:DEVO_NO_MODIFY_PATH = "1"` to skip PATH
+updates. Set `$env:DEVO_INSTALL_DIR` to choose an installation directory.
+
+## Use Existing Runtimes
+
+On either platform, set `DEVO_NODE` and/or `DEVO_PYTHON` to the path of an
+existing executable before running the installer. The installer uses its
+private runtime for each unset variable.
+
+| Variable | Compatibility |
+| --- | --- |
+| `DEVO_NODE` | Node.js 22.8 or newer for the release architecture. |
+| `DEVO_PYTHON` | Standard CPython 3.13 that can import the release's bundled Python dependencies. |
+
+Both online and offline installation support these overrides for releases
+with external runtime support. The online installer skips the corresponding
+runtime pack download. Devo records the executable paths and reuses them on
+`devo upgrade`. To switch back to a private runtime, rerun the installer
+with the corresponding variable unset.
+On Windows, `DEVO_NODE` must point to an executable named `node.exe` so agent
+subprocesses can start it by command name.
 
 ## Build From Source
 
@@ -65,7 +87,7 @@ Use this path when you are contributing to Devo or testing unreleased changes.
 When running directly from the source tree, local execution tools need Python
 3.11 or newer on `PATH`. Devo checks `python`, `python3`, and common versioned
 names, skipping incompatible interpreters such as the Python 3.9 supplied by
-some macOS installations. `devo doctor` reports the Python it resolved. Release
+some macOS installations. Release
 bundles use their own Python and do not depend on `PATH` for it.
 
 ```bash
@@ -93,12 +115,187 @@ On Linux and macOS, `devo upgrade` downloads `install.sh` and runs it. On
 Windows, it starts a detached PowerShell installer because Windows cannot
 replace the running `devo.exe` while the current process still owns the file.
 
-## Install Without Internet Access
+## Uninstall
 
-Download the complete CLI archive for the destination OS/architecture and
-`SHA256SUMS.txt` from the same release on a connected computer. Verify its SHA-256
-and transfer the files. Extract the full archive and run its `devo` executable
-directly, or run the included installer from the extracted directory:
+Close Devo sessions and stop any Devo daemon, then run `devo uninstall`.
+Confirm the prompt or pass `--yes` for unattended removal. The command
+removes the CLI bundle, its recorded PATH changes, Devo user data, and the
+installer's cached runtime packs by default. It leaves external executables
+and unrelated files in a shared install directory in place.
+
+| Option | Keeps |
+| --- | --- |
+| `--keep-config` | Settings, provider credentials, and user customizations. |
+| `--keep-history` | Saved sessions, session artifacts, and the history database. |
+| `--keep-runtimes` | Downloaded runtime packs. Use this when another installation shares the cache. |
+
+For example, `devo uninstall --keep-config --keep-history --keep-runtimes`
+keeps all three categories. Set `DEVO_HOME` to the custom directory if you used
+one. On Windows the executable is removed after the command exits. Older
+Windows installs may require removing their PATH entry manually.
+
+## Offline Install, Upgrade, and Package Updates
+
+The complete terminal archive contains devo, ripgrep, the TUI, Node.js, CPython,
+npm, and application dependencies. The disconnected computer does not need
+system Python, pip, Node.js, npm, Rust, or Bun. Linux still requires glibc 2.28
+or newer.
+
+### Download the preparation tools
+
+On a connected computer, choose a [release](https://github.com/7df-lab/devo/releases)
+that includes `presets.json`. Keep that file next to both scripts from the same
+release. The scripts require Python 3.9 or newer. Plain installs and custom
+`--packages` manifests work without `presets.json`. No repository checkout is
+required.
+
+Enter the release tag including the leading `v`. Use a new output directory for
+each kit. The first example prepares a basic x64 Linux kit. For macOS, substitute
+the matching target from the table.
+
+```bash
+mkdir devo-offline-tools && cd devo-offline-tools
+printf 'devo release tag (including v)> '
+read -r version
+for file in prepare_offline.py offline_packages.py presets.json; do
+    curl -fLO "https://github.com/7df-lab/devo/releases/download/$version/$file"
+done
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-offline
+```
+
+On Windows, use PowerShell and replace `python3` with `py -3` in later examples.
+
+```powershell
+$version = Read-Host 'devo release tag (including v)'
+New-Item -ItemType Directory devo-offline-tools
+Set-Location devo-offline-tools
+foreach ($file in 'prepare_offline.py', 'offline_packages.py', 'presets.json') {
+    Invoke-WebRequest "https://github.com/7df-lab/devo/releases/download/$version/$file" -OutFile $file
+}
+py -3 .\prepare_offline.py $version x86_64-pc-windows-msvc devo-offline
+```
+
+| Target OS | x64 | ARM64 |
+| --- | --- | --- |
+| Linux | `x86_64-linux-musl` | `aarch64-linux-musl` |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` |
+
+### Choose dependency presets
+
+Run these commands from the tools directory. Both work offline without a
+release tag, target or output path.
+
+```bash
+python3 prepare_offline.py --list-presets
+python3 prepare_offline.py --show-preset engineering
+```
+
+| Preset | Use it for |
+| --- | --- |
+| `pdf` | Extract tables, merge PDFs and generate reports. |
+| `word` | Read, create and fill Word documents from templates. |
+| `excel` | Read, analyze and write spreadsheets. |
+| `ppt` | Build and edit PowerPoint presentations. |
+| `office` | Combine `pdf`, `word`, `excel` and `ppt`. |
+| `data-analysis` | Analyze data, run statistics and plot charts. |
+| `browser` | Automate browsers and parse HTML in Python. |
+| `network` | Call APIs and exchange messages over HTTP, WebSockets or ZeroMQ. |
+| `security` | Analyze saved captures, forensic files and logs, inspect certificates, monitor systems and build reports. |
+| `communication` | Model digital communication systems and use serial ports. |
+| `space` | Calculate satellite orbits and astronomical coordinates. |
+| `telemetry` | Decode binary telemetry and CCSDS packets. |
+| `simulation` | Model and simulate control systems. |
+| `engineering` | Combine `communication`, `space`, `telemetry` and `simulation`. |
+| `development` | Test and lint Python code, work with Git and inspect processes. |
+| `node-development` | Compile, run and format TypeScript. |
+| `node-office` | Generate Excel and PowerPoint files in Node.js. |
+| `node-browser` | Automate browsers and parse HTML in Node.js. |
+| `all` | Include all other presets for Python and Node.js. |
+
+Use commas or repeat `--preset`. The command checks platform availability,
+resolves transitive dependencies and builds the kit.
+
+```bash
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-with-presets --preset office --preset data-analysis
+```
+
+**Prepare extra resources separately.** Playwright needs matching browser
+binaries and may require additional shared libraries on Linux. PDF and chart
+rendering can require fonts installed on the target. Astronomy calculations can
+require ephemeris files, Earth orientation parameters and time reference data.
+GitPython needs a Git executable. Transfer any required files before disconnecting.
+
+### Prepare a security kit
+
+```bash
+python3 prepare_offline.py --show-preset security
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-security --preset security
+```
+
+`--show-preset` uses the host platform. The preset matches `cryptography` and
+`pyOpenSSL` to the bundled runtime. You can combine it with
+`--packages packages.json` or use `--packages-only` for an existing installation.
+
+For both `security` and `all`, prepare these resources separately.
+
+- On the offline target, put TShark on `PATH` for PyShark to read saved captures.
+  Install a matching libmagic shared library and its `magic.mgc` database for
+  python-magic. The script warns if it cannot find the tools on the preparation
+  computer. Check the target separately with `tshark --version` and
+  `import magic; print(magic.from_buffer(b"hello"))` in the installed Python runtime.
+- On the connected computer, allow pip to build `hexdump` and `unicodecsv` from
+  source. For CPython 3.13, `cbor2==6.3.0` lacks an Intel macOS wheel and
+  `yara-python==4.5.4` lacks a Windows ARM64 wheel. Supply a compatible wheel
+  or build locally with Rust for cbor2 or a native C toolchain for yara-python.
+  On macOS before 15, pySigma's `google-re2` may also need a local build.
+
+### Add or override packages
+
+Save exact versions in `packages.json`. Supply it alone or combine it with presets.
+
+```json
+{
+  "python": ["humanize==4.12.3"],
+  "node": ["is-number@7.0.0"]
+}
+```
+
+```bash
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-custom --packages packages.json
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-combined --preset office,engineering --packages packages.json
+```
+
+The script deduplicates identical pins separately for Python and Node.js.
+Conflicting preset pins stop preparation. Explicit `--packages` versions take
+precedence over preset pins and the plan reports each change. Check conflicts
+against devo's bundled dependencies before choosing a different pin.
+
+The complete archive's `runtime/packages.json` or the package kit's `packages.json`
+records the selected presets, direct pins and packaged transitive versions.
+Keep the generated kit to reuse the exact files.
+
+### Check compatibility
+
+- Prepare extra packages on the target OS and CPU architecture. If the bundled
+  Python has no pip, run the preparation script with CPython 3.13 and pip
+  (`python3.13` or `py -3.13`).
+- For custom runtimes, set `DEVO_PYTHON` and `DEVO_NODE` on the preparation
+  machine to compatible local executables. Match CPython 3.13 and the target
+  Node.js major version and module ABI. The bundled Node.js version is 24.
+- On all six targets, `telemetry`, `engineering` and `all` include
+  `ccsdspy==2.1.0`, which ships as source. Allow pip to fetch its build
+  dependencies on the connected computer.
+- On Windows ARM64, `space`, `engineering` and `all` require Astropy's
+  `pyerfa` dependency, which lacks a compatible CPython 3.13 wheel. You may
+  need a native build toolchain. If a build fails, check the reported package
+  and target, choose a compatible pin or narrower preset, and test the kit on
+  the target.
+
+### Install or upgrade offline
+
+Transfer the whole output directory, including the archive, checksum and
+installer. From that directory run the command for your system.
 
 ```bash
 sh ./install.sh --offline
@@ -108,27 +305,40 @@ sh ./install.sh --offline
 .\install.ps1 -Offline
 ```
 
-The archive includes ripgrep and all TUI/Python dependencies. First launch does
-not download runtimes or run package managers. Re-running the installer repairs
-the original incomplete v0.2.0 installation. Close running Devo instances before
-upgrading on Windows. Provider settings and sessions stay in your Devo home.
+On upgrade, review the installation root, runtime paths and package locations
+before confirming. Python packages go into `runtime/python-site`. Node packages
+use the npm global prefix under `runtime/node`, available to agent programs
+through CommonJS and ESM.
 
-Cloud models still require connectivity. Offline inference requires a compatible
-local endpoint with model weights already downloaded, or an accessible LAN
-before disconnecting. Disable catalog/update refreshes in `config.toml`:
+### Update packages separately
 
-```toml
-[updates]
-enabled = false
-check_on_startup = false
+Use the installed devo version and target. Preparation still downloads and
+verifies the full release, but only the package kit needs to be transferred.
 
-[catalog]
-offline = true
-refresh_on_startup = false
+> Existing packages omitted from this update are preserved. Packages selected
+> directly or as dependencies may update existing packages with the same names.
+
+```bash
+python3 prepare_offline.py "$version" x86_64-linux-musl devo-package-update --preset office,space --packages packages.json --packages-only
 ```
 
-These flags do not block provider, tool or MCP traffic. Use `devo doctor` to check
-the private runtimes and Python dependencies.
+Copy the kit to the offline computer and open a terminal **inside the kit**.
+Use the included installer on Linux or macOS, or on Windows with PowerShell.
+
+```bash
+sh ./install.sh --offline-packages .
+```
+
+```powershell
+.\install.ps1 -OfflinePackages $PWD.Path
+```
+
+The installer asks for confirmation and checks the kit, runtime compatibility
+and package manifest before applying the update.
+
+Cloud models still require network access. For fully disconnected use, prepare
+a reachable local or LAN model first, and disable catalog and update checks if
+needed.
 
 ## Verify
 
@@ -136,7 +346,6 @@ Open a new terminal and run:
 
 ```bash
 devo --version
-devo doctor
 ```
 
 If `devo` is not found, add the install directory to `PATH` and reopen the

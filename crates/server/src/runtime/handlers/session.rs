@@ -398,6 +398,7 @@ impl ServerRuntime {
             .map(|entry| entry.rollout_path.clone());
         let rollout_path_for_db = rollout_path.clone();
         let actor_state = SessionActorState {
+            deferred_history: false,
             runtime_context,
             rollout_path,
             session_file_lock,
@@ -503,6 +504,7 @@ impl ServerRuntime {
         &self,
         include_children: bool,
     ) -> Vec<devo_protocol::native::session::Session> {
+        self.session_index_ready.cancelled().await;
         let mut sessions_by_id = match if include_children {
             self.deps.db.list_sessions()
         } else {
@@ -1596,23 +1598,34 @@ impl ServerRuntime {
         &self,
         session_id: SessionId,
     ) -> Result<Option<devo_protocol::native::session::Session>, String> {
-        self.usage_ledger
-            .load_session(session_id)
-            .map_err(|error| error.to_string())?;
+        let usage = self
+            .usage_ledger
+            .summary_for_read(session_id)
+            .map_err(|error| error.to_string())?
+            .usage;
         let rollout_path =
             self.resolve_existing_rollout_path(session_id, self.indexed_rollout_path(session_id))?;
-        // Only the metadata header is needed here; the filtered meta reader
-        // skips the typed parse of every non-meta line, which dominates a
-        // full canonical-history read on large journals.
+        // Hydration already folded the header, including persist-first settings.
+        // Reuse it only while the exact journal version is still current.
         let history_session = match rollout_path {
             Some(path) => {
-                match devo_core::read_rollout_session_meta_for_session(&path, &session_id) {
-                    Ok(session) => session.map(|session| *session),
-                    Err(devo_core::HistoryReadError::SessionDeleted { .. }) => return Ok(None),
-                    Err(error) => {
-                        return Err(format!(
-                            "failed to read session metadata for {session_id}: {error}"
-                        ));
+                let stamp = crate::persistence::journal_stamp(&path);
+                if stamp.cacheable()
+                    && let Some(history) = self.history_cache.cached(session_id, &path, stamp).await
+                {
+                    history.session.as_deref().cloned()
+                } else if let Some(header) = self.rollout_store.projected_header(&path, session_id)
+                {
+                    Some(*header)
+                } else {
+                    match devo_core::read_rollout_session_meta_for_session(&path, &session_id) {
+                        Ok(session) => session.map(|session| *session),
+                        Err(devo_core::HistoryReadError::SessionDeleted { .. }) => return Ok(None),
+                        Err(error) => {
+                            return Err(format!(
+                                "failed to read session metadata for {session_id}: {error}"
+                            ));
+                        }
                     }
                 }
             }
@@ -1627,7 +1640,7 @@ impl ServerRuntime {
             if let Some(history) = history_session.as_ref() {
                 session.version = session.version.max(history.version);
             }
-            if let Some(usage) = self.usage_ledger.session_usage(session_id) {
+            if let Some(usage) = usage {
                 session.usage = usage;
             }
             return Ok(Some(session));
@@ -1639,7 +1652,7 @@ impl ServerRuntime {
             session.settings.effective_context_window =
                 Some(crate::runtime::context_occupancy::resolved_compaction_limit(model));
         }
-        if let Some(usage) = self.usage_ledger.session_usage(session_id) {
+        if let Some(usage) = usage {
             session.usage = usage;
         }
         Ok(Some(session))
@@ -1655,11 +1668,13 @@ impl ServerRuntime {
         session_id: SessionId,
         session: &mut devo_protocol::native::session::Session,
     ) {
-        if let Err(error) = self.usage_ledger.load_session(session_id) {
-            tracing::warn!(%session_id, %error, "failed to replay session usage");
-        }
-        if let Some(usage) = self.usage_ledger.session_usage(session_id) {
-            session.usage = usage;
+        match self.usage_ledger.summary_for_read(session_id) {
+            Ok(summary) => {
+                if let Some(usage) = summary.usage {
+                    session.usage = usage;
+                }
+            }
+            Err(error) => tracing::warn!(%session_id,%error,"failed to replay session usage"),
         }
         match self.active_turns.active_turn(session_id).await {
             Some(turn) => {
@@ -1878,11 +1893,15 @@ impl ServerRuntime {
             let session_id = session.id;
             // Enrich only the requested page. Read committed calls directly,
             // including unhydrated sessions and a delayed publication pump.
-            if let Err(error) = self.usage_ledger.load_session(session_id) {
-                tracing::warn!(%session_id, %error, "failed to replay listed session usage");
-            }
-            if let Some(usage) = self.usage_ledger.session_usage(session_id) {
-                session.usage = usage;
+            match self.usage_ledger.summary_for_read(session_id) {
+                Ok(summary) => {
+                    if let Some(usage) = summary.usage {
+                        session.usage = usage;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%session_id,%error,"failed to replay listed session usage")
+                }
             }
             if let Some(turn_id) = active_turn_ids.get(&session_id).copied() {
                 session.status = devo_protocol::native::session::SessionStatus::Active;
@@ -2002,9 +2021,9 @@ impl ServerRuntime {
             .await;
         self.runtime_arc()
             .enqueue_hosted_web_checks(legacy_session_id);
-        self.native_session_resume_response(request_id, legacy_session_id)
+        self.native_session_resume_response(request_id.clone(), legacy_session_id)
             .await
-            .unwrap_or(response)
+            .unwrap_or_else(|| self.session_missing(request_id))
     }
 
     async fn native_session_resume_response(
@@ -2072,9 +2091,17 @@ impl ServerRuntime {
             .resolve_existing_rollout_path(session_id, self.indexed_rollout_path(session_id))
             .ok()
             .flatten()?;
-        devo_core::read_canonical_history_for_session(&rollout_path, &session_id)
+        if let Some(occupancy) = self
+            .rollout_store
+            .projected_occupancy(&rollout_path, session_id)
+        {
+            return occupancy;
+        }
+        self.history_cache
+            .load(session_id, rollout_path)
+            .await
             .ok()
-            .and_then(|history| history.latest_context_occupancy)
+            .and_then(|history| history.latest_context_occupancy.clone())
     }
 
     pub(crate) async fn restore_existing_session_with_tool_registry_update(
@@ -2120,6 +2147,10 @@ impl ServerRuntime {
             }
         };
         let state_change_guard = session_handle.lock_state_change().await;
+        let acp = matches!(
+            tool_registry_update,
+            RuntimeSessionToolRegistryUpdate::ReplaceIfCwdMatches { .. }
+        );
         match tool_registry_update {
             RuntimeSessionToolRegistryUpdate::KeepCurrent => {}
             RuntimeSessionToolRegistryUpdate::ReplaceIfCwdMatches { cwd, tool_registry } => {
@@ -2136,14 +2167,17 @@ impl ServerRuntime {
                 }
             }
         }
-        let Some(resume_snapshot) = session_handle.resume_snapshot().await else {
-            return self.session_missing(request_id);
+        // Only ACP consumes the legacy transcript. Native clients read the
+        // indexed transcript separately and must not clone it into a throwaway
+        // response while holding the state change gate.
+        let snapshot = if acp {
+            let Some(snapshot) = session_handle.resume_snapshot().await else {
+                return self.session_missing(request_id);
+            };
+            Some(snapshot)
+        } else {
+            None
         };
-        let session = resume_snapshot.summary.native;
-        let latest_turn = resume_snapshot.latest_turn.map(|turn| turn.native);
-        let loaded_item_count = resume_snapshot.loaded_item_count;
-        let history_items = resume_snapshot.history_items;
-        let pending_texts = resume_snapshot.pending_texts;
         // Queue recovery below acquires this same gate. Release it after the
         // snapshot/tool-registry mutation, before hooks or queue admission.
         drop(state_change_guard);
@@ -2158,14 +2192,26 @@ impl ServerRuntime {
         tracing::info!(
             connection_id,
             session_id = %params.session_id,
-            loaded_item_count,
-            has_latest_turn = latest_turn.is_some(),
-            pending_count = pending_texts.len(),
             "resumed session"
         );
-        self.runtime_arc()
+        let runtime = self.runtime_arc();
+        if let Err(error) = runtime
+            .advance_queue_past_crashed_turn(params.session_id)
+            .await
+        {
+            tracing::warn!(session_id = %params.session_id, %error, "cannot advance queue past crashed turn");
+        }
+        runtime
             .resume_pending_queue_if_idle(params.session_id)
             .await;
+        let Some(snapshot) = snapshot else {
+            return serde_json::json!({"id": request_id,"result":{}});
+        };
+        let session = snapshot.summary.native;
+        let latest_turn = snapshot.latest_turn.map(|turn| turn.native);
+        let loaded_item_count = snapshot.loaded_item_count;
+        let history_items = snapshot.history_items;
+        let pending_texts = snapshot.pending_texts;
         serde_json::to_value(SuccessResponse {
             id: request_id,
             result: SessionResumeResult {
@@ -2611,6 +2657,8 @@ impl ServerRuntime {
         let pending_turn_queue = Arc::clone(&source.pending_turn_queue);
         let steer_input_queue = Arc::clone(&source.steer_input_queue);
         Ok(RuntimeSession {
+            deferred_history: false,
+            restored_leaf: None,
             runtime_context,
             rollout_path: None,
             summary,

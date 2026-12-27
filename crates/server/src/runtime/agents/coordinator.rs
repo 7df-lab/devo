@@ -113,9 +113,9 @@ impl ServerRuntime {
         params: devo_protocol::CloseAgentParams,
     ) -> Result<devo_protocol::CloseAgentResult, ToolCallError> {
         let child_session_id = self
-            .resolve_child_agent(params.session_id, &params.target)
+            .resolve_agent_route(params.session_id, &params.target)
             .await?
-            .session_id;
+            .to_session_id;
         let status = self
             .close_child_agent(params.session_id, child_session_id)
             .await?;

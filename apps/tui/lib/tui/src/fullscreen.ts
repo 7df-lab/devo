@@ -690,6 +690,16 @@ export class FullscreenViewport {
 		this.following = this.scrollTop >= this.lastMaxScroll;
 	}
 
+	/** Preserve the viewport and any text selection when history is prepended. */
+	shiftForPrepend(rows: number): void {
+		if (!this.following) this.scrollTop = Math.max(0, this.scrollTop + rows);
+		this.lastMaxScroll = Math.max(0, this.lastMaxScroll + rows);
+		if (this.selectionMode !== "frame") {
+			if (this.selectionAnchor) this.selectionAnchor.line += rows;
+			if (this.selectionHead) this.selectionHead.line += rows;
+		}
+	}
+
 	scrollToTop(): void {
 		this.scrollTop = 0;
 		this.following = this.lastMaxScroll === 0;

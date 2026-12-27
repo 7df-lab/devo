@@ -170,7 +170,7 @@ test("compaction history completing after session switch cannot replace target t
   assert.deepEqual(rows, []);
 });
 
-test("compaction snapshot keeps one real tool row across queued turn lifecycle events", async () => {
+test("compaction snapshot keeps one real tool row through paging and queued lifecycle events", async () => {
   initTheme("dark");
   const mode = Object.create(InteractiveMode.prototype) as any;
   const history = deferred(), loading = deferred();
@@ -183,18 +183,23 @@ test("compaction snapshot keeps one real tool row across queued turn lifecycle e
     completedTranscriptItems: {}, pendingTools: new Map(), pendingToolCreations: new Set(),
     startedToolCalls: new Set(), pendingToolGeneration: 0, ipythonToolComponents: new Map(),
     lateIpythonSentAgentMessages: new Map(), toolDefinitionCache: new Map(),
-    chatContainer: new Container(), ui: { requestRender() {} }, footer: { invalidate() {} },
+    chatContainer: new Container(), ui: {
+      requestRender() {},
+      prependTranscript(_chat: Container, change: () => void) { change(); },
+    }, footer: { invalidate() {} },
     isInitialized: true, workingVisible: false, activityTracker: { handleEvent() {} },
     agentConnection: {
       subscribe(next: typeof listener) { listener = next; return () => {}; },
       async getInitialSnapshot() {
         loading.resolve();
         await history.promise;
+        const messages = [{ role: "assistant", content: [{
+            type: "toolCall", id: "call-1", name: "read", arguments: { path: "file.txt" },
+          }], stopReason: "toolUse", timestamp: 1 }];
         return {
           state: { isBashRunning: false, isStreaming: true, messageCount: 1 },
-          messages: [{ role: "assistant", content: [{
-            type: "toolCall", id: "call-1", name: "read", arguments: { path: "file.txt" },
-          }], stopReason: "toolUse", timestamp: 1 }],
+          messages,
+          loadOlderHistory: async () => ({ messages: [{ role: "user", content: "earlier" }, ...messages] }),
           completedItemRevisions: { "tool-item": 2 },
           transcriptTurns: { compact: "terminal", followup: "started" }, children: [],
         };
@@ -232,6 +237,8 @@ test("compaction snapshot keeps one real tool row across queued turn lifecycle e
   assert.equal(toolRows().length, 1, "queued lifecycle events must not discard the snapshot's pending tool ownership");
   const component = toolRows()[0];
   assert.equal(mode.pendingTools.get("call-1"), component);
+  await mode.ui.onScrollNearTop();
+  assert.equal(toolRows()[0], component, "an older page must retain the live tool component");
   assert.equal(mode.connectionState.isStreaming, true, "old compaction completion must not terminate the hydrated follow-up");
 
   await emit({ type: "tool_execution_end", toolCallId: "call-1", toolName: "read",

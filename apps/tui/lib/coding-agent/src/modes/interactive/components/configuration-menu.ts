@@ -1,5 +1,13 @@
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { Container, type Focusable, getKeybindings, type TUI, TruncatedText, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+	Container,
+	type Focusable,
+	getKeybindings,
+	matchesKey,
+	type TUI,
+	TruncatedText,
+	truncateToWidth,
+} from "@earendil-works/pi-tui";
 import type { AuthStorage } from "../../../core/auth-storage.js";
 import type { ModelRegistry } from "../../../core/model-registry.js";
 import { theme } from "../theme/theme.js";
@@ -11,11 +19,6 @@ export const CONFIGURATION_MENU_TABS = ["providers", "models", "mcp-connections"
 
 export type ConfigurationMenuTab = (typeof CONFIGURATION_MENU_TABS)[number];
 
-export interface ConfigurationMenuScopedModel {
-	model: Model<Api>;
-	thinkingLevel?: string;
-}
-
 export interface ConfigurationMenuOptions {
 	initialTab: ConfigurationMenuTab;
 	tui: TUI;
@@ -23,11 +26,12 @@ export interface ConfigurationMenuOptions {
 	providerOptions: ReadonlyArray<AuthSelectorProvider>;
 	modelRegistry: ModelRegistry;
 	currentModel: Model<Api> | undefined;
-	scopedModels: ReadonlyArray<ConfigurationMenuScopedModel>;
 	availableModels: ReadonlyArray<Model<Api>>;
 	configuredProviders: ReadonlySet<string>;
 	recentModels?: ReadonlyArray<string>;
 	initialModelSearch?: string;
+	onRetryModelCatalog?: () => void;
+	onProviderTabOpened?: () => void;
 	getModelRefreshFailed?: () => boolean;
 	thinkingLevel?: ModelThinkingLevel;
 	getRows?: () => number;
@@ -67,6 +71,7 @@ export class ConfigurationMenuComponent extends Container implements Focusable {
 	private activeTab: ConfigurationMenuTab;
 	private _focused = false;
 	private busy = false;
+	private modelCatalogRefreshStatus: "idle" | "loading" | "ready" | "failed" = "idle";
 
 	constructor(private readonly options: ConfigurationMenuOptions) {
 		super();
@@ -96,7 +101,6 @@ export class ConfigurationMenuComponent extends Container implements Focusable {
 			options.tui,
 			options.currentModel,
 			options.modelRegistry,
-			options.scopedModels,
 			options.onSelectModel,
 			options.onCancel,
 			options.initialModelSearch,
@@ -157,15 +161,34 @@ export class ConfigurationMenuComponent extends Container implements Focusable {
 		const closeKey = keyText("tui.select.cancel", { primaryOnly: true });
 		const navigate = `${keyText("tui.select.up", { primaryOnly: true })}/${keyText("tui.select.down", { primaryOnly: true })}`;
 		const effort = `${keyText("tui.editor.cursorLeft", { primaryOnly: true })}/${keyText("tui.editor.cursorRight", { primaryOnly: true })}`;
-		const hint =
-			width >= 70
-				? this.activeTab === "models"
-					? `${navigate} model · ${effort} effort · ${selectKey} select · ${closeKey} close`
-					: `${navigate} navigate · ${selectKey} select · ${closeKey} close`
-				: `${selectKey} select · ${closeKey} close`;
-		const switchHint = this.activeTab === "mcp-connections" ? "" :
-			`${keyText("app.model.select", { primaryOnly: true })} ${this.activeTab === "models" ? "providers" : "models"} · `;
-		return [...super.render(width), truncateToWidth(theme.fg("dim", ` ${switchHint}${hint}`), width, "", true)];
+		const switchHint =
+			this.activeTab === "mcp-connections"
+				? ""
+				: `${keyText("app.model.select", { primaryOnly: true })} ${this.activeTab === "models" ? "providers" : "models"} · `;
+		const isProviderOrModelTab = this.activeTab !== "mcp-connections";
+		const refreshLabel =
+			this.modelCatalogRefreshStatus === "failed"
+				? "retry"
+				: this.modelCatalogRefreshStatus === "loading"
+					? "refresh"
+					: "refresh models";
+		const refreshHint = isProviderOrModelTab ? `Ctrl+R ${refreshLabel} · ` : "";
+		const statusHint =
+			!isProviderOrModelTab
+				? ""
+				: this.modelCatalogRefreshStatus === "failed"
+					? "catalog failed · "
+					: this.modelCatalogRefreshStatus === "loading"
+						? "catalog loading · "
+						: "";
+		const compactHint = `${switchHint}${refreshHint}${statusHint}${selectKey} select · ${closeKey} close`;
+		const expandedControls =
+			this.activeTab === "models"
+				? `${navigate} model · ${effort} effort · ${selectKey} select · ${closeKey} close`
+				: `${navigate} navigate · ${selectKey} select · ${closeKey} close`;
+		const expandedHint = `${switchHint}${refreshHint}${statusHint}${expandedControls}`;
+		const hint = expandedHint.length + 1 <= width ? expandedHint : compactHint;
+		return [...super.render(width), truncateToWidth(theme.fg("dim", ` ${hint}`), width, "", true)];
 	}
 
 	getActiveTab(): ConfigurationMenuTab {
@@ -183,6 +206,12 @@ export class ConfigurationMenuComponent extends Container implements Focusable {
 		this.clear();
 		this.addChild(this.activeBody);
 		this.activeBody.focused = this._focused;
+		this.options.requestRender();
+		if (tab === "providers") this.options.onProviderTabOpened?.();
+	}
+
+	setModelCatalogRefreshStatus(status: "loading" | "ready" | "failed"): void {
+		this.modelCatalogRefreshStatus = status;
 		this.options.requestRender();
 	}
 
@@ -206,6 +235,10 @@ export class ConfigurationMenuComponent extends Container implements Focusable {
 
 	handleInput(keyData: string): void {
 		if (this.busy) return;
+		if (this.activeTab !== "mcp-connections" && this.options.onRetryModelCatalog && matchesKey(keyData, "ctrl+r")) {
+			this.options.onRetryModelCatalog();
+			return;
+		}
 		if (this.activeTab !== "mcp-connections" && getKeybindings().matches(keyData, "app.model.select")) {
 			this.setActiveTab(this.activeTab === "models" ? "providers" : "models");
 			return;

@@ -71,12 +71,8 @@ impl Projection {
     pub(super) fn refresh_legacy(&mut self, session: SessionId, turn: TurnId) {
         for component in [Component::Query, Component::Overhead] {
             let first_record = self
-                .records
-                .values()
-                .filter(|record| {
-                    Component::of(record.purpose) == component
-                        && self.belongs_to_turn(record, session, turn)
-                })
+                .calls_for(session, turn)
+                .filter(|record| Component::of(record.purpose) == component)
                 .map(|record| record.recorded_at)
                 .min();
             let selected = self

@@ -14,18 +14,24 @@ export class ModelCatalogRefresh {
     return this.failed;
   }
 
-  refresh(): Promise<void> {
+  refresh(force = false): Promise<void> {
     if (this.pending) return this.pending;
-    if (this.checkedAt !== undefined && this.now() - this.checkedAt < 60_000) return Promise.resolve();
-    this.pending = this.update().catch(() => undefined).finally(() => {
-      this.checkedAt = this.now();
-      this.pending = undefined;
-    });
+    if (!force && this.checkedAt !== undefined && this.now() - this.checkedAt < 60_000) return Promise.resolve();
+    this.pending = this.update(force)
+      .catch(() => {
+        this.failed = true;
+      })
+      .finally(() => {
+        this.checkedAt = this.now();
+        this.pending = undefined;
+      });
     return this.pending;
   }
 
-  private async update(): Promise<void> {
-    const result = await this.rpc.request("model/catalog/refresh", { policy: "ifStale" }) as { status?: string };
+  private async update(force: boolean): Promise<void> {
+    const result = await this.rpc.request("model/catalog/refresh", {
+      policy: force ? "force" : "ifStale",
+    }) as { status?: string };
     this.failed = result?.status === "failed";
   }
 }

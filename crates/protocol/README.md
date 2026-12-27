@@ -144,7 +144,18 @@ progress through server notifications.
 - `session/queue/push`: add input to the session queue, starting it immediately
   when the session is available.
 - `session/queue/list`, `session/queue/update`, and `session/queue/remove`:
-  inspect, reorder or edit, and remove queued input.
+  inspect, edit, and remove queued input. `session/queue/update` can replace
+  `input` or change `delivery` (`followUp` or `steer`) for a queued human message.
+  A delivery-only edit keeps the input, identity, and FIFO position. It does not
+  promote or run the message; a steer can be delivered at a safe boundary only
+  when it reaches the head of the waiting queue. An entry with `deliveryLocked`
+  cannot switch delivery; this includes host-owned entries and opted-in session
+  commands. Consumed entries can no longer be edited.
+- After `session/interrupt`, pending input keeps its position. The next newly
+  accepted human message joins the end of the queue and wakes delivery in FIFO
+  order. A duplicate submission does not wake it. Interrupted or uncertain
+  executions are not retried by the queue. Older clients calling
+  `session/queue/retry` receive `InvalidParams`.
 
 ### Workspace methods
 

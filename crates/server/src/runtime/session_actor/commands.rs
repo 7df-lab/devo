@@ -32,6 +32,11 @@ pub(crate) struct ApprovalCheckpointSnapshot {
 }
 
 pub(crate) enum SessionCommand {
+    /// Restore immutable conversation data once, without replacing live state.
+    InstallHistory {
+        archive: Box<crate::execution::RuntimeSession>,
+        reply: oneshot::Sender<()>,
+    },
     /// Short: clone turn-owned state and install `TurnInlineState` on the shared stream.
     CheckoutTurnWorkingSet {
         turn: RuntimeTurn,

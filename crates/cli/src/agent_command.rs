@@ -101,7 +101,6 @@ pub(crate) const DEVO_RESUME_SESSION_ID_ENV: &str = "DEVO_RESUME_SESSION_ID";
 /// Launch the InteractiveMode client (`apps/tui`) under a TTY.
 pub(crate) fn launch_interactive_mode_client(
     resume_session_id: Option<&SessionId>,
-    dangerously_skip_permissions: bool,
     log_level: Option<&str>,
 ) -> Result<()> {
     if !std::io::stdout().is_terminal() {
@@ -154,13 +153,6 @@ pub(crate) fn launch_interactive_mode_client(
         // Avoid leaking a stale resume id from the parent shell into a fresh session.
         command.env_remove(DEVO_RESUME_SESSION_ID_ENV);
     }
-    // This CLI flag is an explicit request for full access. Do not inherit a
-    // stale override from the shell when the flag was not supplied.
-    if dangerously_skip_permissions {
-        command.env("DEVO_CLI_FULL_ACCESS", "1");
-    } else {
-        command.env_remove("DEVO_CLI_FULL_ACCESS");
-    }
     if let Some(level) = log_level {
         command.env("DEVO_CLI_LOG_LEVEL", level);
     } else {
@@ -181,12 +173,9 @@ pub(crate) fn launch_interactive_mode_client(
 }
 
 /// Runs the interactive product TUI (Devo InteractiveMode on Native).
-///
-/// Full-access requests are forwarded to the Native-backed InteractiveMode client.
 pub(crate) async fn run_agent(
     log_level: Option<&str>,
     initial_session_id: Option<SessionId>,
-    dangerously_skip_permissions: bool,
 ) -> Result<AppExit> {
     tracing::info!(
         resume = initial_session_id
@@ -195,11 +184,7 @@ pub(crate) async fn run_agent(
             .as_deref(),
         "starting InteractiveMode (product TUI)"
     );
-    launch_interactive_mode_client(
-        initial_session_id.as_ref(),
-        dangerously_skip_permissions,
-        log_level,
-    )?;
+    launch_interactive_mode_client(initial_session_id.as_ref(), log_level)?;
     Ok(AppExit::default())
 }
 

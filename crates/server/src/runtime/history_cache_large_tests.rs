@@ -13,7 +13,7 @@ use devo_protocol::native::item::{Item, ItemEnvelope, ItemState};
 use pretty_assertions::assert_eq;
 use tokio::sync::Barrier;
 
-use super::{FileVersion, HistoryCache, MAX_CACHE_ENTRIES, MAX_TOTAL_CACHE_BYTES};
+use super::{HistoryCache, MAX_CACHE_ENTRIES, MAX_TOTAL_CACHE_BYTES, journal_stamp};
 
 fn write_history(path: &Path, session_id: SessionId, count: usize, text_bytes: usize) {
     let mut writer = BufWriter::new(fs::File::create(path).expect("create rollout"));
@@ -102,6 +102,48 @@ async fn concurrent_large_history_reads_share_one_parse() {
 }
 
 #[tokio::test]
+async fn large_execution_journal_keeps_a_small_scoped_projection() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("session.jsonl");
+    let session_id = SessionId::new();
+    let turn_id = TurnId::new();
+    let line = RolloutLine::Internal {
+        v: devo_core::ROLLOUT_FORMAT_VERSION,
+        timestamp: Utc::now(),
+        session_id,
+        turn_id: Some(turn_id),
+        seq: 0,
+        entry: devo_core::InternalRecord::Execution {
+            record: devo_core::durable_execution::ExecutionRecord::PromptCheckpoint {
+                items: vec![devo_core::ResponseItem::Reason {
+                    text: "x".repeat(MAX_TOTAL_CACHE_BYTES as usize),
+                }],
+                turn_input_indices: vec![],
+                counters: None,
+            },
+        },
+    };
+    serde_json::to_writer(BufWriter::new(fs::File::create(&path)?), &line)?;
+    let cache = HistoryCache::default();
+    let first = cache.load(session_id, path.clone()).await?;
+    assert_eq!(
+        first.as_ref(),
+        &devo_core::CanonicalHistory {
+            checkpointed_turn_ids: [turn_id].into_iter().collect(),
+            ..Default::default()
+        }
+    );
+    assert!(Arc::ptr_eq(
+        &first,
+        &cache.load(session_id, path.clone()).await?
+    ));
+    assert_eq!(cache.parse_count(), 1);
+    let sibling = cache.load(SessionId::new(), path).await?;
+    assert_eq!(sibling.as_ref(), &devo_core::CanonicalHistory::default());
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_above_total_budget_is_not_retained() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("session.jsonl");
@@ -123,21 +165,19 @@ async fn history_above_total_budget_is_not_retained() {
 #[tokio::test]
 async fn large_entries_obey_total_budget_and_lru_eviction() {
     let cache = HistoryCache::default();
-    let version = FileVersion {
-        len: 6 * 1024 * 1024,
-        modified: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let version = journal_stamp(Path::new("session.jsonl"));
+    let charge = 6 * 1024 * 1024;
     let ids = [SessionId::new(), SessionId::new(), SessionId::new()];
     let path = Path::new("session.jsonl");
     // Synthetic versions isolate accounting from filesystem/parser costs.
     for id in &ids[..2] {
         cache
-            .insert(*id, path.into(), version, Arc::default())
+            .insert(*id, path.into(), version, charge, Arc::default())
             .await;
     }
     assert!(cache.cached(ids[0], path, version).await.is_some());
     cache
-        .insert(ids[2], path.into(), version, Arc::default())
+        .insert(ids[2], path.into(), version, charge, Arc::default())
         .await;
     assert!(cache.cached(ids[0], path, version).await.is_some());
     assert!(cache.cached(ids[1], path, version).await.is_none());
@@ -150,12 +190,14 @@ async fn large_entries_obey_total_budget_and_lru_eviction() {
         );
     }
     // One exactly-budget-sized entry is allowed and evicts all others.
-    let full_version = FileVersion {
-        len: MAX_TOTAL_CACHE_BYTES,
-        ..version
-    };
     cache
-        .insert(ids[1], path.into(), full_version, Arc::default())
+        .insert(
+            ids[1],
+            path.into(),
+            version,
+            MAX_TOTAL_CACHE_BYTES,
+            Arc::default(),
+        )
         .await;
     let state = cache.state.lock().await;
     assert_eq!(
@@ -168,17 +210,21 @@ async fn large_entries_obey_total_budget_and_lru_eviction() {
 async fn small_entries_still_obey_entry_count_limit() {
     let cache = HistoryCache::default();
     let path = Path::new("session.jsonl");
-    let version = FileVersion {
-        len: 1,
-        modified: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let version = journal_stamp(path);
+    let charge = 1;
     let first = SessionId::new();
     cache
-        .insert(first, path.into(), version, Arc::default())
+        .insert(first, path.into(), version, charge, Arc::default())
         .await;
     for _ in 0..MAX_CACHE_ENTRIES {
         cache
-            .insert(SessionId::new(), path.into(), version, Arc::default())
+            .insert(
+                SessionId::new(),
+                path.into(),
+                version,
+                charge,
+                Arc::default(),
+            )
             .await;
     }
     assert!(cache.cached(first, path, version).await.is_none());

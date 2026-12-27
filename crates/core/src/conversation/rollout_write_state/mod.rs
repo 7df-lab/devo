@@ -28,7 +28,7 @@ pub enum RecordConversionError {
 }
 
 /// The state carried between the request and the decision of one approval.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct ApprovalFold {
     item_id: ItemId,
     seq: u64,
@@ -43,7 +43,7 @@ struct ApprovalFold {
 ///
 /// Not a live projector — it observes canonical rollout lines to maintain
 /// append state.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct RolloutWriteState {
     /// Next sequence number to assign on an item's first appearance. Starts
     /// at 1 and is strictly increasing within the session.

@@ -144,7 +144,7 @@ pub trait ToolIntentJournal: Send + Sync {
 }
 
 /// Fold acknowledged records without executing any calls during replay.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionReplay {
     pub artifacts: std::collections::HashMap<String, devo_tools::output_store::OutputArtifact>,
     pub counters: Option<ExecutionCounters>,

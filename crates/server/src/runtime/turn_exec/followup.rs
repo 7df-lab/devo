@@ -80,8 +80,15 @@ impl ServerRuntime {
             return false;
         }
         let (queued, turn, turn_config) = loop {
-            if self.hold_ineligible_inbox_head(session_id).await {
+            if self.inbox_dispatch_suspended(session_id).await {
                 return false;
+            }
+            if !matches!(policy, QueueDrainPolicy::InitialAssignment(_))
+                && self
+                    .dispatch_inbox_session_command_head(session_id, &session_handle)
+                    .await
+            {
+                return true;
             }
             match self.consume_goal_inbox_head(session_id).await {
                 Ok(Some(true)) => return true,
@@ -196,8 +203,14 @@ impl ServerRuntime {
             .map(|snapshot| snapshot.pending_count)
             .unwrap_or_default();
         let (queued, turn, turn_config) = loop {
-            if self.hold_ineligible_inbox_head(session_id).await {
+            if self.inbox_dispatch_suspended(session_id).await {
                 return false;
+            }
+            if self
+                .dispatch_inbox_session_command_head(session_id, &session_handle)
+                .await
+            {
+                return true;
             }
             match self.consume_goal_inbox_head(session_id).await {
                 Ok(Some(true)) => return true,
@@ -343,14 +356,17 @@ impl ServerRuntime {
             {
                 return None;
             }
-            if requires_queue_review(&item) {
+            if requires_queue_review(&item)
+                || super::super::inbox_session_command::InboxSessionCommand::from_item(&item)
+                    .is_some()
+            {
                 return None;
             }
             if !reservation.ephemeral {
                 match self
                     .deps
                     .db
-                    .claim_queue_steer(&session_id, &item, &claimed_turn_id)
+                    .claim_queue_turn(&session_id, &item, &claimed_turn_id)
                 {
                     Ok(true) => {}
                     Ok(false) => return None,

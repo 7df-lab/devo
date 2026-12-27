@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { OrderedQueuedMessage } from "../lib/coding-agent/src/core/session-action-store.js";
 import { nativeGoalToAgentGoal, emptyGoalState } from "./native-to-pi/messages.js";
 import { childCompletionBody, childCompletionStatus } from "./native-to-pi/agent-display.js";
 import { backgroundShellDisplay, cleanHostDisplayText, hostMessageLabel, hostMessageSender } from "./native-to-pi/host-message-display.js";
@@ -11,7 +12,9 @@ import { DEFAULT_PREVIEW_LIMIT, MAX_PREVIEW_LIMIT } from "./native-traffic-log.j
 export type QueueWireEntry = {
   origin?: Record<string, unknown>;
   delivery?: "steer" | "followUp";
+  /** Legacy daemon flag. Retain it only to avoid mutating uncertain input. */
   recoveryRequired?: boolean;
+  deliveryLocked?: boolean;
   queueItemId: string;
   position: number;
   preview: string;
@@ -32,6 +35,7 @@ export function parseQueueWireEntries(value: unknown): QueueWireEntry[] {
     .map((entry) => ({
       ...(entry.origin && typeof entry.origin === "object" ? { origin: entry.origin as Record<string, unknown> } : {}),
       recoveryRequired: entry.recoveryRequired === true,
+      deliveryLocked: entry.deliveryLocked === true,
       delivery: entry.delivery === "steer" ? "steer" as const : "followUp" as const,
       queueItemId: String(entry.queueItemId ?? entry.queue_item_id ?? ""),
       position: Number(entry.position ?? 0),
@@ -125,6 +129,29 @@ export function queueSelectionText(entry: QueueWireEntry): string {
   const editable = queueEditableText(entry);
   if (editable !== undefined) return editable;
   return entry.origin ? hostQueueText(entry, entry.origin) : queuePreviewText(entry);
+}
+
+/** Keep snapshots and live events on the same FIFO projection. */
+export function projectOrderedQueue(entries: readonly QueueWireEntry[]): OrderedQueuedMessage[] {
+  let blocked = false;
+  return entries.map((entry) => {
+    const delivery = entry.delivery ?? "followUp";
+    const text = queueSelectionText(entry);
+    const preview = queuePreviewText(entry);
+    const waitingReadOnly = entry.recoveryRequired === true;
+    const item: OrderedQueuedMessage = { id: entry.queueItemId, text, delivery, blocked: blocked && delivery === "steer" };
+    if (text !== preview) item.preview = preview;
+    if (waitingReadOnly) {
+      item.waitingReadOnly = true;
+      item.editable = false;
+    } else if (queueEditableText(entry) === undefined) {
+      item.editable = false;
+      if (!entry.origin && entry.input?.length) item.deliveryEditable = true;
+    }
+    if (entry.deliveryLocked === true) item.deliveryLocked = true;
+    blocked ||= delivery === "followUp" || waitingReadOnly;
+    return item;
+  });
 }
 
 export type GoalSlashAction =

@@ -1,10 +1,12 @@
 import { textHydrationState } from "./stream-hydration-state.js";
+import { createSessionSlashCommandMessage } from "@earendil-works/pi-coding-agent/messages";
+import { parseSlashCommand } from "@earendil-works/pi-coding-agent/slash-commands";
 /**
  * Convert Native ServerNotification methods into AgentConnectionSessionEvent[].
  * Projection stays inside the adapter — InteractiveMode never sees Native method names.
  */
 
-import { queueEditableText, queueSelectionText, queuePreviewText as queueEntryPreview, type QueueWireEntry } from "../native-connection-ops.js";
+import { projectOrderedQueue, type QueueWireEntry } from "../native-connection-ops.js";
 import { shapeHostedToolResult, toolResultName } from "./tool-results.js";
 import { nativeCumulativeUsage } from "./usage.js";
 import {
@@ -33,8 +35,8 @@ export type StreamState = {
   openAssistantItem: string | null;
   openReasoningItem: string | null;
   imAssistantStreamOpen: boolean;
-  /** Local abort chrome already painted (skip duplicate abort on turn/completed). */
-  localAbortPainted: boolean;
+  /** Turn whose interruption was already rendered locally or by Native. */
+  abortedTurnId?: string;
   assistantTextByItem: Map<string, string>;
   reasoningTextByItem: Map<string, string>;
   /** @deprecated prefer tools.toolNameByCall — kept for call sites that still read it. */
@@ -56,7 +58,6 @@ export function createStreamState(): StreamState {
     openAssistantItem: null,
     openReasoningItem: null,
     imAssistantStreamOpen: false,
-    localAbortPainted: false,
     assistantTextByItem: new Map(),
     reasoningTextByItem: new Map(),
     toolNameByCall: tools.toolNameByCall,
@@ -247,20 +248,17 @@ function sessionActionsFromQueue(params: Record<string, unknown>): Record<string
       followUps,
     };
   }
+  // Older notifications may have display-only entries without a durable ID.
   const queue = Array.isArray(params.queue) ? params.queue : [];
-  let blocked = false;
-  const ordered = queue
+  const entries = queue
     .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
     .sort((a, b) => Number(a.position ?? 0) - Number(b.position ?? 0))
-    .map((entry) => {
-      const wireEntry = entry as QueueWireEntry;
-      const delivery = entry.delivery === "steer" ? "steer" : "followUp";
-      const text = queueSelectionText(wireEntry);
-      const preview = queueEntryPreview(wireEntry);
-      const item = { id: String(entry.queueItemId ?? entry.queue_item_id ?? ""), text, ...(text !== preview ? { preview } : {}), ...(queueEditableText(wireEntry) === undefined ? { editable: false } : {}), delivery, blocked: blocked && delivery === "steer", ...(entry.recoveryRequired === true ? { recoveryRequired: true } : {}) };
-      blocked ||= delivery === "followUp" || entry.recoveryRequired === true;
-      return item;
-    });
+    .map((entry) => ({
+      ...(entry as QueueWireEntry),
+      queueItemId: String(entry.queueItemId ?? entry.queue_item_id ?? ""),
+      delivery: entry.delivery === "steer" ? "steer" as const : "followUp" as const,
+    }));
+  const ordered = projectOrderedQueue(entries);
   return {
     queuedCount: ordered.length,
     steering: ordered.filter((item) => item.delivery === "steer").map((item) => item.text),
@@ -386,6 +384,10 @@ function projectItemCompleted(
     // Delta-less clients (proxy transport, mid-turn attach) never populated
     // the accumulator — the completed item carries the full text.
     const text = typeof item.text === "string" ? item.text : existing;
+    // Esc finalizes the live row immediately. Native subsequently persists
+    // the same partial item, which must not mount a second assistant row.
+    const alreadyPainted = state.abortedTurnId && state.openAssistantItem === key &&
+      !state.imAssistantStreamOpen && text === existing;
     textHydrationState(state).completed.add(key);
     textHydrationState(state).baseKnown.add(key);
     state.assistantTextByItem.delete(key);
@@ -397,6 +399,7 @@ function projectItemCompleted(
     if (reasoningItemId) textHydrationState(state).completed.add(reasoningItemId);
     state.imAssistantStreamOpen = false;
     state.openReasoningItem = null;
+    if (alreadyPainted) return events;
     events.push({
       type: "message_end",
       message: assistantMessageParts(text, thinking, [key, reasoningItemId].filter((id): id is string => !!id)),
@@ -878,6 +881,17 @@ export function nativeNotificationToPiEvents(
   }
 
   // ── Queue ──
+  if (method === "queue/sessionCommandStarted") {
+    if (typeof p.text !== "string") return [];
+    const parsed = parseSlashCommand(p.text.trim());
+    const name = parsed?.name.toLowerCase();
+    if (!parsed || (name !== "compact" && name !== "refine")) return [];
+    const commandEntryId = typeof p.queueItemId === "string" ? p.queueItemId : undefined;
+    return [{
+      type: "message_start",
+      message: createSessionSlashCommandMessage({ name, args: parsed.args, text: p.text }, { commandEntryId, queued: true }),
+    }];
+  }
   if (method === "queue/updated") {
     return [
       {

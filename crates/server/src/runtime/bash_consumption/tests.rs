@@ -298,11 +298,6 @@ async fn claimed_or_recovered_completion_is_not_withdrawn() {
         .db
         .recover_interrupted_queue_steers(&owner)
         .unwrap();
-    reservation
-        .pending_turn_queue
-        .lock()
-        .unwrap()
-        .push_back(item.clone());
     assert_eq!(
         runtime
             .consume_background_completion(owner, work)
@@ -310,7 +305,7 @@ async fn claimed_or_recovered_completion_is_not_withdrawn() {
             .unwrap(),
         InboxConsumption::AlreadyDelivered
     );
-    assert_eq!(pending(&runtime, owner).await, vec![item.id]);
+    assert!(pending(&runtime, owner).await.is_empty());
 }
 
 #[cfg(unix)]

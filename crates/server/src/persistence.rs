@@ -118,9 +118,23 @@ pub(crate) enum JournalVisibility {
     IncludeDeleted,
 }
 
+mod child_recovery;
+pub(crate) use child_recovery::ChildRegistration;
+
+mod membership;
+mod startup_index;
+pub(crate) use startup_index::MetadataPass;
+mod history_cursor;
+mod projection;
+pub(crate) use history_cursor::HistoryCursor;
+use membership::{JournalMembership, MembershipScan};
+
 /// One process-wide engine per canonical physical journal. The state mutex is
 /// both the in-process append serialization and the per-session state owner.
 struct JournalShared {
+    // Separate from the append lock. Readers publish only stable, fully
+    // validated snapshots, and never hold either mutex across a scan.
+    membership: StdMutex<Option<(JournalStamp, Arc<JournalMembership>)>>,
     state: StdMutex<JournalState>,
 }
 
@@ -189,6 +203,9 @@ impl RolloutStore {
             }
             devo_core::durable_execution::ExecutionReplaySnapshot::open(path)?
         };
+        if let Some(execution) = self.projected_execution(path, *session_id, *turn_id) {
+            return Ok(execution);
+        }
         snapshot.read_for_session(turn_id, session_id)
     }
 
@@ -207,11 +224,16 @@ impl RolloutStore {
             let mut registry = journal_registry()
                 .lock()
                 .expect("rollout journal registry poisoned");
-            registry.retain(|_, weak| weak.strong_count() > 0);
+            // Startup indexes every journal. Sweep expired references before
+            // growing the map instead of rescanning it for every path.
+            if registry.len() == registry.capacity() {
+                registry.retain(|_, weak| weak.strong_count() > 0);
+            }
             match registry.get(&key).and_then(std::sync::Weak::upgrade) {
                 Some(shared) => shared,
                 None => {
                     let shared = Arc::new(JournalShared {
+                        membership: StdMutex::default(),
                         state: StdMutex::new(JournalState::default()),
                     });
                     registry.insert(key.clone(), Arc::downgrade(&shared));
@@ -239,6 +261,7 @@ enum JournalWriteMode {
     ExistingOnly,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct WritePathState {
     sessions: HashMap<SessionId, RolloutWriteState>,
     /// Last merged persistence extras per session. A later `SessionMeta` that
@@ -250,8 +273,8 @@ pub(crate) struct WritePathState {
     observed: JournalStamp,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct JournalStamp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct JournalStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
@@ -280,6 +303,10 @@ impl JournalStamp {
         }
     }
 
+    pub(crate) fn cacheable(self) -> bool {
+        self.modified.is_some() && self.matches(self)
+    }
+
     fn matches(self, observed: Self) -> bool {
         // A filesystem without stable IDs must rehydrate on every append.
         #[cfg(windows)]
@@ -290,7 +317,7 @@ impl JournalStamp {
     }
 }
 
-fn journal_stamp(path: &Path) -> JournalStamp {
+pub(crate) fn journal_stamp(path: &Path) -> JournalStamp {
     #[cfg(not(windows))]
     let Ok(metadata) = std::fs::metadata(path) else {
         return JournalStamp::missing();
@@ -756,7 +783,13 @@ impl RolloutStore {
                     deleted_at,
                 },
             }],
-        )
+        )?;
+        if let Some(db) = &self.event_log
+            && let Err(error) = db.purge_startup_cache(rollout_path)
+        {
+            tracing::warn!(%error, "could not remove tombstoned session metadata");
+        }
+        Ok(())
     }
 
     /// Appends one session-title update line to the durable rollout journal.
@@ -1055,85 +1088,7 @@ impl RolloutStore {
     /// without replaying turns. A shared root journal contributes one index row
     /// per `SessionMeta`; a legacy independent child journal contributes one.
     pub(crate) fn index_rollout_metadata(&self, db: &crate::db::Database) -> Result<()> {
-        let mut canonical =
-            HashMap::<SessionId, (chrono::DateTime<Utc>, PathBuf, SessionRecord)>::new();
-        let mut deleted_session_ids = std::collections::HashSet::new();
-        for rollout_path in self.rollout_paths()? {
-            match read_rollout_index_scan(&rollout_path) {
-                Ok(scan) => {
-                    deleted_session_ids.extend(scan.deleted);
-                    for indexed in scan.sessions {
-                        let record = indexed.record;
-                        let last_activity_at = indexed.last_activity_at;
-                        match canonical.get(&record.id) {
-                            Some((existing_activity, existing_path, _)) => {
-                                if last_activity_at > *existing_activity {
-                                    tracing::warn!(
-                                        session_id = %record.id,
-                                        kept_rollout_path = %rollout_path.display(),
-                                        replaced_rollout_path = %existing_path.display(),
-                                        "duplicate rollout for session id; keeping newest last_activity_at"
-                                    );
-                                    canonical.insert(
-                                        record.id,
-                                        (last_activity_at, rollout_path.clone(), record),
-                                    );
-                                } else {
-                                    tracing::warn!(
-                                        session_id = %record.id,
-                                        kept_rollout_path = %existing_path.display(),
-                                        ignored_rollout_path = %rollout_path.display(),
-                                        "duplicate rollout for session id; keeping newest last_activity_at"
-                                    );
-                                }
-                            }
-                            None => {
-                                canonical.insert(
-                                    record.id,
-                                    (last_activity_at, rollout_path.clone(), record),
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        rollout_path = %rollout_path.display(),
-                        error = %error,
-                        "failed to index rollout metadata; skipping file"
-                    );
-                }
-            }
-        }
-
-        for (session_id, (last_activity_at, rollout_path, record)) in canonical {
-            if deleted_session_ids.contains(&session_id) {
-                continue;
-            }
-            let index_row = session_index_row_from_record(&record, last_activity_at);
-            if let Err(error) =
-                db.upsert_rollout_index_session(index_row, Some(rollout_path.as_path()))
-            {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "failed to upsert indexed session metadata"
-                );
-            }
-        }
-        // A durable tombstone wins over any live row from another journal.
-        for session_id in deleted_session_ids {
-            if let Err(error) = db.clear_pending(&session_id, crate::db::QueueType::Turn) {
-                tracing::warn!(%session_id, %error, "failed to clear tombstoned turn queue");
-            }
-            if let Err(error) = db.clear_pending(&session_id, crate::db::QueueType::Steer) {
-                tracing::warn!(%session_id, %error, "failed to clear tombstoned steer queue");
-            }
-            if let Err(error) = db.delete_session(&session_id) {
-                tracing::warn!(%session_id, %error, "failed to delete tombstoned session row");
-            }
-        }
-        Ok(())
+        self.index_rollout_paths(db, &self.rollout_paths()?, MetadataPass::Rebuild)
     }
 
     /// Finds a rollout file by session id when the SQLite index is stale.
@@ -1179,34 +1134,6 @@ impl RolloutStore {
             }
         }
         Ok(None)
-    }
-
-    /// Strict membership scan for one journal/session using the same fail-closed
-    /// rollout visitor as resume. Returns `(live, tombstoned)`.
-    pub(crate) fn journal_session_membership(
-        &self,
-        rollout_path: &Path,
-        session_id: &devo_protocol::native::ids::SessionId,
-    ) -> Result<(bool, bool)> {
-        let mut live = false;
-        let mut deleted = false;
-        visit_rollout_lines(rollout_path, "journal membership", |line| {
-            match line {
-                RolloutLine::SessionMeta { session, .. } if session.id == *session_id => {
-                    live = true;
-                }
-                RolloutLine::Internal {
-                    session_id: owner,
-                    entry: InternalRecord::SessionDeleted { .. },
-                    ..
-                } if owner == *session_id => {
-                    deleted = true;
-                }
-                _ => {}
-            }
-            Ok(())
-        })?;
-        Ok((live, deleted))
     }
 
     /// Single shared resolver for consumers that hold an indexed path: trust it
@@ -1408,6 +1335,17 @@ impl RolloutStore {
         guard.closed = true;
         guard.write = None;
         drop(guard);
+        if let Some(db) = &self.event_log
+            && let Err(error) = db.purge_startup_cache(&key)
+        {
+            tracing::warn!(%error,"could not remove cached journal metadata");
+        }
+        if let Ok(cache) = self.index_path(&key)
+            && let Err(error) = std::fs::remove_file(cache)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error,"could not remove derived resume index");
+        }
         Ok(removed)
     }
 
@@ -1490,6 +1428,18 @@ impl RolloutStore {
         if let Some(deleted_at) = deleted_at {
             anyhow::bail!("session {session_id} was deleted at {deleted_at} and cannot be resumed");
         }
+        self.finish_replay(rollout_path, session_id, deps, history, replay)
+            .await
+    }
+
+    async fn finish_replay(
+        &self,
+        rollout_path: &Path,
+        session_id: SessionId,
+        deps: &ServerRuntimeDependencies,
+        history: Option<&devo_core::CanonicalHistory>,
+        replay: ReplayState,
+    ) -> Result<RuntimeSession> {
         // Captured before `into_runtime_session` consumes the replay state:
         // the path-scoping block below needs it to keep the compacted prompt.
         let compaction_snapshot = replay.latest_compaction_snapshot.clone();
@@ -1862,7 +1812,10 @@ impl RolloutStore {
         let observed = journal_stamp(rollout_path);
         let mut state = match guard.write.take() {
             Some(state) if state.observed.matches(observed) => state,
-            _ => hydrate_write_state(rollout_path)?,
+            _ => match self.projected_writer(rollout_path) {
+                Some(state) => state,
+                None => hydrate_write_state(rollout_path)?,
+            },
         };
         // Hydration may repair a crash tail; the rollback length must be the
         // repaired length, never the pre-repair observed length.
@@ -1899,6 +1852,15 @@ impl RolloutStore {
             return Err(error);
         }
         guard.write = Some(state);
+        drop(guard);
+        // Projection failure must never roll back or reject an acknowledged
+        // append. On restart the durable watermark replays any missing tail.
+        if self.event_log.is_some()
+            && (original_len == 0 || self.index_path(rollout_path).is_ok_and(|p| p.is_file()))
+            && let Err(error) = self.ensure_projection(rollout_path)
+        {
+            tracing::debug!(%error, "resume index will retry on next read");
+        }
         Ok(())
     }
 
@@ -1937,6 +1899,18 @@ impl RolloutStore {
             .append(true)
             .open(rollout_path)
             .with_context(|| format!("open rollout file {}", rollout_path.display()))?;
+        // A complete JSON value at EOF is a valid final record even when
+        // its terminating newline was lost. Separate it from the next batch.
+        if state.observed.len > 0 {
+            use std::io::{Seek, SeekFrom};
+            let mut tail = File::open(rollout_path)?;
+            tail.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            tail.read_exact(&mut last)?;
+            if last != [b'\n'] {
+                file.write_all(b"\n")?;
+            }
+        }
         let first_line_index = state.next_line_index;
         for rollout_line in rollout_lines {
             serde_json::to_writer(&mut file, rollout_line)
@@ -1994,7 +1968,7 @@ fn project_events_into_log(
     }
     db.insert_event_log_rows(&rows)?;
     if !rollout_lines.is_empty() {
-        db.set_projection_watermark(rollout_path, last_line_index)?;
+        db.advance_projection_watermark(rollout_path, first_line_index, last_line_index)?;
     }
     Ok(())
 }
@@ -2109,7 +2083,13 @@ pub(crate) fn visit_rollout_lines(
 ) -> Result<bool> {
     let file = File::open(rollout_path)
         .with_context(|| format!("open rollout file {}", rollout_path.display()))?;
-    visit_open_rollout_lines(rollout_path, file, refuse_verb, &mut visit)
+    Ok(visit_open_rollout_lines(rollout_path, file, refuse_verb, &mut visit)?.saw_crash_tail)
+}
+
+struct JournalRead {
+    saw_crash_tail: bool,
+    // Physical rows, including blanks, determine the delivery-log fact ID.
+    next_line_index: u64,
 }
 
 fn visit_open_rollout_lines(
@@ -2117,7 +2097,7 @@ fn visit_open_rollout_lines(
     file: File,
     refuse_verb: &str,
     visit: &mut impl FnMut(RolloutLine) -> Result<()>,
-) -> Result<bool> {
+) -> Result<JournalRead> {
     // Snapshot the opened file length so a concurrent append cannot turn an
     // in-flight truncated tail into a seemingly damaged middle line. Only the
     // final row of this snapshot may be tolerated as a crash tail.
@@ -2134,11 +2114,13 @@ fn visit_open_rollout_lines_snapshot(
     snapshot_len: u64,
     refuse_verb: &str,
     visit: &mut impl FnMut(RolloutLine) -> Result<()>,
-) -> Result<bool> {
+) -> Result<JournalRead> {
     let reader = BufReader::new(file.take(snapshot_len));
     let mut lines = reader.lines().enumerate().peekable();
+    let mut next_line_index = 0;
     while let Some((line_index, line)) = lines.next() {
         let line = line.with_context(|| format!("read line from {}", rollout_path.display()))?;
+        next_line_index = line_index as u64 + 1;
         if line.trim().is_empty() {
             continue;
         }
@@ -2147,7 +2129,10 @@ fn visit_open_rollout_lines_snapshot(
             Err(RolloutLineReadError::TruncatedTail)
                 if rollout_remainder_is_crash_tail(&mut lines) =>
             {
-                return Ok(true);
+                return Ok(JournalRead {
+                    saw_crash_tail: true,
+                    next_line_index: line_index as u64,
+                });
             }
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -2160,7 +2145,10 @@ fn visit_open_rollout_lines_snapshot(
             }
         }
     }
-    Ok(false)
+    Ok(JournalRead {
+        saw_crash_tail: false,
+        next_line_index,
+    })
 }
 
 /// True when every remaining JSONL row is blank (or there are none). Used so a
@@ -2262,7 +2250,7 @@ fn hydrate_write_state(rollout_path: &Path) -> Result<WritePathState> {
                 .with_context(|| format!("open rollout file {}", rollout_path.display()));
         }
     };
-    let saw_crash_tail = visit_open_rollout_lines(rollout_path, file, "append", &mut |v2| {
+    let read = visit_open_rollout_lines(rollout_path, file, "append", &mut |v2| {
         if let Some(session_id) = rollout_line_session_id(&v2) {
             if let RolloutLine::SessionMeta { extras, .. } = &v2 {
                 let merged =
@@ -2275,10 +2263,10 @@ fn hydrate_write_state(rollout_path: &Path) -> Result<WritePathState> {
                 .or_default()
                 .observe_rollout_line(&v2);
         }
-        state.next_line_index += 1;
         Ok(())
     })?;
-    if saw_crash_tail {
+    state.next_line_index = read.next_line_index;
+    if read.saw_crash_tail {
         // Drop the unacked crash-tail bytes so a later append cannot turn this
         // into mid-file truncation for loaders. Must run after the read handle
         // is closed (Windows cannot truncate an open file).
@@ -2293,12 +2281,15 @@ fn hydrate_write_state(rollout_path: &Path) -> Result<WritePathState> {
 /// Resume hydrate state. Session/Turn lines are stored as Native (+ extras).
 /// `into_runtime_session` installs `rollout_path` + Native summary and keeps
 /// [`ReplayedTurn`] maps on `RuntimeSession::turns_by_id` for fork/cuts.
-#[derive(Default)]
+// The durable actor head deliberately excludes historical collections.
+// They are installed together before the first transcript-dependent command.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ReplayState {
     session: Option<ReplayedSession>,
     latest_turn: Option<ReplayedTurn>,
     latest_query_usage: Option<devo_protocol::native::usage::TurnUsage>,
     latest_context_occupancy: Option<devo_protocol::native::item::ContextOccupancy>,
+    #[serde(skip)]
     turns_by_id: HashMap<NativeTurnId, ReplayedTurn>,
     loaded_item_count: u64,
     next_item_seq: u64,
@@ -2316,13 +2307,21 @@ struct ReplayState {
     recorded_session_context: Option<devo_core::SessionContext>,
     latest_turn_context: Option<devo_core::TurnContext>,
     session_context_recorded: bool,
+    #[serde(skip)]
     turn_kinds_by_id: HashMap<TurnId, TurnKind>,
+    #[serde(skip)]
     messages: Vec<Message>,
+    #[serde(skip)]
     history_items: Vec<crate::SessionHistoryEntry>,
+    #[serde(skip)]
     pending_items: Vec<ReplayHistoryItem>,
+    #[serde(skip)]
     latest_compaction_snapshot: Option<CompactionSnapshotLine>,
+    #[serde(skip)]
     turn_order: Vec<TurnId>,
+    #[serde(skip)]
     superseded_turn_ids: HashSet<TurnId>,
+    #[serde(skip)]
     summarized_turn_ids: HashSet<TurnId>,
     last_activity_at: Option<chrono::DateTime<Utc>>,
     /// Field-level session settings accumulated during replay (L2-DES-CONV-002
@@ -2333,6 +2332,7 @@ struct ReplayState {
     /// Transcript-tree tip folded from `SessionLeaf` lines.
     transcript_leaf_id: Option<devo_protocol::native::ids::ItemId>,
     leaf_epoch: u64,
+    #[serde(skip)]
     tree_edges:
         HashMap<devo_protocol::native::ids::ItemId, Option<devo_protocol::native::ids::ItemId>>,
 }
@@ -3198,6 +3198,8 @@ impl ReplayState {
         let config = core_session.config.clone();
         Ok(RuntimeSession {
             runtime_context,
+            deferred_history: false,
+            restored_leaf: Some((self.transcript_leaf_id, self.leaf_epoch)),
             // Caller (`load_session_from_rollout`) fills the absolute path.
             rollout_path: None,
             summary,
@@ -3787,6 +3789,7 @@ pub(crate) struct IndexedJournalSession {
 /// marker is a tombstone. Tombstoned ids stay visible to the index rebuild so
 /// stale SQLite rows can be deleted.
 pub(crate) struct RolloutIndexScan {
+    validated: Option<(JournalStamp, JournalMembership)>,
     pub(crate) sessions: Vec<IndexedJournalSession>,
     pub(crate) deleted: std::collections::HashSet<SessionId>,
 }
@@ -3797,93 +3800,13 @@ pub(crate) struct RolloutIndexScan {
 /// skipped. Per-session activity is computed from that session's own lines;
 /// title updates fold into the matching session only.
 pub(crate) fn read_rollout_index_scan(path: &Path) -> Result<RolloutIndexScan> {
-    let file = File::open(path).with_context(|| format!("open rollout file {}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut records: HashMap<SessionId, SessionRecord> = HashMap::new();
-    let mut session_extras: HashMap<SessionId, SessionPersistenceExtras> = HashMap::new();
-    let mut activity: HashMap<SessionId, chrono::DateTime<Utc>> = HashMap::new();
-    let mut deleted: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
-    for line in reader.lines() {
-        let line = line.with_context(|| format!("read line from {}", path.display()))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(line) = parse_rollout_line(&line) else {
-            continue;
-        };
-        let Some(session_id) = rollout_line_session_id(&line) else {
-            continue;
-        };
-        let timestamp = rollout_line_timestamp(&line);
-        activity
-            .entry(session_id)
-            .and_modify(|current| *current = (*current).max(timestamp))
-            .or_insert(timestamp);
-        match line {
-            RolloutLine::SessionMeta {
-                session: native,
-                extras,
-                ..
-            } => {
-                let merged =
-                    merge_session_extras(session_extras.get(&session_id), extras.as_deref());
-                session_extras.insert(session_id, merged.clone());
-                let Ok(mut record) = session_record_from_native(&native, Some(&merged)) else {
-                    continue;
-                };
-                if record.last_activity_at.is_none() {
-                    record.last_activity_at = Some(record.created_at);
-                }
-                records.insert(record.id, record);
-            }
-            RolloutLine::SessionTitleUpdated {
-                timestamp, title, ..
-            } => {
-                if let Some(record) = records.get_mut(&session_id) {
-                    record.title = Some(title);
-                    record.title_state =
-                        SessionTitleState::Final(SessionTitleFinalSource::ExplicitCreate);
-                    record.updated_at = timestamp;
-                }
-            }
-            RolloutLine::Internal {
-                entry: InternalRecord::SessionDeleted { .. },
-                ..
-            } => {
-                deleted.insert(session_id);
-            }
-            RolloutLine::Turn { .. }
-            | RolloutLine::Item { .. }
-            | RolloutLine::Internal { .. }
-            | RolloutLine::CompactionSnapshot { .. }
-            | RolloutLine::SessionRollback { .. }
-            | RolloutLine::WorkspaceCheckpoint { .. }
-            | RolloutLine::WorkspaceChange { .. }
-            | RolloutLine::WorkspaceRestoreStarted { .. }
-            | RolloutLine::WorkspaceRestoreCompleted { .. } => {}
-        }
-    }
-
-    for session_id in &deleted {
-        records.remove(session_id);
-    }
-    let mut indexed = Vec::with_capacity(records.len());
-    for (session_id, record) in records {
-        let last_activity_at = activity
-            .get(&session_id)
-            .copied()
-            .or(record.last_activity_at)
-            .unwrap_or(record.created_at);
-        indexed.push(IndexedJournalSession {
-            record,
-            last_activity_at,
-        });
-    }
-    indexed.sort_by_key(|entry| entry.record.id.to_string());
-    Ok(RolloutIndexScan {
-        sessions: indexed,
-        deleted,
-    })
+    startup_index::scan_range(
+        path,
+        journal_stamp(path),
+        /*offset*/ 0,
+        &mut Default::default(),
+        &Default::default(),
+    )
 }
 
 /// Live sessions only. Use [`read_rollout_index_scan`] when stale DB rows must

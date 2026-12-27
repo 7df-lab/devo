@@ -7,27 +7,32 @@ export interface QueueSelectionItem {
 	lane: QueueLane;
 	index: number;
 	text: string;
+	waitingReadOnly?: true;
 }
 
 /**
  * Tracks which queued message the user is browsing/editing with alt+up/alt+down.
  *
  * Native entries retain stable IDs and admission order. Lane/index/text are
- * compatibility selectors only. Browsing is newest-first within that order;
- * older backends without ordered entries retain their legacy lane projection.
+ * compatibility selectors only. Browse starts at the newest item. Older
+ * backends without ordered entries retain their legacy lane projection.
  */
 export class QueueSelection {
 	private items: QueueSelectionItem[] = [];
-	private cursor = -1; // -1 = draft
+	private cursor: number | "draft" | "stale" = "draft";
 	private draft = "";
 	private hasStashedDraft = false;
 
 	get selected(): QueueSelectionItem | undefined {
-		return this.cursor >= 0 ? this.items[this.cursor] : undefined;
+		return typeof this.cursor === "number" ? this.items[this.cursor] : undefined;
 	}
 
 	get isBrowsing(): boolean {
-		return this.cursor >= 0;
+		return this.cursor !== "draft";
+	}
+
+	get isStale(): boolean {
+		return this.cursor === "stale";
 	}
 
 	get hasDraft(): boolean {
@@ -41,7 +46,8 @@ export class QueueSelection {
 
 	/** Move the cursor. -1 browses older, +1 newer. Returns the text to show, or undefined for a boundary noop. */
 	move(queue: AgentConnectionQueueState, draft: string, direction: -1 | 1): string | undefined {
-		if (this.cursor < 0) {
+		if (this.cursor === "stale") return direction > 0 ? this.reset() : undefined;
+		if (this.cursor === "draft") {
 			if (direction > 0) return undefined;
 			this.items = flatten(queue);
 			if (this.items.length === 0) return undefined;
@@ -66,18 +72,23 @@ export class QueueSelection {
 		lane: QueueLane,
 		index: number,
 		expectedText: string,
-	): string | undefined {
+	): boolean {
 		const selectedId = this.selected?.id;
 		this.items = flatten(queue);
-		const cursor = this.items.findIndex((item) => item.lane === lane && item.index === index);
-		const selected = this.items[cursor];
-		if (selected?.lane !== lane || selected.index !== index || selected.text !== expectedText || (selectedId && selected.id !== selectedId)) return this.reset();
+		const cursor = this.items.findIndex((item) => selectedId ? item.id === selectedId : item.lane === lane && item.index === index);
+		if (this.items[cursor]?.text !== expectedText) {
+			// Keep the editor associated with the queue until the user leaves it.
+			// Its text must never fall through to new-message submission.
+			this.cursor = "stale";
+			return false;
+		}
 		this.cursor = cursor;
+		return true;
 	}
 
-	/** Called after a mutation or submit resolved the selection. Returns the stashed draft. */
+	/** Leave queue browsing and return the stashed draft. */
 	reset(): string {
-		this.cursor = -1;
+		this.cursor = "draft";
 		const draft = this.draft;
 		this.draft = "";
 		this.hasStashedDraft = false;
@@ -90,7 +101,7 @@ function flatten(queue: AgentConnectionQueueState): QueueSelectionItem[] {
 		const indices = { steering: 0, followUp: 0 };
 		return queue.ordered.map((item) => {
 			const lane = item.delivery === "steer" ? "steering" : "followUp";
-			return { id: item.id, lane, index: indices[lane]++, text: item.text };
+			return { id: item.id, lane, index: indices[lane]++, text: item.text, ...(item.waitingReadOnly ? { waitingReadOnly: true } : {}) };
 		});
 	}
 	return [

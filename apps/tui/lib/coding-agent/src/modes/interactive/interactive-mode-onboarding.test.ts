@@ -65,6 +65,33 @@ test("normal startup skips onboarding already shown with a configured model", as
   assert.deepEqual(events, []);
 });
 
+test("normal interactive startup does not automatically open onboarding", async () => {
+	const events: string[] = [];
+	const mode = Object.create(InteractiveMode.prototype) as OnboardingHarness & {
+		init(): Promise<void>;
+		restorePromptStashOnOpen(): void;
+		getModelFallbackWarningAction(message?: string): string;
+		maybeWarnAboutAnthropicSubscriptionAuth(): Promise<void>;
+		getUserInput(): Promise<void>;
+		getCurrentCwd(): string;
+	};
+	Object.assign(mode, {
+		options: { agentsViewOwnsStartupNotices: true },
+		init: async () => { events.push("init"); },
+		restorePromptStashOnOpen: () => events.push("restore"),
+		uiServices: { modelRegistry: { getError: () => undefined } },
+		runStartupOnboarding: async () => { events.push("onboarding"); return false; },
+		getModelFallbackWarningAction: () => "suppress",
+		maybeWarnAboutAnthropicSubscriptionAuth: async () => { events.push("auth-warning"); },
+		getUserInput: async () => { events.push("input"); },
+		getCurrentCwd: () => "/tmp",
+	});
+
+	const result = await mode.run();
+	assert.equal(result.type, "agents_view");
+	assert.deepEqual(events, ["init", "restore", "auth-warning", "input"]);
+});
+
 test("forced onboarding runs when configured and reports success only after model selection", async () => {
   for (const [selected, ready, completed] of [
     [true, true, true],

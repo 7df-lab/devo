@@ -2,7 +2,7 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
-async fn restart_replays_usage_before_exposing_held_queue_without_new_calls() -> Result<()> {
+async fn restart_replays_usage_and_archives_uncertain_host_input_without_new_calls() -> Result<()> {
     let mut f = Fixture::new().await?;
     f.provider.release.notify_one();
     completed(&mut f.notifications, 1).await?;
@@ -57,13 +57,22 @@ async fn restart_replays_usage_before_exposing_held_queue_without_new_calls() ->
         json!({"sessionId":f.session}),
     )
     .await;
-    assert_eq!(list["result"]["entries"][0]["queueItemId"], json!(item.id));
-    assert_eq!(list["result"]["entries"][0]["recoveryRequired"], true);
-    assert_eq!(list["result"]["entries"][0]["origin"], origin);
-    let held = f.db.list_pending(&f.session, QueueType::Turn)?;
-    let mut expected = serde_json::to_value(&item)?;
-    expected["metadata"]["queueSteerRecoveryRequired"] = json!(true);
-    assert_eq!(serde_json::to_value(&held)?, json!([expected]));
+    assert_eq!(list["result"]["entries"], json!([]));
+    assert_eq!(
+        archived_queue_payloads(f.temp.path(), f.session)?,
+        vec![json!([
+            "user_text",
+            "uncertain queued input",
+            item.id,
+            item.metadata,
+            item.created_at.timestamp()
+        ])]
+    );
+    assert_eq!(
+        f.db.queue_steer_receipt(&f.session, &item.id)?,
+        Some(f.turn)
+    );
+    assert!(f.db.list_pending(&f.session, QueueType::Turn)?.is_empty());
     assert!(f.db.list_pending(&f.session, QueueType::Steer)?.is_empty());
     assert_eq!(f.provider.requests.lock().unwrap().len(), calls);
     Ok(())

@@ -14,10 +14,6 @@ enum CompactionTurnOutcome {
     Canceled,
 }
 
-struct SessionCompactRequest {
-    session_id: SessionId,
-}
-
 /// Options for [`ServerRuntime::run_session_compaction`].
 #[derive(Debug, Clone)]
 pub(crate) struct CompactionRunOptions {
@@ -65,12 +61,7 @@ impl ServerRuntime {
             };
         let legacy_session_id = params.session_id;
         let response = self
-            .handle_session_compact_translated(
-                request_id.clone(),
-                SessionCompactRequest {
-                    session_id: legacy_session_id,
-                },
-            )
+            .handle_session_compact_translated(request_id.clone(), legacy_session_id)
             .await;
         let Ok(success) =
             serde_json::from_value::<SuccessResponse<TurnStartResult>>(response.clone())
@@ -106,9 +97,8 @@ impl ServerRuntime {
     async fn handle_session_compact_translated(
         self: &Arc<Self>,
         request_id: serde_json::Value,
-        params: SessionCompactRequest,
+        session_id: SessionId,
     ) -> serde_json::Value {
-        let session_id = params.session_id;
         let Some(session_handle) = self.session(session_id).await else {
             return self.error_response(
                 request_id,
@@ -131,6 +121,24 @@ impl ServerRuntime {
         }
 
         let _state_change_guard = session_handle.lock_state_change().await;
+        self.start_manual_compaction_locked(
+            request_id,
+            session_id,
+            &session_handle,
+            /*claimed_turn_id*/ None,
+            CompactionRunOptions::default(),
+        )
+        .await
+    }
+
+    pub(in crate::runtime) async fn start_manual_compaction_locked(
+        self: &Arc<Self>,
+        request_id: serde_json::Value,
+        session_id: SessionId,
+        session_handle: &crate::runtime::session_actor::SessionHandle,
+        claimed_turn_id: Option<TurnId>,
+        options: CompactionRunOptions,
+    ) -> serde_json::Value {
         let Some(reservation) = session_handle.turn_reservation_snapshot().await else {
             return self.error_response(
                 request_id,
@@ -161,7 +169,7 @@ impl ServerRuntime {
             .resolve_reasoning_effort_selection(turn_config.reasoning_effort_selection.as_deref());
         let request_model = turn_config.provider_request_model(&resolved_request.request_model);
         let now = Utc::now();
-        let native_turn_id = devo_protocol::native::ids::TurnId::new();
+        let native_turn_id = claimed_turn_id.unwrap_or_else(TurnId::new);
         let turn_id = native_turn_id;
         let native_session_id = reservation.summary.native.id;
         let runtime_turn = crate::turn::RuntimeTurn {
@@ -196,11 +204,24 @@ impl ServerRuntime {
             },
         };
 
-        if !session_handle
-            .try_begin_runtime_turn(runtime_turn.clone(), turn_config)
-            .await
-            .unwrap_or(false)
-        {
+        let admitted = if claimed_turn_id.is_some() {
+            // The drain already claimed the FIFO head under this gate. Its
+            // successors must not make this compaction fail the empty-queue check.
+            if reservation.active_turn.is_none() {
+                session_handle
+                    .activate_runtime_queued_turn(runtime_turn.clone(), turn_config)
+                    .await;
+                true
+            } else {
+                false
+            }
+        } else {
+            session_handle
+                .try_begin_runtime_turn(runtime_turn.clone(), turn_config)
+                .await
+                .unwrap_or(false)
+        };
+        if !admitted {
             return self.error_response(
                 request_id,
                 ProtocolErrorCode::TurnAlreadyRunning,
@@ -243,7 +264,7 @@ impl ServerRuntime {
                     compaction_session_id,
                     session_handle_for_task,
                     turn_for_task,
-                    CompactionRunOptions::default(),
+                    options,
                 ))
                 .catch_unwind()
                 .await
@@ -302,6 +323,7 @@ impl ServerRuntime {
                                 .broadcast_notification(
                                     devo_protocol::native::event::ServerNotification::ContextCompactionFailed {
                                         session_id: failed_runtime.native.session_id,
+                                        trigger: Some(devo_protocol::native::item::CompactionTrigger::Manual),
                                         message: "compaction failed: panicked".to_string(),
                                     },
                                 )
@@ -1334,6 +1356,7 @@ impl ServerRuntime {
                 self.broadcast_notification(
                     devo_protocol::native::event::ServerNotification::ContextCompactionFailed {
                         session_id: turn.native.session_id,
+                        trigger: Some(devo_protocol::native::item::CompactionTrigger::Manual),
                         message,
                     },
                 )
@@ -1349,6 +1372,7 @@ impl ServerRuntime {
                 self.broadcast_notification(
                     devo_protocol::native::event::ServerNotification::ContextCompactionFailed {
                         session_id: turn.native.session_id,
+                        trigger: Some(devo_protocol::native::item::CompactionTrigger::Manual),
                         message: "compaction canceled".to_string(),
                     },
                 )

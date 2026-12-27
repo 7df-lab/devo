@@ -11,6 +11,7 @@ mod message_edit;
 mod message_edit_restore;
 mod native_surface;
 pub(super) mod queue;
+pub(super) mod queue_remove;
 pub(crate) mod queue_steer;
 pub(super) mod rollback;
 pub(super) mod rollback_plan;

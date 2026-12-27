@@ -56,9 +56,19 @@ pub(super) struct JournalCursor {
 impl JournalCursor {
     /// Returns bytes read, useful for verifying that steady-state calls do not
     /// reparse the accumulated transcript. A partial final row is retried later.
+    #[cfg(test)]
     pub(super) fn read_new(
         &mut self,
         path: &Path,
+        mut visit: impl FnMut(RolloutLine),
+    ) -> Result<u64> {
+        self.read_indexed(path, /*store*/ None, &mut visit)
+    }
+
+    pub(super) fn read_indexed(
+        &mut self,
+        path: &Path,
+        store: Option<&crate::persistence::RolloutStore>,
         mut visit: impl FnMut(RolloutLine),
     ) -> Result<u64> {
         let mut file =
@@ -74,6 +84,14 @@ impl JournalCursor {
         } else {
             0
         };
+        if let Some(lines) = store.and_then(|s| s.projected_usage(path, start, stamp.len)) {
+            for line in lines {
+                visit(line);
+            }
+            self.offset = stamp.len;
+            self.stamp = Some(stamp);
+            return Ok(0);
+        }
         file.seek(SeekFrom::Start(start))?;
         // Bound this read to the opened snapshot; a racing append belongs to
         // the next pass and cannot change crash-tail classification.

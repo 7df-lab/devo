@@ -5,19 +5,17 @@ the user's explicit language preference. Otherwise use the primary natural
 language of their latest message. Use English for code, documentation, skills
 and other project artifacts. Preserve existing localized content and user data.
 
-## Delivering changes with Codex
+## Product name
 
-For a feature, bug fix, UX improvement or other requested change to Devo, the
-lead reads [.agents/skills/devo-delivery/SKILL.md](.agents/skills/devo-delivery/SKILL.md)
-and owns design, implementation, verification and rework through delivery.
-An ordinary request is enough. Make reversible decisions from project evidence
-and keep going without routine sign-offs. Respect requests limited to discussion,
-planning, investigation or review.
+Write the product name as lowercase `devo` in prose, documentation, UI copy,
+comments, and conversation. Never capitalize the product name. Preserve the
+exact casing of environment variables, commands, identifiers, and third-party names.
 
-Divide work by user outcome and risk. For behavior changes, involve an
-independent verifier when available. Reopen failed checks and verify the final
-diff before reporting results. Delegates stay within their assignments and
-return evidence to the lead instead of starting another delivery loop.
+## README languages
+
+`README.md` is the authoritative Chinese README. Keep the English version in
+`README.en.md`. When updating README content, make the Chinese README the source
+of truth and update the English version when the change needs translation.
 
 ## Rust
 
@@ -105,9 +103,7 @@ Scenario harness (markers / T1–T3): `apps/tui` → `npm run test:tmux` (`scrip
 
 ## Protocol and Session Settings
 
-Per L2-DES-APP-008 and L2-DES-CONV-002 (both Approved):
-
-- The Native protocol (`crates/protocol/src/native/`) is the single retained surface. New features land on Native only; legacy-shaped handlers only shrink and are deleted in Phase E. During migration, legacy handlers translate into the Native path — never maintain parallel implementations.
+- The Native protocol (`crates/protocol/src/native/`) is the single retained surface. New features land on Native only; legacy-shaped handlers only shrink and are deleted . During migration, legacy handlers translate into the Native path — never maintain parallel implementations.
 - External protocols (ACP, future A2A) are pure adapters: transport + projection, zero business logic. Their wire behavior is pinned by `protocol-lock.json` and must not drift mid-migration.
 - Session settings changes go through canonical `session/metadata/update` with `SessionSettingsPatch` (partial semantics: only present fields change). Do not add per-concern settings methods.
 - Settings writes are persist-first: field-level rollout lines (`InternalRecord::SessionSettings`) written synchronously by the handler, which never waits on the session actor; actor notification is best-effort (`SessionHandle::notify_*`). Replay prefers field lines over whole-record `SessionMeta` values.
