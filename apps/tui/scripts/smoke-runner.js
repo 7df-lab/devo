@@ -259,15 +259,20 @@ async function run() {
       case "refine": {
         const completed = (events, type) => events.some(r => r.method === "item/completed" && r.payload?.params?.item?.item?.type === type);
         await send("/refine");
-        await waitFor("idle refine no-op", (events, text) => refineProvider.calls === 1 && completed(events, "refinement") && text.includes("no changes needed"));
+        await waitFor("idle refine no-op", (events, text) => refineProvider.calls === 1 && completed(events, "refinement") && /no changes needed/i.test(text));
         const failedStart = records().length;
         await send("/refine");
-        await waitFor("refine failure visible", (events, text) => refineProvider.calls === 2 && completed(events.slice(failedStart), "warning") && text.includes("INVALID_REQUEST_ERROR"));
+        await waitFor("refine failure visible", (events, text) => refineProvider.calls === 2 && events.slice(failedStart).some(r => r.method === "item/completed" && r.payload?.params?.item?.item?.code === "refinement_not_applied") && text.includes("Not applied"));
         await send("Hold this turn for deferred refine.");
         await waitFor("held active turn", events => refineProvider.turnStarted && events.some(r => r.method === "turn/started"));
         const queuedStart = records().length;
         await send("/refine");
-        await waitFor("deferred refine admitted", events => rpcSucceeded(events.slice(queuedStart), "session/refine/run"));
+        await waitFor("deferred refine admitted", events => {
+          const recent = events.slice(queuedStart);
+          return (rpcSucceeded(recent, "turn/steer") || rpcSucceeded(recent, "session/queue/push"))
+            && recent.some(r => r.method === "queue/updated" && r.payload?.params?.queue?.some(
+              entry => entry.deliveryLocked && entry.input?.some(part => part.text === "/refine")));
+        });
         if (refineProvider.calls !== 2) throw new Error("Refine ran before the current turn ended");
         refineProvider.releaseTurn();
         await waitFor("deferred refine result", events => refineProvider.calls === 3 && completed(events.slice(queuedStart), "refinement"));
