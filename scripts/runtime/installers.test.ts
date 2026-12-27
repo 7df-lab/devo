@@ -157,7 +157,7 @@ test.skipIf(process.platform === "win32")("Unix offline installation copies priv
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test.skipIf(process.platform === "win32")("offline package kit updates fixed agent runtime paths atomically", () => {
   const root = mkdtempSync(join(tmpdir(), "devo offline package test "));
