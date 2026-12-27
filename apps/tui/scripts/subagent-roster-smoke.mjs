@@ -101,7 +101,7 @@ export async function checkSubagentRoster({ provider, mux, session, send, waitFo
   }
   const { sessionId, turnId } = envelope(parent);
   mux(["send-keys", "-t", session, "Escape"]);
-  const result = "Steering: roster-worker: ROSTER_CHILD_FINISHED";
+  const result = "steer: roster-worker: ROSTER_CHILD_FINISHED";
   await waitFor("compact child message is visible in the pending queue", () => screen().includes(result));
   if (/\[system\] Child agent/.test(screen())) throw new Error("Raw child completion leaked into the queue preview");
   mux(["resize-window", "-t", session, "-x", "100", "-y", "16"]);
