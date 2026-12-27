@@ -181,10 +181,10 @@ impl TryFrom<PathBuf> for AbsolutePathBuf {
     }
 }
 
-impl TryFrom<&str> for AbsolutePathBuf {
-    type Error = std::io::Error;
+impl std::str::FromStr for AbsolutePathBuf {
+    type Err = std::io::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::from_absolute_path(value)
     }
 }
