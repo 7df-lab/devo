@@ -134,7 +134,7 @@ export async function checkSubagentRoster({ provider, mux, session, send, waitFo
   mux(["send-keys", "-t", session, "-l", "roster-delivery-render-probe"]);
   await waitFor("queue clears when the child message enters the turn", () => {
     const text = screen();
-    return text.includes("roster-delivery-render-probe") && /Subagents\s+0 ·/.test(text) && !text.includes(result);
+    return text.includes("roster-delivery-render-probe") && /subagents\s+0 ·/i.test(text) && !text.includes(result);
   });
   if (/Delivered:|\[Agent (?:spawned|message)\]/i.test(screen())) throw new Error("Unexpected delivery notice in the parent chat");
   if (records().filter(event => event.method === "turn/started" && turn(event)?.sessionId === sessionId).length !== 1) {
