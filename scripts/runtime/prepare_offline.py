@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import ntpath
 import os
 from pathlib import Path
-import posixpath
 import re
 import shutil
 import subprocess
@@ -18,11 +15,19 @@ from urllib.request import urlopen
 import zipfile
 
 try:
+    from .release_packs import (
+        _archive_bundle, _default_runtime_cache, _download_asset, _release_checksums,
+        _split_release_bundle, _write_release_archive,
+    )
     from .offline_packages import (
         file_sha256, install_package_manifest, python_key, read_package_manifest,
         target_host_matches, validate_packages, write_package_kit,
     )
 except ImportError:
+    from release_packs import (
+        _archive_bundle, _default_runtime_cache, _download_asset, _release_checksums,
+        _split_release_bundle, _write_release_archive,
+    )
     from offline_packages import (
         file_sha256, install_package_manifest, python_key, read_package_manifest,
         target_host_matches, validate_packages, write_package_kit,
@@ -174,65 +179,6 @@ def show_plan(packages, names, overrides, packages_only, target=None):
         print("Existing packages omitted from this update are preserved. Packages selected directly or as dependencies may update existing packages with the same names.")
 
 
-def _safe_archive_path(name: str, link_name: str | None = None, hard_link: bool = False) -> bool:
-    normalized = name.replace("\\", "/")
-    drive, _ = ntpath.splitdrive(normalized)
-    if drive or normalized.startswith("/") or "\x00" in normalized:
-        return False
-    if posixpath.normpath(normalized).startswith("../") or posixpath.normpath(normalized) == "..":
-        return False
-    if link_name is None:
-        return True
-    link = link_name.replace("\\", "/")
-    drive, _ = ntpath.splitdrive(link)
-    if drive or link.startswith("/") or "\x00" in link:
-        return False
-    resolved = posixpath.normpath(link if hard_link else posixpath.join(posixpath.dirname(normalized), link))
-    return resolved != ".." and not resolved.startswith("../")
-
-
-def _archive_bundle(archive: Path, destination: Path, stem: str, windows: bool, installer: str) -> Path:
-    extracted = destination / "release"
-    extracted.mkdir()
-    if windows:
-        with zipfile.ZipFile(archive) as bundle:
-            if any(not _safe_archive_path(item.filename) for item in bundle.infolist()):
-                raise ValueError("Release archive contains an unsafe path")
-            bundle.extractall(extracted)
-    else:
-        with tarfile.open(archive, "r:gz") as bundle:
-            for member in bundle.getmembers():
-                link_name = member.linkname if member.issym() or member.islnk() else None
-                if not _safe_archive_path(member.name, link_name, member.islnk()):
-                    raise ValueError("Release archive contains an unsafe path")
-            bundle.extractall(extracted)
-    executable = "devo.exe" if windows else "devo"
-    binaries = list(extracted.rglob(executable))
-    if not binaries:
-        raise ValueError(f"{executable} not found in the release archive")
-    root = binaries[0].parent
-    script = root / installer
-    if not script.is_file():
-        raise ValueError(f"Expected a regular {installer}")
-    return root
-
-
-def _write_release_archive(bundle: Path, destination: Path, name: str, windows: bool) -> None:
-    if windows:
-        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as output:
-            for item in sorted(bundle.rglob("*")):
-                relative = Path(bundle.name) / item.relative_to(bundle)
-                info = zipfile.ZipInfo(str(relative).replace("\\", "/"))
-                info.external_attr = (item.stat().st_mode & 0xFFFF) << 16
-                if item.is_dir():
-                    output.writestr(info.filename.rstrip("/") + "/", b"")
-                elif item.is_file():
-                    output.writestr(info, item.read_bytes())
-    else:
-        with tarfile.open(destination, "w:gz") as output:
-            output.add(bundle, arcname=bundle.name, recursive=True)
-
-
 def prepare(
     base_url: str,
     version: str,
@@ -243,6 +189,7 @@ def prepare(
     *,
     presets: list[str] | None = None,
     overrides: list[str] | None = None,
+    runtime_cache: Path | None = None,
 ) -> None:
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[\w.-]+)?", version):
         raise ValueError("Expected a release tag in the form vMAJOR.MINOR.PATCH")
@@ -274,37 +221,34 @@ def prepare(
     url = f"{base_url.rstrip('/')}/{version}"
     print("Verifying release checksums...", flush=True)
     with urlopen(f"{url}/SHA256SUMS.txt", timeout=60) as response:
-        checksums = response.read().decode("utf-8").splitlines()
-    hashes = [line[:64] for line in checksums if line[64:] == f"  {name}"]
-    if len(hashes) != 1 or not re.fullmatch("[0-9a-f]{64}", hashes[0]):
-        raise ValueError(f"Missing or ambiguous SHA-256 for {name}")
+        checksums = _release_checksums(response.read().decode("utf-8").splitlines())
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as work:
         stage = Path(work)
         archive = stage / name
-        digest = hashlib.sha256()
-        print(f"Downloading {name}", flush=True)
-        with urlopen(f"{url}/{name}", timeout=180) as response, archive.open("wb") as file:
-            while chunk := response.read(1024 * 1024):
-                digest.update(chunk)
-                file.write(chunk)
-        if digest.hexdigest() != hashes[0]:
-            raise ValueError(f"SHA-256 mismatch for {name}")
+        bundle_root = _split_release_bundle(
+            url, version, target, checksums, stage,
+            runtime_cache or _default_runtime_cache(),
+            windows, installer_name,
+        )
+        bundle_stage = stage / (stem if bundle_root else "release")
+        if bundle_root:
+            _write_release_archive(bundle_root, archive, name, windows)
+            archive_digest = file_sha256(archive)
+        else:
+            archive_digest = checksums.get(name)
+            if not archive_digest:
+                raise ValueError(f"Missing SHA-256 for {name}")
+            print(f"Downloading {name}", flush=True)
+            _download_asset(url, name, archive, archive_digest)
+            bundle_root = _archive_bundle(archive, stage, stem, windows, installer_name)
 
         if packages is None:
-            (stage / "SHA256SUMS.txt").write_bytes(f"{hashes[0]}  {name}\n".encode())
-            if windows:
-                with zipfile.ZipFile(archive) as bundle:
-                    (stage / installer_name).write_bytes(bundle.read(installer_name))
-            else:
-                with tarfile.open(archive, "r:gz") as bundle:
-                    member = bundle.getmember(f"{stem}/{installer_name}")
-                    if not member.isfile():
-                        raise ValueError(f"Expected a regular {installer_name}")
-                    (stage / installer_name).write_bytes(bundle.extractfile(member).read())
+            (stage / "SHA256SUMS.txt").write_text(f"{archive_digest}  {name}\n", encoding="utf-8")
+            shutil.copy2(bundle_root / installer_name, stage / installer_name)
+            shutil.rmtree(bundle_stage)
         else:
-            bundle_root = _archive_bundle(archive, stage, stem, windows, installer_name)
             resolved = install_package_manifest(bundle_root, packages, packages_only, presets=presets, expected_target=target)
             count = sum(map(len, resolved.values()))
             if packages_only:
@@ -328,7 +272,7 @@ def prepare(
                 digest = file_sha256(archive)
                 (stage / "SHA256SUMS.txt").write_text(f"{digest}  {name}\n", encoding="utf-8")
                 shutil.copy2(bundle_root / installer_name, stage / installer_name)
-                shutil.rmtree(stage / "release")
+                shutil.rmtree(bundle_stage)
 
         stage.rename(output)
     size = sum(item.stat().st_size for item in output.iterdir() if item.is_file())

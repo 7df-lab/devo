@@ -273,7 +273,7 @@ jobs:
       - name: Collect individual release assets
         run: |
           mkdir -p release-assets
-          cp scripts/runtime/{prepare_offline.py,offline_packages.py,presets.json} release-assets/
+          cp scripts/runtime/{prepare_offline.py,release_packs.py,offline_packages.py,presets.json} release-assets/
           bun apps/desktop/scripts/collect-release-assets.ts artifacts release-assets "${{ github.ref_name }}"
 
       - name: Generate release notes
@@ -285,7 +285,7 @@ jobs:
 
           Terminal archives use the `devo-tui-` prefix; graphical installers use `devo-desktop-`. The terminal command remains `devo`.
 
-          To prepare an offline installation, download `prepare_offline.py`, `offline_packages.py` and `presets.json` from this release into one folder. Run `python3 prepare_offline.py --list-presets` or `--help`. Transfer the resulting kit and use its included installer with `--offline` (Unix) or `-Offline` (Windows). Cloud inference still requires connectivity; use a compatible preloaded local or LAN model for disconnected use.
+          To prepare an offline installation, download `prepare_offline.py`, `release_packs.py`, `offline_packages.py` and `presets.json` from this release into one folder. Run `python3 prepare_offline.py --list-presets` or `--help`. Transfer the resulting kit and use its included installer with `--offline` (Unix) or `-Offline` (Windows). Cloud inference still requires connectivity; use a compatible preloaded local or LAN model for disconnected use.
 
           ### Linux / macOS
 

@@ -168,7 +168,9 @@ Choose the bundle that fits your installation.
 
 #### 1. Prepare the offline bundle
 
-On a machine with internet access, open [GitHub Releases](https://github.com/7df-lab/devo/releases) and choose a release that includes `presets.json`. Download both preparation scripts and the presets file into the same directory. You can skip `presets.json` for a basic installation or if you only use `--packages`. You don’t need to clone the repository.
+On a machine with internet access, open [GitHub Releases](https://github.com/7df-lab/devo/releases) and choose a release that includes `presets.json`. Download the preparation scripts, runtime pack helper, and presets file into the same directory. You can skip `presets.json` for a basic installation or if you only use `--packages`. You don’t need to clone the repository.
+
+New releases publish devo, Node, and Python as separate packs. The preparation script first reuses the installer's `DEVO_RUNTIME_CACHE`, then caches downloaded runtime packs by content hash. When preparing offline bundles for later app versions, unchanged Node and Python packs do not need to be downloaded again. Older releases without a pack index still use the complete archive. The default cache matches the installer: `${XDG_CACHE_HOME:-$HOME/.cache}/devo/runtimes` on Linux/macOS and `%LOCALAPPDATA%\devo\runtimes` on Windows.
 
 The scripts require Python 3.9 or later. The commands below prompt you for the release tag, including the leading `v`. Choose the target machine’s OS and CPU architecture and use a fresh output directory for each bundle. If you’re bundling Python packages, I recommend running the script with CPython 3.13 and pip.
 
@@ -179,7 +181,7 @@ mkdir devo-offline-tools && cd devo-offline-tools
 
 printf 'devo release tag (include the leading v) > '
 read -r version
-for file in prepare_offline.py offline_packages.py presets.json; do
+for file in prepare_offline.py release_packs.py offline_packages.py presets.json; do
     curl -fLO "https://github.com/7df-lab/devo/releases/download/$version/$file"
 done
 
@@ -194,7 +196,7 @@ $version = Read-Host 'devo release tag (include the leading v)'
 New-Item -ItemType Directory devo-offline-tools
 Set-Location devo-offline-tools
 
-foreach ($file in 'prepare_offline.py', 'offline_packages.py', 'presets.json') {
+foreach ($file in 'prepare_offline.py', 'release_packs.py', 'offline_packages.py', 'presets.json') {
     Invoke-WebRequest "https://github.com/7df-lab/devo/releases/download/$version/$file" -OutFile $file
 }
 
