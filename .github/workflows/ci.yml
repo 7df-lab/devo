@@ -56,11 +56,6 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-          # Keep both macOS checks on Intel runners to avoid arm64 macOS capacity queues.
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos-15-intel
-            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -77,10 +72,25 @@ jobs:
           tool: cargo-zigbuild@0.23.0
       - run: cargo zigbuild --locked -p devo-kernel --lib --target ${{ matrix.target }}
         if: runner.os == 'Linux'
-      - run: cargo check --locked -p devo-kernel --all-targets --target ${{ matrix.target }}
-        if: runner.os == 'macOS'
+
+  macos-kernel:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    name: Unix kernel (macOS)
+    runs-on: macos-15-intel
+    concurrency:
+      group: macos-hosted-runner
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-kernel
+      - run: cargo check --locked -p devo-kernel --all-targets --target x86_64-apple-darwin
+      - run: cargo check --locked -p devo-kernel --all-targets --target aarch64-apple-darwin
       - name: Test kernel credential environment and host protocol
-        if: runner.os == 'macOS'
         run: |
           cargo test --locked -p devo-kernel session::credential_env_tests
           cargo test --locked -p devo-kernel protocol::tests
