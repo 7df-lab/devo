@@ -247,7 +247,7 @@ def prepare(
                 bundle_root = _archive_bundle(archive, stage, stem, windows, installer_name)
 
         if packages is None:
-            (stage / "SHA256SUMS.txt").write_text(f"{archive_digest}  {name}\n", encoding="utf-8")
+            (stage / "SHA256SUMS.txt").write_bytes(f"{archive_digest}  {name}\n".encode("utf-8"))
             if split_release:
                 shutil.copy2(bundle_root / installer_name, stage / installer_name)
                 shutil.rmtree(bundle_stage)
