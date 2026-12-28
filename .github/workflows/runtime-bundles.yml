@@ -14,32 +14,57 @@ concurrency:
 
 jobs:
   runtime:
-    name: Private runtimes (${{ matrix.target }})
+    name: Private runtimes (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            label: x86_64-unknown-linux-musl
             target: x86_64-unknown-linux-musl
+            secondary_target: ""
             ext: ""
           - os: ubuntu-latest
+            label: aarch64-unknown-linux-musl
             target: aarch64-unknown-linux-musl
+            secondary_target: ""
             ext: ""
           - os: macos-15-intel
-            target: aarch64-apple-darwin
-            ext: ""
-          - os: macos-15-intel
+            label: macOS x64 + arm64
             target: x86_64-apple-darwin
+            secondary_target: aarch64-apple-darwin
             ext: ""
           - os: windows-latest
+            label: x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
+            secondary_target: ""
             ext: ".exe"
           - os: windows-latest
+            label: aarch64-pc-windows-msvc
             target: aarch64-pc-windows-msvc
+            secondary_target: ""
             ext: ".exe"
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'macos-15-intel'
+      - name: Install macOS Rust targets
+        if: matrix.os == 'macos-15-intel'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.os == 'macos-15-intel'
+        with:
+          key: macos-kernel
+      - name: Check and test the macOS kernel targets
+        if: matrix.os == 'macos-15-intel'
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          cargo check --locked -p devo-kernel --all-targets --target x86_64-apple-darwin
+          cargo check --locked -p devo-kernel --all-targets --target aarch64-apple-darwin
+          cargo test --locked -p devo-kernel session::credential_env_tests
+          cargo test --locked -p devo-kernel protocol::tests
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.0"
@@ -62,10 +87,15 @@ jobs:
               printf 'sandbox helper checked by Rust CI and release builds\n' > "fixture-bin/$helper.exe"
             done
           fi
-      - name: Build target runtime bundle
+      - name: Build and verify target runtime bundle(s)
         shell: bash
-        run: bun scripts/runtime/bundle.ts "${{ matrix.target }}" runtime-test-bundle "fixture-bin/rg${{ matrix.ext }}" fixture-bin
-      - name: Relocate and exercise private Node/Python without system runtimes or network
-        run: bun scripts/runtime/smoke.ts runtime-test-bundle
-      - name: Build and verify shared runtime installation
-        run: bun scripts/runtime/shared-smoke.ts runtime-test-bundle
+        run: |
+          for target in "${{ matrix.target }}" "${{ matrix.secondary_target }}"; do
+            if [ -z "$target" ]; then
+              continue
+            fi
+            rm -rf runtime-test-bundle
+            bun scripts/runtime/bundle.ts "$target" runtime-test-bundle "fixture-bin/rg${{ matrix.ext }}" fixture-bin
+            bun scripts/runtime/smoke.ts runtime-test-bundle
+            bun scripts/runtime/shared-smoke.ts runtime-test-bundle
+          done
