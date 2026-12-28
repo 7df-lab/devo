@@ -177,6 +177,21 @@ def _archive_bundle(
     return root
 
 
+def _copy_installer(archive: Path, destination: Path, stem: str, windows: bool, installer: str) -> None:
+    if windows:
+        with zipfile.ZipFile(archive) as bundle:
+            destination.write_bytes(bundle.read(installer))
+        return
+    with tarfile.open(archive, "r:gz") as bundle:
+        member = bundle.getmember(f"{stem}/{installer}")
+        if not member.isfile():
+            raise ValueError(f"Expected a regular {installer}")
+        content = bundle.extractfile(member)
+        if content is None:
+            raise ValueError(f"Expected a regular {installer}")
+        destination.write_bytes(content.read())
+
+
 def _write_release_archive(bundle: Path, destination: Path, name: str, windows: bool) -> None:
     if windows:
         with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as output:

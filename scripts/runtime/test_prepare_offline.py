@@ -72,7 +72,7 @@ class OfflineKitTest(unittest.TestCase):
             bundle.writestr("devo.exe", b"backend")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (self.assets / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
-        with self.assertRaisesRegex(ValueError, "install.ps1"):
+        with self.assertRaisesRegex(KeyError, "install.ps1"):
             prepare(self.root.as_uri(), self.version, target, self.output)
         self.assertEqual(list(self.root.iterdir()), [self.assets])
 

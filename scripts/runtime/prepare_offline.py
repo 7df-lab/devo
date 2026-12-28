@@ -16,7 +16,7 @@ import zipfile
 
 try:
     from .release_packs import (
-        _archive_bundle, _default_runtime_cache, _download_asset, _release_checksums,
+        _archive_bundle, _copy_installer, _default_runtime_cache, _download_asset, _release_checksums,
         _split_release_bundle, _write_release_archive,
     )
     from .offline_packages import (
@@ -25,7 +25,7 @@ try:
     )
 except ImportError:
     from release_packs import (
-        _archive_bundle, _default_runtime_cache, _download_asset, _release_checksums,
+        _archive_bundle, _copy_installer, _default_runtime_cache, _download_asset, _release_checksums,
         _split_release_bundle, _write_release_archive,
     )
     from offline_packages import (
@@ -233,6 +233,7 @@ def prepare(
             windows, installer_name,
         )
         bundle_stage = stage / (stem if bundle_root else "release")
+        split_release = bundle_root is not None
         if bundle_root:
             _write_release_archive(bundle_root, archive, name, windows)
             archive_digest = file_sha256(archive)
@@ -242,12 +243,16 @@ def prepare(
                 raise ValueError(f"Missing SHA-256 for {name}")
             print(f"Downloading {name}", flush=True)
             _download_asset(url, name, archive, archive_digest)
-            bundle_root = _archive_bundle(archive, stage, stem, windows, installer_name)
+            if packages is not None:
+                bundle_root = _archive_bundle(archive, stage, stem, windows, installer_name)
 
         if packages is None:
             (stage / "SHA256SUMS.txt").write_text(f"{archive_digest}  {name}\n", encoding="utf-8")
-            shutil.copy2(bundle_root / installer_name, stage / installer_name)
-            shutil.rmtree(bundle_stage)
+            if split_release:
+                shutil.copy2(bundle_root / installer_name, stage / installer_name)
+                shutil.rmtree(bundle_stage)
+            else:
+                _copy_installer(archive, stage / installer_name, stem, windows, installer_name)
         else:
             resolved = install_package_manifest(bundle_root, packages, packages_only, presets=presets, expected_target=target)
             count = sum(map(len, resolved.values()))
