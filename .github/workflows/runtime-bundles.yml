@@ -16,14 +16,6 @@ jobs:
   runtime:
     name: Private runtimes (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    concurrency:
-      group: >-
-        ${{
-          startsWith(matrix.os, 'macos') &&
-          'macos-hosted-runner' ||
-          format('runtime-{0}-{1}', github.run_id, matrix.target)
-        }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

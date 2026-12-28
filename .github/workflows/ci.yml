@@ -78,9 +78,6 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     name: Unix kernel (macOS)
     runs-on: macos-15-intel
-    concurrency:
-      group: macos-hosted-runner
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
