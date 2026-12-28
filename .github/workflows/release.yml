@@ -46,7 +46,7 @@ jobs:
             desktop_arch: arm64
             rg_target: aarch64-apple-darwin
             electron_args: --mac --arm64
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             ext: ""
             package_cli: true
