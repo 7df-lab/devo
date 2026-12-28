@@ -29,7 +29,7 @@ class PresetTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.tools = self.root / "release tools"
         self.tools.mkdir()
-        for file in ("prepare_offline.py", "offline_packages.py", "presets.json"):
+        for file in ("prepare_offline.py", "release_packs.py", "offline_packages.py", "presets.json"):
             shutil.copy2(SCRIPTS / file, self.tools)
         self.catalog = self.tools / "presets.json"
         self.custom = self.root / "custom.json"

@@ -43,7 +43,7 @@ class OfflineKitTest(unittest.TestCase):
                         bundle.addfile(member, io.BytesIO(script))
                 data = archive.read_bytes()
                 checksum = f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n".encode()
-                (self.assets / "SHA256SUMS.txt").write_bytes(b"other asset\n" + checksum)
+                (self.assets / "SHA256SUMS.txt").write_bytes(("0" * 64 + "  other-asset\n").encode() + checksum)
                 output = self.output / target
                 prepare(self.root.as_uri(), self.version, target, output)
                 self.assertEqual(
