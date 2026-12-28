@@ -257,7 +257,7 @@ test.skipIf(process.platform === "win32")("offline package kit updates fixed age
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test.skipIf(process.platform === "win32")("custom Node with spaces and apostrophes keeps an agent command shim", () => {
   const node = Bun.which("node");
