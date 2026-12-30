@@ -1,0 +1,86 @@
+# Rust verification review
+
+## Baseline and method
+
+Starting point `313eb3f9` on `improve-testing-work`, clean, shallow checkout.
+Cargo metadata accounts for every tracked Rust source (31 packages, 966 files).
+The inventory below uses crate directory names and counts source attributes with
+`git grep -Eh '^[[:space:]]*#\[(tokio::)?test(\(.*\))?\]' 313eb3f9 -- '*.rs' | wc -l`.
+These 3,313 attributes include gated code and can run multiple times through
+shared support modules. Use libtest results for actual executions.
+
+On arm64 macOS, Rust/Cargo 1.94.1, Python 3.13.5 and dill 0.4.1 on PATH,
+use an isolated target directory and the same settings before and after.
+Measure a warm workspace run separately from initial compilation and nested
+fixture builds. Compare the harness totals as well as wall time. Neither is
+a benchmark on an idle host.
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo test --workspace --locked --no-run -j 6
+cargo build --locked --profile dev -p devo-cli --bin devo
+cargo build --locked --profile dev -p devo-rmcp-client --bin test_stdio_server
+/usr/bin/time -p cargo test --workspace --locked --jobs 1 --no-fail-fast
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
+```
+
+Baseline gates passed for formatting, check, strict Clippy and docs. The first
+workspace run (no separate fixture warm-up) had **3,058 passed, 2 failed,
+40 ignored**. Count the final libtest summary per Cargo target including
+doctests, excluding a nested child invocation with filtered tests. Its 487.53 s
+wall time includes nested builds and Cargo lock waits during baseline gates.
+The two failures in the server library compared canonical paths to aliases.
+Both reproduced in isolation under the default macOS temporary directory and
+passed with its physical path, using the same unmodified binary.
+
+## Inventory
+
+Each row records the failure risk, existing evidence and disposition. Prioritize
+observable state transitions, persistence, policy and routing over example count.
+Keep independent protocol goldens, real process boundaries and historical inputs.
+Use bounded checks for small state spaces, generated properties for larger ones
+and concrete integration tests wherever effects can escape the model.
+
+| Area | Source tests | Contract and review outcome |
+|---|---:|---|
+| core | 706 | Pilot on PTY output retention. Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
+| server | 1147 | Plan admission model, goal and shared fixture deduplication, canonical path expectations. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
+| protocol | 193 | Plan full request projections and counter-presence checks. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
+| client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
+| config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
+| cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Check final response privacy. |
+| kernel | 40 | Plan event-pump synchronization. Keep subprocess snapshot, credential and lifetime checks. |
+| harness | 30 | Review overlap in create transactions and trust metadata. Keep corruption, drift and rollback. |
+| tasks | 9 | Review late terminal updates. Standalone manager has no workspace callers. Keep lossless notification drain. |
+| provider | 237 | Review chunk splits. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
+| tools | 68 | Review wire and output contracts. Guard file freshness and isolation. |
+| file-search | 17 | Replace timing-only evidence of sibling independence and monotone delivery. |
+| mcp | 11 | Check stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
+| web-mcp | 9 | Exercise real query validation at Unicode limits. Keep supplier response mappings. |
+| rmcp-client | 44 | Review file and automatic credential modes and empty support target. Keep 404-only retry, cancellation, locale and child ownership. |
+| skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
+| stress-tools | 0 | Investigate invalid rollout diagnostics at a UTF-8 boundary. |
+| network-proxy | 9 | Check environment precedence and HTTPS routing. Existing fallback probe sends plain HTTP. |
+| sandbox-network-proxy | 4 | Verify complete bounded loopback exchanges. Single TCP reads can return partial data. |
+| safety | 37 | Check decision precedence and ties. Preserve compound shell, symlink and path cases. |
+| execpolicy | 33 | Check order and fallback. Retain exact match provenance, host resolution and parsing. |
+| sandbox | 144 | Retain glob vs regex cross-checks, deny limits, origin precedence and OS controls. Namespace skip conditions differ. |
+| linux-sandbox | 0 | Helper argument construction covered by sandbox. Native execution and namespace behavior need Linux. |
+| windows-sandbox | 150 | Keep ACL, provisioning, transport, cancellation and explicit home grants (`3f84c264`). Needs Windows. |
+| keyring-store | 0 | Retain consumer mocks for missing, save, error and delete in rmcp-client. No use of personal OS stores. |
+| arg0 | 11 | Retain alias dispatch and missing, held and unlocked janitor cases. Platform lock errors differ. |
+| utils/fuzzy | 9 | Retain score anchors, dotted I and sharp S. Unicode expansion differs from ASCII. |
+| utils/git | 24 | Retain real repository preflight, conflict, revert, snapshot and ignored asset scenarios. |
+| utils/paths | 39 | Keep native drive, root, URI, runtime and home cases including FromStr (`f43f5fcd`). |
+| utils/process | 18 | Keep real PTY/pipe output, inherited descriptors and termination. Driver behavior is platform-dependent. |
+| utils/shell-command | 109 | Review malformed operator gaps. Retain shell-specific safety and quoting cases. |
+
+## Evidence and next steps
+
+- In progress. Repeat with prebuilt fixtures, validate the buffer pilot in Cargo and apply
+  the high-value changes above. Record replacements, fault probes, bounds and
+  the final workspace comparison here. Manual benchmarks, live-service tests
+  and other operating systems are outside the local default Cargo run.
