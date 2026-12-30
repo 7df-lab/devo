@@ -47,7 +47,7 @@ and concrete integration tests wherever effects can escape the model.
 | Area | Source tests | Contract and review outcome |
 |---|---:|---|
 | core | 706 | Verified PTY output retention (below). Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
-| server | 1147 | Corrected canonical path expectations. Plan admission model, goal and shared fixture deduplication. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
+| server | 1147 | Verified turn admission, queue drain and canonical paths. Pending goal and fixture consolidation. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
 | protocol | 193 | Plan full request projections and counter-presence checks. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
 | client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
 | config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
@@ -115,6 +115,19 @@ and concrete integration tests wherever effects can escape the model.
   directory. Resolve the expected store before swapping the directory.
   Keep exact equality, rejection of writable parents and checks that the
   replacement cannot redirect a checkpoint or lock. No product changes.
+- **Server turn model.** Exhaust all 1,024 length-five traces (5,120 steps)
+  of two claims, defer and release from idle on one session. Compare each
+  result and the real registry owner to the first claim since release and
+  the existence of any later activation. Each operation takes one lock.
+  This checks serialized outcomes, excluding fairness, actor timing,
+  multi-session interference and unbounded traces. Toggling the deferred flag
+  survived all three old tests and fails this check. All four pass unmodified.
+- **Queue delivery.** Two deadline failures under compiler load passed three
+  isolated runs apiece on both revisions. Require an empty queue and the
+  exact completed regular turns (including both follow-ups), retaining
+  turn identity and latency assertions for control calls. Allow the existing
+  30 s startup budget for execution. Both scenarios and all three queued
+  interrupt integrations passed.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
