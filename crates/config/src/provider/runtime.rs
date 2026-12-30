@@ -55,97 +55,74 @@ fn model_routes(provider: &ProviderConfigEntry) -> Vec<(&str, Option<&str>, Opti
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use serde_json::{Value, json};
 
     use super::provider_runtime_config_changed;
-    use crate::{ProviderConfigEntry, ProviderConfigFile, ProviderModelConfig};
+    use crate::ProviderConfigFile;
 
-    #[test]
-    fn ignores_model_metadata_and_default_selection_changes() {
-        let current = ProviderConfigFile {
-            model: Some("custom/model".to_string()),
-            providers: [(
-                "custom".to_string(),
-                ProviderConfigEntry {
-                    models: [("model".to_string(), ProviderModelConfig::default())]
-                        .into_iter()
-                        .collect(),
-                    ..ProviderConfigEntry::default()
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..ProviderConfigFile::default()
-        };
-        let inherited = ProviderConfigFile {
-            model: Some("custom/other-model".to_string()),
-            providers: [(
-                "custom".to_string(),
-                ProviderConfigEntry {
-                    models: [(
-                        "model".to_string(),
-                        ProviderModelConfig {
-                            name: Some("Old display name".to_string()),
-                            context_window: Some(32_000),
-                            ..ProviderModelConfig::default()
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                    ..ProviderConfigEntry::default()
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..ProviderConfigFile::default()
-        };
-
-        assert_eq!(provider_runtime_config_changed(&current, &inherited), false);
+    fn catalog(provider: Value) -> ProviderConfigFile {
+        serde_json::from_value(json!({
+            "model": "custom/model",
+            "provider": {"custom": provider}
+        }))
+        .expect("catalog")
     }
 
     #[test]
-    fn detects_model_endpoint_changes() {
-        let base = ProviderConfigFile {
-            providers: [(
-                "custom".to_string(),
-                ProviderConfigEntry {
-                    models: [("model".to_string(), ProviderModelConfig::default())]
-                        .into_iter()
-                        .collect(),
-                    ..ProviderConfigEntry::default()
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..ProviderConfigFile::default()
-        };
-        let mut changed = base.clone();
-        changed
-            .providers
-            .get_mut("custom")
-            .unwrap()
-            .models
-            .get_mut("model")
-            .unwrap()
-            .base_url = Some("https://model.example/v1".to_string());
-        assert_eq!(provider_runtime_config_changed(&changed, &base), true);
+    fn per_turn_overlays_and_default_selection_keep_the_live_router() {
+        let base = catalog(json!({"models": {"model": {}}}));
+        let mut overlay = catalog(json!({
+            "options": {"stream": true},
+            "request": {"temperature": 0.2},
+            "models": {"model": {
+                "name": "Old display name", "context_window": 32000,
+                "request": {"max_tokens": 64}
+            }}
+        }));
+        overlay.model = Some("custom/other-model".into());
+        assert!(!provider_runtime_config_changed(&base, &overlay));
+        assert!(!provider_runtime_config_changed(&overlay, &base));
     }
 
     #[test]
-    fn detects_endpoint_credential_and_route_changes() {
-        let base = ProviderConfigFile {
-            providers: [("custom".to_string(), ProviderConfigEntry::default())]
-                .into_iter()
-                .collect(),
-            ..ProviderConfigFile::default()
-        };
-        let mut changed = base.clone();
-        changed.providers.get_mut("custom").unwrap().base_url =
-            Some("https://example.com".to_string());
-        assert_eq!(provider_runtime_config_changed(&changed, &base), true);
+    fn connection_changes_invalidate_the_router_in_both_directions() {
+        let base = catalog(json!({}));
+        for value in [
+            json!({"base_url": "https://example.com"}),
+            json!({"credential": "custom_api_key"}),
+            json!({"headers": {"X-Route": "a"}}),
+            json!({"enabled": false}),
+            json!({"wire_api": "anthropic_messages"}),
+        ] {
+            let changed = catalog(value.clone());
+            assert!(provider_runtime_config_changed(&base, &changed), "{value}");
+            assert!(provider_runtime_config_changed(&changed, &base), "{value}");
+        }
+    }
 
-        changed = base.clone();
-        changed.providers.get_mut("custom").unwrap().credential =
-            Some("custom_api_key".to_string());
-        assert_eq!(provider_runtime_config_changed(&changed, &base), true);
+    #[test]
+    fn route_identity_and_model_transport_invalidate_even_at_constant_size() {
+        let base = catalog(json!({"models": {"model": {}}}));
+        let mut renamed = base.clone();
+        let provider = renamed.providers.remove("custom").unwrap();
+        renamed.providers.insert("other".into(), provider);
+
+        for changed in [
+            renamed,
+            ProviderConfigFile::default(),
+            catalog(json!({})),
+            catalog(json!({"models": {"replacement": {}}})),
+            catalog(json!({"models": {"model": {"base_url": "https://model.example/v1"}}})),
+            catalog(json!({"models": {"model": {"wire_api": "openai_responses"}}})),
+        ] {
+            assert_eq!(
+                (
+                    provider_runtime_config_changed(&base, &changed),
+                    provider_runtime_config_changed(&changed, &base)
+                ),
+                (true, true),
+                "{changed:?}"
+            );
+        }
     }
 }

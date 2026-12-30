@@ -50,12 +50,12 @@ and concrete integration tests wherever effects can escape the model.
 | server | 1147 | Verified turn admission, queue drain and canonical paths. Consolidated goal and shared fixture checks. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
 | protocol | 193 | Check message projections, counter presence and metadata patches. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
 | client | 8 | Verified correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
-| config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
-| cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Check final response privacy. |
+| config | 80 | Verified live adapter invalidation. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
+| cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Retain distinct cases for stale drafts, first text, empty messages and private reasoning. |
 | kernel | 40 | Synchronize idle replies before reusing the stream. Keep subprocess snapshot, credential and lifetime checks. |
 | harness | 30 | Check create, content-only drift and provenance through real writes. Keep corruption, drift and rollback. |
 | tasks | 9 | Check every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
-| provider | 237 | Review chunk splits. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
+| provider | 237 | Checked Unicode streaming partitions and partial tags. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
 | tools | 68 | Review wire and output contracts. Guard file freshness and isolation. |
 | file-search | 17 | Replace timing-only evidence of sibling independence and monotone delivery. |
 | mcp | 11 | Check stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
@@ -158,6 +158,14 @@ and concrete integration tests wherever effects can escape the model.
   tests and fails now. Passed 166 protocol and 7 client library tests, 8
   Native goldens and 17 server contract checks. No wire or lockfile edits
   for these contracts.
+- **Provider boundary.** Check both directions of router changes, including
+  equal-size route replacements. Per-turn metadata and request options keep
+  the router. Preserve both tag dialects and original split and UTF-8 cases.
+  Verify fragment order over all 1,326 ordered pairs of cuts in one 50-scalar
+  mixed stream including empty chunks and a partial final marker. Ignoring
+  header changes and recognizing only the first partial closing tag each
+  survived the respective old tests and failed now. Passed 161 provider and
+  79 config library tests, one ignored.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

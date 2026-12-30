@@ -128,20 +128,50 @@ mod tests {
     use super::{TaggedTextFragment, TaggedTextParser, split_tagged_text};
 
     #[test]
-    fn split_tagged_text_extracts_think_blocks() {
-        let (assistant, reasoning) = split_tagged_text("before<think>plan</think>after");
-
-        assert_eq!(assistant, "beforeafter");
-        assert_eq!(reasoning, vec!["plan"]);
+    fn split_tagged_text_separates_repeated_reasoning_in_both_dialects() {
+        let think = "before<think>plan</think>after";
+        let boxed = "<|begin_of_box|>reasoning<|end_of_box|>final";
+        assert_eq!(
+            split_tagged_text(think),
+            ("beforeafter".to_owned(), vec!["plan".to_owned()])
+        );
+        assert_eq!(
+            split_tagged_text(boxed),
+            ("final".to_owned(), vec!["reasoning".to_owned()])
+        );
+        assert_eq!(
+            split_tagged_text(&format!("{think}{boxed}")),
+            (
+                "beforeafterfinal".to_owned(),
+                vec!["plan".to_owned(), "reasoning".to_owned()]
+            )
+        );
     }
 
     #[test]
-    fn split_tagged_text_extracts_box_blocks() {
-        let (assistant, reasoning) =
-            split_tagged_text("<|begin_of_box|>reasoning<|end_of_box|>final");
+    fn all_three_chunk_splits_preserve_fragment_order_and_flush_an_incomplete_marker() {
+        use TaggedTextFragment::{Reasoning, Text};
 
-        assert_eq!(assistant, "final");
-        assert_eq!(reasoning, vec!["reasoning"]);
+        // Single-character payloads remove any ambiguity about fragment boundaries.
+        let input = "现<think>计</think>在<|begin_of_box|>✨<|end_of_box|><";
+        let expected = vec![
+            Text("现".into()),
+            Reasoning("计".into()),
+            Text("在".into()),
+            Reasoning("✨".into()),
+            Text("<".into()),
+        ];
+        let cuts = input.char_indices().map(|(i, _)| i).chain([input.len()]);
+        for first in cuts.clone() {
+            for second in cuts.clone().filter(|&i| i >= first) {
+                let mut parser = TaggedTextParser::default();
+                let mut fragments = parser.consume(&input[..first]);
+                fragments.extend(parser.consume(&input[first..second]));
+                fragments.extend(parser.consume(&input[second..]));
+                fragments.extend(parser.finish());
+                assert_eq!(fragments, expected, "cuts at bytes {first}, {second}");
+            }
+        }
     }
 
     #[test]
