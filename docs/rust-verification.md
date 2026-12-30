@@ -46,7 +46,7 @@ and concrete integration tests wherever effects can escape the model.
 
 | Area | Source tests | Contract and review outcome |
 |---|---:|---|
-| core | 706 | Pilot on PTY output retention. Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
+| core | 706 | Verified PTY output retention (below). Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
 | server | 1147 | Plan admission model, goal and shared fixture deduplication, canonical path expectations. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
 | protocol | 193 | Plan full request projections and counter-presence checks. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
 | client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
@@ -80,7 +80,21 @@ and concrete integration tests wherever effects can escape the model.
 
 ## Evidence and next steps
 
-- In progress. Repeat with prebuilt fixtures, validate the buffer pilot in Cargo and apply
-  the high-value changes above. Record replacements, fault probes, bounds and
+- **Pilot, core.** Six active tests replace fourteen. Check each prefix of
+  every partition of nine distinct ASCII bytes for head and tail limits
+  0 through 4 (6,400 configurations). Expected bytes are disjoint prefix and
+  suffix slices of the input. The truncation flag means overflow of the
+  head, even at exact combined capacity. Keep separate default, exact fit,
+  large-chunk, split UTF-8, eight-byte wrap and post-drain reuse cases and
+  both ignored benchmarks. The model covers chunk placement, not decoding
+  arbitrary binary streams or PTY scheduling.
+- `cargo test --locked -p devo-core --lib tools::unified_exec::buffer::`
+  passed (6 active, 2 ignored). In isolated copies compiled with `rustc --test`,
+  deleting the second wrapped write or losing cursor resets survived the
+  original tests. Both now fail. Replacing cumulative byte count with the last
+  chunk size fails both suites. This justified bounded enumeration where a
+  simple independent oracle exists, retaining concrete boundary witnesses.
+- In progress. Repeat timing with prebuilt fixtures and apply the remaining
+  high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
   and other operating systems are outside the local default Cargo run.
