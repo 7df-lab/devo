@@ -349,136 +349,126 @@ fn event_matches_request(event: &KernelEvent, request_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Stdio;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use pretty_assertions::assert_eq;
     use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::Command;
     use tokio::sync::Notify;
 
     use super::super::{HostRequestHandler, KernelSession};
 
-    /// Verifies: a Bash completion that arrives after its cell's `done` reaches
-    /// the idle handler, stale cell output is dropped, and a foreign `done`
-    /// does not clear the next cell's capability.
+    /// Late actions may use the idle routes but never the next cell's capability.
     #[tokio::test]
     async fn idle_host_request_wakes_bash_completion_without_stealing_next_cell() {
         let script = r#"
 import json, sys
-print(json.dumps({"event":"ready","protocol":3,"python":"fake"}), flush=True)
-for line in sys.stdin:
-    req = json.loads(line)
-    if req.get("type") == "execute":
-        cell_id = req["id"]
-        if req.get("code") == "first":
-            print(json.dumps({"event":"host_request","id":"h-active","cell_id":cell_id,"data":{"type":"active.test"}}), flush=True)
-            active_reply = json.loads(sys.stdin.readline())
-            assert active_reply["type"] == "host_reply", active_reply
-            print(json.dumps({"event":"stdout","id":cell_id,"text":active_reply["data"]["result"]["scope"]+"\n"}), flush=True)
-            print(json.dumps({"event":"done","id":cell_id,"status":"ok"}), flush=True)
-            print(json.dumps({"event":"stdout","id":cell_id,"text":"stale output after done\n"}), flush=True)
-            print(json.dumps({"event":"done","id":"foreign-id","status":"error"}), flush=True)
-            print(json.dumps({"event":"host_request","id":"h-stale","cell_id":cell_id,"data":{"type":"unsafe.late"}}), flush=True)
-            stale_reply = json.loads(sys.stdin.readline())
-            assert stale_reply["data"]["status"] == "error", stale_reply
-            print(json.dumps({"event":"host_request","id":"h-bash","cell_id":cell_id,"data":{"type":"bash.completed","params":{"pid":77,"exitCode":0}}}), flush=True)
-            bash_reply = json.loads(sys.stdin.readline())
-            assert bash_reply["data"]["result"]["accepted"] is True, bash_reply
-            print(json.dumps({"event":"host_request","id":"h-consumed","cell_id":cell_id,"data":{"type":"bash.consumed","params":{"pid":77}}}), flush=True)
-            consumed_reply = json.loads(sys.stdin.readline())
-            assert consumed_reply["data"]["result"]["accepted"] is True, consumed_reply
-            for action in ["bash.poll", "bash.kill", "bash.forget"]:
-                print(json.dumps({"event":"host_request","id":action,"cell_id":cell_id,"data":{"type":action,"handle_id":"opaque-handle"}}), flush=True)
-                control_reply = json.loads(sys.stdin.readline())
-                assert control_reply["data"]["result"]["accepted"] is True, control_reply
-            print(json.dumps({"event":"host_request","id":"h-start","cell_id":cell_id,"data":{"type":"bash.start","command":"echo denied"}}), flush=True)
-            start_reply = json.loads(sys.stdin.readline())
-            assert start_reply["data"]["status"] == "error", start_reply
-        else:
-            print(json.dumps({"event":"stdout","id":"foreign-id","text":"foreign output\n"}), flush=True)
-            print(json.dumps({"event":"done","id":"foreign-id","status":"error"}), flush=True)
-            print(json.dumps({"event":"stdout","id":cell_id,"text":"next cell intact\n"}), flush=True)
-            print(json.dumps({"event":"done","id":cell_id,"status":"ok"}), flush=True)
-    elif req.get("type") == "shutdown":
-        print(json.dumps({"event":"done","id":req.get("id") or "","status":"ok"}), flush=True)
-        break
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def host(cell_id, request_id, action, **params):
+    send(event="host_request", id=request_id, cell_id=cell_id, data={"type":action, **params})
+    reply = json.loads(sys.stdin.readline())
+    assert reply["type"] == "host_reply" and reply["id"] == request_id, reply
+    return reply["data"]
+
+send(event="ready", protocol=3, python="fake")
+first_request = json.loads(sys.stdin.readline())
+assert first_request["type"] == "execute" and first_request["code"] == "first"
+first = first_request["id"]
+active = host(first, "h-active", "active.test")
+send(event="stdout", id=first, text=active["result"]["scope"]+"\n")
+send(event="done", id=first, status="ok")
+send(event="stdout", id=first, text="stale output after done\n")
+send(event="done", id="foreign-id", status="error")
+assert host(first, "h-stale", "unsafe.late")["status"] == "error"
+assert host(first, "h-bash", "bash.completed", params={"pid":77,"exitCode":0})["result"]["accepted"] is True
+assert host(first, "h-consumed", "bash.consumed", params={"pid":77})["result"]["accepted"] is True
+for action in ["bash.poll", "bash.kill", "bash.forget"]:
+    assert host(first, action, action, handle_id="opaque-handle")["result"]["accepted"] is True
+assert host(first, "h-start", "bash.start", command="echo denied")["status"] == "error"
+print("idle replies received", file=sys.stderr, flush=True)
+
+second_request = json.loads(sys.stdin.readline())
+assert second_request["type"] == "execute" and second_request["code"] == "second"
+second = second_request["id"]
+send(event="stdout", id="foreign-id", text="foreign output\n")
+send(event="done", id="foreign-id", status="error")
+assert host(first, "h-old", "active.test")["status"] == "error"
+assert host(second, "h-current", "active.test")["result"]["scope"] == "active-cell"
+send(event="stdout", id=second, text="next cell intact\n")
+send(event="done", id=second, status="ok")
 "#;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script_path = dir.path().join("idle_host_repl.py");
-        std::fs::write(&script_path, script).expect("write fake repl");
         let mut command = Command::new("python");
-        command
-            .arg(&script_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+        command.args(["-I", "-c", script]);
 
         let active_calls = Arc::new(AtomicUsize::new(0));
         let active_calls_handler = Arc::clone(&active_calls);
         let active_handler: HostRequestHandler = Arc::new(move |_id, _data| {
-            let active_calls = Arc::clone(&active_calls_handler);
-            Box::pin(async move {
-                active_calls.fetch_add(1, Ordering::SeqCst);
-                json!({"status":"ok","result":{"scope":"active-cell"}})
-            })
+            active_calls_handler.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { json!({"status":"ok","result":{"scope":"active-cell"}}) })
         });
-        let session = match KernelSession::spawn_command(command, Some(active_handler)).await {
-            Ok(session) => session,
-            Err(error) => {
-                eprintln!("skip: could not spawn fake repl: {error}");
-                return;
-            }
-        };
-        let idle_calls = Arc::new(AtomicUsize::new(0));
+        let session = KernelSession::spawn_command(command, Some(active_handler))
+            .await
+            .expect("fake kernel");
+        let idle_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let idle_calls_handler = Arc::clone(&idle_calls);
-        let idle_notify = Arc::new(Notify::new());
-        let idle_notify_handler = Arc::clone(&idle_notify);
         let idle_handler: HostRequestHandler = Arc::new(move |_id, data: Value| {
-            let idle_calls = Arc::clone(&idle_calls_handler);
-            let idle_notify = Arc::clone(&idle_notify_handler);
-            Box::pin(async move {
-                if matches!(
-                    data.get("type").and_then(Value::as_str),
-                    Some(
-                        "bash.completed"
-                            | "bash.consumed"
-                            | "bash.poll"
-                            | "bash.kill"
-                            | "bash.forget"
-                    )
-                ) {
-                    idle_calls.fetch_add(1, Ordering::SeqCst);
-                    idle_notify.notify_one();
-                    json!({"status":"ok","result":{"accepted":true}})
-                } else {
-                    json!({"status":"error","error":"idle handler only accepts bash.completed"})
-                }
-            })
+            idle_calls_handler
+                .lock()
+                .unwrap()
+                .push(data["type"].clone());
+            Box::pin(async { json!({"status":"ok","result":{"accepted":true}}) })
         });
         session
             .set_idle_bash_completion_handler(Some(idle_handler))
             .await;
 
-        let first = session.execute("first").await.expect("first cell");
-        assert_eq!(first.stdout, "active-cell\n");
-        tokio::time::timeout(Duration::from_secs(1), idle_notify.notified())
+        let first = tokio::time::timeout(Duration::from_secs(2), session.execute("first"))
             .await
-            .expect("late Bash completion must wake while idle");
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while idle_calls.load(Ordering::SeqCst) < 5 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("late consumed notice must reach the restricted idle handler");
+            .expect("first cell must receive its host reply")
+            .expect("first cell");
+        assert_eq!(first.stdout, "active-cell\n");
+        // The handler runs before the pump writes the reply. Wait for the child
+        // to read the last reply before sharing stdin with another execution.
+        let stderr = session
+            .child
+            .lock()
+            .await
+            .stderr
+            .take()
+            .expect("child stderr");
+        let mut lines = BufReader::new(stderr).lines();
+        let marker = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("idle host replies")
+            .expect("read fake kernel barrier");
+        assert_eq!(marker.as_deref(), Some("idle replies received"));
         assert_eq!(active_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(idle_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *idle_calls.lock().unwrap(),
+            vec![
+                json!("bash.completed"),
+                json!("bash.consumed"),
+                json!("bash.poll"),
+                json!("bash.kill"),
+                json!("bash.forget")
+            ]
+        );
 
-        let second = session.execute("second").await.expect("second cell");
+        let second = tokio::time::timeout(Duration::from_secs(2), session.execute("second"))
+            .await
+            .expect("second cell must retain its capability")
+            .expect("second cell");
         assert_eq!(second.stdout, "next cell intact\n");
         assert_eq!(second.status, "ok");
+        assert_eq!(active_calls.load(Ordering::SeqCst), 2);
     }
+
     /// Verifies: a live host request uses the cell-scoped handler, while a
     /// detached Bash completion after `done` falls back to the idle handler and
     /// leaves the next cell readable.

@@ -122,19 +122,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_state_to_completed() {
-        let mgr = TaskManager::new();
-        mgr.register(make_task_info("t1", "build")).await;
-        mgr.update_state("t1", TaskState::Running).await;
+    async fn first_terminal_report_freezes_the_task_and_finish_time() {
+        use TaskState::{Cancelled, Completed, Failed, Pending, Running};
 
-        let task = mgr.get("t1").await.unwrap();
-        assert_eq!(task.state, TaskState::Running);
-        assert!(task.finished_at.is_none());
+        for start in [Pending, Running] {
+            for terminal in [Completed, Failed, Cancelled] {
+                let mgr = TaskManager::new();
+                let mut expected = make_task_info("t1", "long_task");
+                mgr.register(expected.clone()).await;
+                if start == Running {
+                    mgr.update_state("t1", Running).await;
+                    expected.state = Running;
+                    assert_eq!(mgr.get("t1").await, Some(expected.clone()));
+                }
 
-        mgr.update_state("t1", TaskState::Completed).await;
-        let task = mgr.get("t1").await.unwrap();
-        assert_eq!(task.state, TaskState::Completed);
-        assert!(task.finished_at.is_some());
+                if terminal == Cancelled {
+                    mgr.cancel("t1").await;
+                } else {
+                    mgr.update_state("t1", terminal).await;
+                }
+                expected.state = terminal;
+                let finished = mgr.get("t1").await.unwrap();
+                expected.finished_at = Some(finished.finished_at.expect("terminal timestamp"));
+                assert_eq!(finished, expected);
+
+                // Includes the original running -> cancel -> late completion race.
+                for late in [Completed, Failed, Pending, Running, Cancelled] {
+                    mgr.update_state("t1", late).await;
+                    assert_eq!(
+                        mgr.get("t1").await.as_ref(),
+                        Some(&expected),
+                        "{start:?} -> {terminal:?} -> {late:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -178,36 +200,18 @@ mod tests {
     #[tokio::test]
     async fn list_all_tasks() {
         let mgr = TaskManager::new();
-        mgr.register(make_task_info("t1", "a")).await;
-        mgr.register(make_task_info("t2", "b")).await;
-        mgr.register(make_task_info("t3", "c")).await;
+        let expected = vec![
+            make_task_info("t1", "a"),
+            make_task_info("t2", "b"),
+            make_task_info("t3", "c"),
+        ];
+        for task in &expected {
+            mgr.register(task.clone()).await;
+        }
 
-        let tasks = mgr.list().await;
-        assert_eq!(tasks.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn cancel_sets_state_and_finished_at() {
-        let mgr = TaskManager::new();
-        mgr.register(make_task_info("t1", "long_task")).await;
-        mgr.cancel("t1").await;
-
-        let task = mgr.get("t1").await.unwrap();
-        assert_eq!(task.state, TaskState::Cancelled);
-        assert!(task.finished_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn terminal_state_is_not_overwritten_by_late_updates() {
-        let mgr = TaskManager::new();
-        mgr.register(make_task_info("t1", "long_task")).await;
-        mgr.update_state("t1", TaskState::Running).await;
-        mgr.cancel("t1").await;
-
-        let cancelled = mgr.get("t1").await.unwrap();
-        mgr.update_state("t1", TaskState::Completed).await;
-
-        assert_eq!(mgr.get("t1").await.unwrap(), cancelled);
+        let mut tasks = mgr.list().await;
+        tasks.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(tasks, expected);
     }
 
     #[tokio::test]

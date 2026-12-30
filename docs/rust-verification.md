@@ -52,9 +52,9 @@ and concrete integration tests wherever effects can escape the model.
 | client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
 | config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
 | cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Check final response privacy. |
-| kernel | 40 | Plan event-pump synchronization. Keep subprocess snapshot, credential and lifetime checks. |
+| kernel | 40 | Synchronize idle replies before reusing the stream. Keep subprocess snapshot, credential and lifetime checks. |
 | harness | 30 | Review overlap in create transactions and trust metadata. Keep corruption, drift and rollback. |
-| tasks | 9 | Review late terminal updates. Standalone manager has no workspace callers. Keep lossless notification drain. |
+| tasks | 9 | Check every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
 | provider | 237 | Review chunk splits. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
 | tools | 68 | Review wire and output contracts. Guard file freshness and isolation. |
 | file-search | 17 | Replace timing-only evidence of sibling independence and monotone delivery. |
@@ -135,6 +135,14 @@ and concrete integration tests wherever effects can escape the model.
   first delta, checking the created goal, full pause response, persisted
   status, interrupted turn ID, flushed text and request count. Passed all
   3 fixture, 15 goal, 27 resume and 2 mid-turn settings checks.
+- **Late events.** Passed 39 kernel and 7 task library tests. The Python
+  fixture now acknowledges reading the last idle reply, checks the ordered
+  five idle actions and exact request IDs, then sends a stale request during
+  the next execution. It requires Python on PATH and fails if spawning fails.
+  Three task examples become a finite property over two starting states,
+  all three terminal reports and five late updates. The entire record,
+  including finish time, must stay frozen. Guarding only cancelled tasks
+  survived the nine original task tests and now fails.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
