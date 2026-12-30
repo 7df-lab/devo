@@ -1,21 +1,59 @@
 # Rust verification review
 
+## Result
+
+All 31 packages were reviewed. Twenty received changes and eleven retained
+their existing checks. Both source trees matched the committed files byte
+for byte, excluding this report. Concurrent local edits are outside these runs.
+
+| arm64 macOS | `313eb3f9` | `53486989` |
+|---|---:|---:|
+| Rust source test attributes | 3,313 | 3,280 |
+| Active tests in libraries and binaries | 2,519 | 2,484 |
+| Active integration tests | 540 | 531 |
+| Active doctests | 1 | 1 |
+| Passed / failed / ignored | 3,058 / 2 / 40 | 3,016 / 0 / 40 |
+| Wall time after build preparation | 279.93 s | 231.51 s |
+| Tracked Rust lines | 359,556 | 359,688 |
+
+Both runs covered 140 regular targets and 20 doctest targets. The same
+40 cases were ignored. Active executions fell from 3,060 to 3,016. Of the 44 fewer
+executions, 11 were repeats from shared fixture modules.
+
+Two ACP suites with nested Cargo builds accounted for 36.60 s of the
+48.42 s wall-time difference. One run per revision on a shared machine
+cannot establish a repeatable speedup. The timing wrapper hit a zsh
+variable error after Cargo completed. A direct repeat exited successfully
+with identical results in 486.60 s including a 4 min rebuild. Summed target
+times were 272.22 s before and 224.43 s and 239.89 s after.
+
+The executable model and boundary checks contributed to a net increase
+of 132 Rust lines. Consolidation removed duplicate fixture runs, polling
+loops, global environment writes and repeated setup. The changes use the
+existing frameworks, CI and package versions.
+
+The revised checks caught 14 faults the previous cases missed. Each fault
+was injected separately in a disposable copy with Cargo-built dependencies.
+The probes below identify the edits and bounds. This targeted sample
+cannot estimate a workspace mutation score.
+The UTF-8 validator panic was a real defect fixed separately in `e5d9692f`.
+
 ## Baseline and method
 
-Starting point `313eb3f9` on `improve-testing-work`, clean, shallow checkout.
-Cargo metadata accounts for every tracked Rust source (31 packages, 966 files).
-The inventory below uses crate directory names and counts source attributes with
-`git grep -Eh '^[[:space:]]*#\[(tokio::)?test(\(.*\))?\]' 313eb3f9 -- '*.rs' | wc -l`.
-These 3,313 attributes include gated code and can run multiple times through
-shared support modules. Use libtest results for actual executions.
+Started on `improve-testing-work` in a clean, shallow checkout.
+At baseline Cargo metadata covered every tracked Rust file (966 across 31 packages).
+Crate directories identify packages. Count test attributes at each revision with
+`git grep -Eh '^[[:space:]]*#\[(tokio::)?test(\(.*\))?\]' 313eb3f9 -- '*.rs' ':!target/**' | wc -l`.
+Counts in the inventory show before → after, or a single unchanged count.
+Attributes include gated code. Support imports can run a test multiple times.
 
 On arm64 macOS, Rust/Cargo 1.94.1, Python 3.13.5 and dill 0.4.1 on PATH,
-use an isolated target directory and the same settings before and after.
-Measure a warm workspace run separately from initial compilation and nested
-fixture builds. Compare the harness totals as well as wall time. Neither is
-a benchmark on an idle host.
+set the environment once. Run the Cargo commands from separate source
+archives of each revision with the same absolute target directory. Cargo
+can still rebuild the fixtures during integration tests.
 
 ```sh
+export CARGO_TARGET_DIR="$(mktemp -d)/build"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 cargo test --workspace --locked --no-run -j 6
 cargo build --locked --profile dev -p devo-cli --bin devo
@@ -27,46 +65,47 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 ```
 
-Baseline gates passed for formatting, check, strict Clippy and docs. The first
+Formatting, check, strict Clippy and docs passed on both revisions. The first
 workspace run (no separate fixture warm-up) had **3,058 passed, 2 failed,
 40 ignored**. Count the final libtest summary per Cargo target including
 doctests, excluding a nested child invocation with filtered tests. Its 487.53 s
 wall time includes nested builds and Cargo lock waits during baseline gates.
 The two failures in the server library compared canonical paths to aliases.
 Both reproduced in isolation under the default macOS temporary directory and
-passed with its physical path, using the same unmodified binary.
+passed using its physical path and the same unmodified binary. A discarded
+live-checkout timing attempt overlapped edits and compiled the new stress
+test before its dev-dependencies were in place, so compilation failed.
 
 ## Inventory
 
-Each row records the failure risk, existing evidence and disposition. Prioritize
-observable state transitions, persistence, policy and routing over example count.
-Keep independent protocol goldens, real process boundaries and historical inputs.
-Use bounded checks for small state spaces, generated properties for larger ones
-and concrete integration tests wherever effects can escape the model.
+The highest priorities were state transitions, persistence, policy and
+routing. Unit tests check local decisions. Integration tests exercise wire
+formats, durable state and processes. Property tests use independent
+expectations. Bounded model checking covers small, explicit state spaces.
 
 | Area | Source tests | Contract and review outcome |
 |---|---:|---|
-| core | 706 | Verified PTY output retention (below). Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
-| server | 1147 | Verified turn admission, queue drain and canonical paths. Consolidated goal and shared fixture checks. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
-| protocol | 193 | Check message projections, counter presence and metadata patches. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
+| core | 706 → 698 | Verified PTY output retention. Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
+| server | 1147 | Verified turn admission, queue drain and canonical paths. Consolidated goal and shared fixture checks. Keep SQLite inbox and recovery property tests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
+| protocol | 193 → 186 | Checked message projections, counter presence and metadata patches. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
 | client | 8 | Verified correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
 | config | 80 | Verified live adapter invalidation. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
 | cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Retain distinct cases for stale drafts, first text, empty messages and private reasoning. |
-| kernel | 40 | Synchronize idle replies before reusing the stream. Keep subprocess snapshot, credential and lifetime checks. |
-| harness | 30 | Check create, content-only drift and provenance through real writes. Keep corruption, drift and rollback. |
-| tasks | 9 | Check every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
+| kernel | 40 | Synchronized idle replies before reusing the stream. Keep subprocess snapshot, credential and lifetime checks. |
+| harness | 30 | Checked creation, content-only drift and provenance through real writes. Kept separate corruption and rollback cases. |
+| tasks | 9 → 7 | Checked every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
 | provider | 237 | Checked Unicode streaming partitions and partial tags. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
-| tools | 68 | Verify event JSON, model-visible bytes, output metadata and per-path freshness. |
-| file-search | 17 | Observe query-specific updates, monotone counts and sibling work after drop. |
-| mcp | 11 | Verified stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
-| web-mcp | 9 | Exercise the actual query builder and URL limits. Keep supplier response mappings. |
-| rmcp-client | 44 | Removed an empty support target and verified credential modes in isolated files. Keep 404-only retry, cancellation, locale and child ownership. |
+| tools | 68 → 55 | Verified event JSON, model-visible bytes, output metadata and per-path freshness. |
+| file-search | 17 → 16 | Observed query-specific updates, monotone counts and sibling work after drop. |
+| mcp | 11 → 12 | Checked stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
+| web-mcp | 9 → 8 | Exercised the actual query builder and URL limits. Keep supplier response mappings. |
+| rmcp-client | 44 → 43 | Removed an empty support target and verified credential modes in isolated files. Keep 404-only retry, cancellation, locale and child ownership. |
 | skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
-| stress-tools | 0 | Fixed UTF-8 diagnostic truncation. Full invalid JSONL input checks parser error, line and preview. |
-| network-proxy | 9 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
+| stress-tools | 0 → 1 | Fixed UTF-8 diagnostic truncation. Full invalid JSONL input checks parser error, line and preview. |
+| network-proxy | 9 → 7 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
 | sandbox-network-proxy | 4 | Checked complete GET headers, filtered Proxy-Connection and binary CONNECT traffic before and after establishment, with deadlines. |
-| safety | 37 | Verified precedence and ties. Preserved compound shell, symlink and path cases. |
-| execpolicy | 33 | Verified order and fallback. Retained exact match provenance, host resolution and parsing. |
+| safety | 37 → 38 | Verified precedence and ties. Preserved compound shell, symlink and path cases. |
+| execpolicy | 33 → 34 | Verified order and fallback. Retained exact match provenance, host resolution and parsing. |
 | sandbox | 144 | Retain glob vs regex cross-checks, deny limits, origin precedence and OS controls. Namespace skip conditions differ. |
 | linux-sandbox | 0 | Helper argument construction covered by sandbox. Native execution and namespace behavior need Linux. |
 | windows-sandbox | 150 | Keep ACL, provisioning, transport, cancellation and explicit home grants (`3f84c264`). Needs Windows. |
@@ -76,129 +115,102 @@ and concrete integration tests wherever effects can escape the model.
 | utils/git | 24 | Retain real repository preflight, conflict, revert, snapshot and ignored asset scenarios. |
 | utils/paths | 39 | Keep native drive, root, URI, runtime and home cases including FromStr (`f43f5fcd`). |
 | utils/process | 18 | Keep real PTY/pipe output, inherited descriptors and termination. Driver behavior is platform-dependent. |
-| utils/shell-command | 109 | Generated 3 valid and 15 malformed operator cases, including all three old gaps. Retained shell-specific safety and quoting cases. |
+| utils/shell-command | 109 → 107 | Generated 3 valid and 15 malformed operator cases, including all three old gaps. Retained shell-specific safety and quoting cases. |
 
-## Evidence and next steps
+## Replacement evidence and verification bounds
 
-- **Pilot, core.** Six active tests replace fourteen. Check each prefix of
-  every partition of nine distinct ASCII bytes for head and tail limits
-  0 through 4 (6,400 configurations). Expected bytes are disjoint prefix and
-  suffix slices of the input. The truncation flag means overflow of the
-  head, even at exact combined capacity. Keep separate default, exact fit,
-  large-chunk, split UTF-8, eight-byte wrap and post-drain reuse cases and
-  both ignored benchmarks. The model covers chunk placement, not decoding
-  arbitrary binary streams or PTY scheduling.
-- `cargo test --locked -p devo-core --lib tools::unified_exec::buffer::`
-  passed (6 active, 2 ignored). In isolated copies compiled with `rustc --test`,
-  deleting the second wrapped write or losing cursor resets survived the
-  original tests. Both now fail. Replacing cumulative byte count with the last
-  chunk size fails both suites. This justified bounded enumeration where a
-  simple independent oracle exists, retaining concrete boundary witnesses.
-- **Proxy routing.** Both library suites passed (7 + 4). Removing HTTPS
-  fallback survived all nine original network-proxy tests and failed the new
-  CONNECT probe. Three whole-environment checks replace six partial examples.
-  Loopback exercises routing and framing up to the TLS handshake.
-- **Policy.** All 125 triples of five representative safety decisions
-  (including two denial reasons) agree under both groupings. All nine
-  explicit/heuristic pairs in both command orders check the complete decision
-  and match provenance. These finite checks cover combination, not OS
-  enforcement. Reversing the reason tie or selecting the last match survived
-  the corresponding old library tests and now fails. Passed 76 library tests
-  across safety, execpolicy and shell-command plus 50 policy integrations.
-- **Separate validator defect.** A blank line then 239 ASCII bytes and
-  `€` triggered a panic at preview byte 240 (exit 101). The new test failed
-  before repair and passed after, including exact fit, ASCII overflow and
-  three- and four-byte scalars. The same validation entry point now rejects
-  the input normally (exit 1), reports line 2 and preserves the parser cause.
-  Added only existing test dependencies, no package version changes.
-- **Server paths.** Both failing tests now pass with the default temporary
-  directory. Resolve the expected store before swapping the directory.
-  Keep exact equality, rejection of writable parents and checks that the
-  replacement cannot redirect a checkpoint or lock. No product changes.
-- **Server turn model.** Exhaust all 1,024 length-five traces (5,120 steps)
-  of two claims, defer and release from idle on one session. Compare each
-  result and the real registry owner to the first claim since release and
-  the existence of any later activation. Each operation takes one lock.
-  This checks serialized outcomes, excluding fairness, actor timing,
-  multi-session interference and unbounded traces. Toggling the deferred flag
-  survived all three old tests and fails this check. All four pass unmodified.
-- **Queue delivery.** Two deadline failures under compiler load passed three
-  isolated runs apiece on both revisions. Require an empty queue and the
-  exact completed regular turns (including both follow-ups), retaining
-  turn identity and latency assertions for control calls. Allow the existing
-  30 s startup budget for execution. Both scenarios and all three queued
-  interrupt integrations passed.
-- **Server integration.** Three fixture tests had run 5, 5 and 4 times
-  through support imports. Run them once in a dedicated integration target,
-  still covering 12 profile layouts, six invalid cases, exact build arguments
-  and real executable paths. Merge two budget-80 pause scenarios after the
-  first delta, checking the created goal, full pause response, persisted
-  status, interrupted turn ID, flushed text and request count. Passed all
-  3 fixture, 15 goal, 27 resume and 2 mid-turn settings checks.
-- **Late events.** Passed 39 kernel and 7 task library tests. The Python
-  fixture now acknowledges reading the last idle reply, checks the ordered
-  five idle actions and exact request IDs, then sends a stale request during
-  the next execution. It requires Python on PATH and fails if spawning fails.
-  Three task examples become a finite property over two starting states,
-  all three terminal reports and five late updates. The entire record,
-  including finish time, must stay frozen. Guarding only cancelled tasks
-  survived the nine original task tests and now fails.
-- **Harness.** Moved the m1 update and m2 creation into the transaction
-  suite, sharing setup. Change only content with identical version and
-  timestamps, require drift on the correct entry and an unchanged file on
-  reload. Create "hello", rewrite it without provenance and verify that trust
-  and source survive in the saved entry and undo record. All 21 library
-  and 9 transaction tests passed.
-- **Protocol and client.** Replace the toy patch type with omission, null
-  and replacement on the real metadata request and unchanged golden. Check
-  explicit false, off and inherit, every text role, legacy usage and all 64
-  subsets of zero-valued counters including derived totals. Verify the typed
-  reply and exact JSON, cancellation alongside a live request and single use.
-  Reading a pending approval without consuming it passed both old approval
-  tests and fails now. Passed 166 protocol and 7 client library tests, 8
-  Native goldens and 17 server contract checks. No wire or lockfile edits
-  for these contracts.
-- **Provider boundary.** Check both directions of router changes, including
-  equal-size route replacements. Per-turn metadata and request options keep
-  the router. Preserve both tag dialects and original split and UTF-8 cases.
-  Verify fragment order over all 1,326 ordered pairs of cuts in one 50-scalar
-  mixed stream including empty chunks and a partial final marker. Ignoring
-  header changes and recognizing only the first partial closing tag each
-  survived the respective old tests and failed now. Passed 161 provider and
-  79 config library tests, one ignored.
-- **Tools.** 24 tests in three modules become 11 focused checks. Pin full
-  event values in both directions, transparent IDs, success and error data,
-  full and model-visible output including empty and multibyte content,
-  and isolation across read, write and invalidate. Removing the comparison
-  of known modification times passed all five old ledger checks, then failed
-  with identical text and a changed time. Library passed 54, one ignored.
-- **File search.** Extracted private matcher startup so the streaming test
-  can withhold walk completion until it receives an actual match. All 16
-  old tests passed on the refactor. A 50 ms query delay failed the old
-  streaming test 5/5 and the new one 0/10. Suppressing early publication
-  still fails the new check. All 15 revised tests passed ten successive
-  runs. Real walks still exercise both no-match extensions and new work
-  after dropping a sibling. The latter uses two files instead of 4,200.
-- **MCP replacement.** Block the old tool response until the replacement
-  has published, then verify the new and sibling tools, status and connection
-  identities. Omitting slot invalidation passed all 11 old tests and now fails.
-  All 12 manager tests and 6 HTTP loopbacks passed. Moving the unchanged
-  HTTP support file into its own module removes a zero-test executable.
-- **Web MCP.** All nine original checks passed with the private query
-  payload extraction. Counting bytes instead of characters also passed
-  them, but fails the new Unicode check. Eight tests pass on the candidate
-  including blank and 128/129-character searches, 8,192/8,193-byte URLs,
-  the old oversized URL, credential rejection and full read-only schemas.
-  No supplier network requests are needed.
-- **Credential storage.** Inject the private fallback path resolver so tests
-  never set or clear process-wide DEVO_HOME. Keep resolution lazy and repeat
-  it before writes as before. All ten existing OAuth cases passed with the
-  new path argument. A separate probe for an unavailable home verified
-  keyring success, a missing entry and disappearance between read and write.
-  The former file-mode test selected Auto. Test all three modes for cleanup,
-  idempotence and keyring errors. Propagating the error in File mode passed
-  the previous cases and now fails. Nine revised tests pass with mock stores.
-- In progress. Repeat timing with prebuilt fixtures and apply the remaining
-  high-value changes. Record replacements, fault probes, bounds and
-  the final workspace comparison here. Manual benchmarks, live-service tests
-  and other operating systems are outside the local default Cargo run.
+- **Core pilot.** Six checks and two ignored benchmarks replace fourteen
+  checks and the same benchmarks. For head and tail limits 0–4, check every
+  prefix of every partition of nine distinct bytes (6,400 configurations)
+  against disjoint input prefix and suffix slices. Truncation means head
+  overflow. Keep defaults, exact fit, large chunks, split UTF-8, wrap and
+  drain reuse. Skipping a wrapped write or a cursor reset now fails.
+  Counting only the last chunk failed both suites. This pilot justified
+  finite enumeration where an independent oracle exists. It covers
+  retention only, excluding PTY scheduling and general binary decoding.
+- **Turn model.** Check all 1,024 five-step histories of claim A, claim B,
+  defer and release from one idle session. Compare all 5,120 returns and
+  real registry owners with the first claim since release and existence of
+  a later activation. Toggling the flag instead of coalescing requests now
+  fails. One lock per operation justifies checking serialized results.
+  The model excludes fairness, actor timing, other sessions and longer traces.
+- **Server delivery.** Two queue waits expired under compiler load but
+  passed three isolated runs on each revision. Require an empty FIFO and
+  the exact completed regular turns within the existing 30 s startup
+  allowance. Preserve control RPC deadlines and turn IDs. Both scenarios
+  and all three queued-interrupt integrations passed. Canonicalize expected
+  locations before the directory swap, preserving exact path comparisons,
+  writable-parent rejection and checks for redirected checkpoints and locks.
+- **Server fixtures.** Three tests ran 5, 5 and 4 times. One target retains
+  all 12 profile layouts, six invalid layouts, argument lists and actual
+  executable paths. One budget-80 pause scenario checks created ID, full
+  response, persisted status, interrupted turn, flushed text and request
+  count. All 3 fixture, 15 goal, 27 resume and 2 mid-turn checks passed.
+- **Kernel and tasks.** The Python child now confirms reading all five idle
+  replies before the next execution and sends a stale request during it.
+  Missing Python fails the fixture. For two initial states and all three
+  terminal reports, five late updates must preserve the full task and finish
+  time. Protecting only cancelled tasks now fails. Passed 39 + 7 checks.
+- **Harness.** The m1 drift case changes only content at the same version
+  and time and checks the unchanged saved state after rejection. Create m2
+  with "hello", rewrite without provenance and verify the saved entry and
+  undo record keep trust and source. All 30 harness checks passed.
+- **Protocol and client.** Replace the toy patch with omitted, null and set
+  titles on real metadata requests and the existing golden. Check false,
+  off, inherit, all text roles, legacy usage and all 64 counter-presence
+  masks with explicit zeros and derived totals. Check exact approval JSON,
+  typed results and cancellation alongside a live request. Leaving a reply
+  reusable now fails. Passed 173 library, 8 Native golden and 17 server
+  contract checks. The wire lock and fixtures are unchanged.
+- **Config and provider.** Test router changes in both directions including
+  equal-size replacements and harmless overlays. Keep both tag dialects,
+  split tags and UTF-8. Check 1,326 three-chunk splits of a 50-scalar stream
+  including empty chunks and an incomplete final marker. Ignoring changed
+  headers or limiting partial matches to one dialect now fails. Passed 240
+  library tests with one ignored.
+- **Tools.** Eleven checks replace 24 across three modules. Compare complete
+  events and IDs both ways, success and error metadata, full and model
+  views including empty and multibyte text, and per-path invalidation.
+  Ignoring different known modification times now fails on identical text.
+  Library passed 54 with one ignored.
+- **File search.** All 16 old tests passed on the private matcher extraction.
+  Withhold walk completion until a match arrives. A 50 ms query delay failed
+  the old check 5/5 and the new one 0/10. Suppressing early publication still
+  fails. All 15 checks passed ten runs. Real walks cover both no-match
+  extensions and fresh sibling work after drop using two files instead of 4,200.
+- **Policy and proxies.** Check 125 decision triples under both groupings
+  and nine explicit/heuristic pairs in both command orders. Reversing denial
+  ties, selecting the last match or dropping HTTPS fallback now fails.
+  Passed 76 policy and shell library checks, 50 integrations and 11 proxy
+  checks. Loopback exercises routing and framing up to the TLS handshake.
+- **MCP.** Hold a stale response until replacement, then check status, tools
+  and both connection identities. Omitting invalidation now fails. All 12
+  manager tests and 6 HTTP loopbacks passed. Moving unchanged support code
+  removed one empty executable.
+- **Web MCP.** All nine previous cases passed after extracting private
+  payload construction. Counting bytes for search now fails. Eight revised
+  cases passed including blank and 128/129-character queries, 8,192/8,193-byte
+  URLs, credential rejection and full read-only tool schemas.
+- **OAuth.** Inject a lazy path resolver in place of process-wide `DEVO_HOME`
+  edits. All ten prior cases passed with this argument. A separate probe
+  checked an inaccessible home, including disappearance between read and
+  write. The old file-mode case used `Auto`. Nine revised checks cover all three
+  modes with mocks, including repeat deletion. Propagating keyring errors
+  in `File` mode now fails.
+- **Validator.** A blank line then 239 ASCII bytes and `€` panicked at preview
+  byte 240 (exit 101). The new test failed before repair and passed after,
+  including exact fit, ASCII overflow and three- and four-byte scalars. The
+  CLI now rejects this input with line 2 and parser cause (exit 1). Both CLI
+  versions validated both generated corpora of two files and 15 lines each.
+
+## Residual risks
+
+- The normally ignored Python/MCP integration passed separately with a
+  real interpreter and synthetic service. Manual performance probes, live
+  endpoints, personal credential stores and platform-gated Windows and
+  Linux behavior remain unverified here.
+- These finite models leave scheduler interleavings, longer traces and
+  behavior beyond their input domains to process tests and future cases.
+  Queue completion still has a deadline and can be affected by machine load.
+- The checkout is shallow. The inventory uses available history, pinned
+  protocol fixtures and current tests. No broader historical claim is implied.
