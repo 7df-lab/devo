@@ -57,7 +57,7 @@ and concrete integration tests wherever effects can escape the model.
 | tasks | 9 | Check every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
 | provider | 237 | Checked Unicode streaming partitions and partial tags. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
 | tools | 68 | Verify event JSON, model-visible bytes, output metadata and per-path freshness. |
-| file-search | 17 | Replace timing-only evidence of sibling independence and monotone delivery. |
+| file-search | 17 | Observe query-specific updates, monotone counts and sibling work after drop. |
 | mcp | 11 | Check stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
 | web-mcp | 9 | Exercise real query validation at Unicode limits. Keep supplier response mappings. |
 | rmcp-client | 44 | Review file and automatic credential modes and empty support target. Keep 404-only retry, cancellation, locale and child ownership. |
@@ -172,6 +172,13 @@ and concrete integration tests wherever effects can escape the model.
   and isolation across read, write and invalidate. Removing the comparison
   of known modification times passed all five old ledger checks, then failed
   with identical text and a changed time. Library passed 54, one ignored.
+- **File search.** Extracted private matcher startup so the streaming test
+  can withhold walk completion until it receives an actual match. All 16
+  old tests passed on the refactor. A 50 ms query delay failed the old
+  streaming test 5/5 and the new one 0/10. Suppressing early publication
+  still fails the new check. All 15 revised tests passed ten successive
+  runs. Real walks still exercise both no-match extensions and new work
+  after dropping a sibling. The latter uses two files instead of 4,200.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

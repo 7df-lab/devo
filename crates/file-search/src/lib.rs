@@ -162,18 +162,29 @@ pub fn create_session(
     reporter: Arc<dyn SessionReporter>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<FileSearchSession> {
+    let Some(primary_search_directory) = search_directories.first() else {
+        anyhow::bail!("at least one search directory is required");
+    };
+    let override_matcher = build_override_matcher(primary_search_directory, &options.exclude)?;
+    let (session, injector) = start_matcher(search_directories, options, reporter, cancel_flag);
+    let walker_inner = session.inner.clone();
+    thread::spawn(move || walker_worker(walker_inner, override_matcher, injector));
+    Ok(session)
+}
+
+fn start_matcher(
+    search_directories: Vec<PathBuf>,
+    options: FileSearchOptions,
+    reporter: Arc<dyn SessionReporter>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> (FileSearchSession, Injector<Arc<str>>) {
     let FileSearchOptions {
         limit,
-        exclude,
+        exclude: _,
         threads,
         compute_indices,
         respect_gitignore,
     } = options;
-
-    let Some(primary_search_directory) = search_directories.first() else {
-        anyhow::bail!("at least one search directory is required");
-    };
-    let override_matcher = build_override_matcher(primary_search_directory, &exclude)?;
     let (work_tx, work_rx) = unbounded();
 
     let notify_tx = work_tx.clone();
@@ -205,10 +216,7 @@ pub fn create_session(
     let matcher_inner = inner.clone();
     thread::spawn(move || matcher_worker(matcher_inner, work_rx, nucleo));
 
-    let walker_inner = inner.clone();
-    thread::spawn(move || walker_worker(walker_inner, override_matcher, injector));
-
-    Ok(FileSearchSession { inner })
+    (FileSearchSession { inner }, injector)
 }
 
 pub trait Reporter {
@@ -656,8 +664,6 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::sync::Arc;
-    use std::sync::Condvar;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::thread;
     use std::time::Duration;
@@ -729,89 +735,41 @@ mod tests {
         assert_eq!(command.get_current_dir(), Some(search_directory));
     }
 
-    #[derive(Default)]
     struct RecordingReporter {
-        updates: Mutex<Vec<FileSearchSnapshot>>,
-        complete_times: Mutex<Vec<Instant>>,
-        complete_cv: Condvar,
-        update_cv: Condvar,
+        events: Sender<Option<FileSearchSnapshot>>,
+        received: Receiver<Option<FileSearchSnapshot>>,
     }
 
     impl RecordingReporter {
-        fn wait_until<T, F>(
-            &self,
-            mutex: &Mutex<T>,
-            cv: &Condvar,
-            timeout: Duration,
-            mut predicate: F,
-        ) -> bool
-        where
-            F: FnMut(&T) -> bool,
-        {
-            let deadline = Instant::now() + timeout;
-            let mut state = mutex.lock().unwrap();
+        fn new() -> Arc<Self> {
+            let (events, received) = unbounded();
+            Arc::new(Self { events, received })
+        }
+
+        // Completion alone can signal cancellation or belong to an earlier query.
+        fn completed_query(&self, query: &str) -> Vec<FileSearchSnapshot> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut updates = Vec::new();
             loop {
-                if predicate(&state) {
-                    return true;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return false;
-                }
-                let (next_state, wait_result) = cv.wait_timeout(state, remaining).unwrap();
-                state = next_state;
-                if wait_result.timed_out() {
-                    return predicate(&state);
+                match self.received.recv_deadline(deadline) {
+                    Ok(Some(snapshot)) => updates.push(snapshot),
+                    Ok(None) if updates.last().is_some_and(|last| last.query == query) => {
+                        return updates;
+                    }
+                    Ok(None) => {}
+                    Err(error) => panic!("waiting for {query:?}: {error}, updates: {updates:?}"),
                 }
             }
-        }
-
-        fn wait_for_complete(&self, timeout: Duration) -> bool {
-            self.wait_until(
-                &self.complete_times,
-                &self.complete_cv,
-                timeout,
-                |completes| !completes.is_empty(),
-            )
-        }
-        fn clear(&self) {
-            self.updates.lock().unwrap().clear();
-            self.complete_times.lock().unwrap().clear();
-        }
-
-        fn updates(&self) -> Vec<FileSearchSnapshot> {
-            self.updates.lock().unwrap().clone()
-        }
-
-        fn wait_for_updates_at_least(&self, min_len: usize, timeout: Duration) -> bool {
-            self.wait_until(&self.updates, &self.update_cv, timeout, |updates| {
-                updates.len() >= min_len
-            })
-        }
-
-        fn snapshot(&self) -> FileSearchSnapshot {
-            self.updates
-                .lock()
-                .unwrap()
-                .last()
-                .cloned()
-                .unwrap_or_default()
         }
     }
 
     impl SessionReporter for RecordingReporter {
         fn on_update(&self, snapshot: &FileSearchSnapshot) {
-            let mut updates = self.updates.lock().unwrap();
-            updates.push(snapshot.clone());
-            self.update_cv.notify_all();
+            self.events.send(Some(snapshot.clone())).unwrap();
         }
 
         fn on_complete(&self) {
-            {
-                let mut complete_times = self.complete_times.lock().unwrap();
-                complete_times.push(Instant::now());
-            }
-            self.complete_cv.notify_all();
+            self.events.send(None).unwrap();
         }
     }
 
@@ -827,7 +785,7 @@ mod tests {
     #[test]
     fn session_scanned_file_count_is_monotonic_across_queries() {
         let dir = create_temp_tree(/*file_count*/ 200);
-        let reporter = Arc::new(RecordingReporter::default());
+        let reporter = RecordingReporter::new();
         let session = create_session(
             vec![dir.path().to_path_buf()],
             FileSearchOptions::default(),
@@ -837,36 +795,53 @@ mod tests {
         .expect("session");
 
         session.update_query("file-00");
-        thread::sleep(Duration::from_millis(20));
-        let first_snapshot = reporter.snapshot();
-        session.update_query("file-01");
-        thread::sleep(Duration::from_millis(20));
-        let second_snapshot = reporter.snapshot();
-        let _ = reporter.wait_for_complete(Duration::from_secs(5));
-        let completed_snapshot = reporter.snapshot();
+        let mut updates = reporter.completed_query("file-00");
+        assert!(!updates.last().unwrap().matches.is_empty());
 
-        assert!(second_snapshot.scanned_file_count >= first_snapshot.scanned_file_count);
-        assert!(completed_snapshot.scanned_file_count >= second_snapshot.scanned_file_count);
+        session.update_query("file-01");
+        updates.extend(reporter.completed_query("file-01"));
+        let last = updates.last().unwrap();
+        assert!(!last.matches.is_empty());
+        assert!(last.scanned_file_count >= 200);
+        assert!(updates.is_sorted_by_key(|update| update.scanned_file_count));
     }
 
     #[test]
     fn session_streams_updates_before_walk_complete() {
-        let dir = create_temp_tree(/*file_count*/ 600);
-        let reporter = Arc::new(RecordingReporter::default());
-        let session = create_session(
+        // Control the walker's final signal so even a fast, one-file walk
+        // must publish a real match before the session can become idle.
+        let dir = create_temp_tree(/*file_count*/ 1);
+        let reporter = RecordingReporter::new();
+        let (session, injector) = start_matcher(
             vec![dir.path().to_path_buf()],
             FileSearchOptions::default(),
             reporter.clone(),
             /*cancel_flag*/ None,
-        )
-        .expect("session");
-
+        );
         session.update_query("file-0");
-        let completed = reporter.wait_for_complete(Duration::from_secs(5));
-
-        assert!(completed);
-        let updates = reporter.updates();
-        assert!(updates.iter().any(|snapshot| !snapshot.walk_complete));
+        let path = dir.path().join("file-0000.txt");
+        injector.push(Arc::from(path.to_str().unwrap()), |_, cols| {
+            cols[0] = Utf32String::from("file-0000.txt");
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = reporter
+                .received
+                .recv_deadline(deadline)
+                .unwrap()
+                .expect("no completion before the walk ends");
+            if snapshot.query == "file-0" && !snapshot.matches.is_empty() {
+                assert!(!snapshot.walk_complete);
+                assert_eq!(snapshot.matches[0].full_path(), path);
+                break;
+            }
+        }
+        session
+            .inner
+            .work_tx
+            .send(WorkSignal::WalkComplete)
+            .unwrap();
+        while reporter.received.recv_deadline(deadline).unwrap().is_some() {}
     }
 
     #[test]
@@ -874,7 +849,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("alpha.txt"), "alpha").unwrap();
         fs::write(dir.path().join("beta.txt"), "beta").unwrap();
-        let reporter = Arc::new(RecordingReporter::default());
+        let reporter = RecordingReporter::new();
         let session = create_session(
             vec![dir.path().to_path_buf()],
             FileSearchOptions::default(),
@@ -883,29 +858,23 @@ mod tests {
         )
         .expect("session");
 
-        session.update_query("alpha");
-        assert!(reporter.wait_for_complete(Duration::from_secs(5)));
-        let updates_before = reporter.updates().len();
-
-        session.update_query("beta");
-        assert!(reporter.wait_for_updates_at_least(updates_before + 1, Duration::from_secs(5),));
-
-        let updates = reporter.updates();
-        let last_update = updates.last().cloned().expect("update");
-        assert!(
-            last_update
-                .matches
-                .iter()
-                .any(|file_match| file_match.path.to_string_lossy().contains("beta.txt"))
-        );
+        for query in ["alpha", "beta"] {
+            session.update_query(query);
+            let updates = reporter.completed_query(query);
+            let matches = &updates.last().unwrap().matches;
+            assert_eq!(
+                matches.iter().map(FileMatch::full_path).collect::<Vec<_>>(),
+                vec![dir.path().join(format!("{query}.txt"))]
+            );
+        }
     }
 
     #[test]
     fn session_emits_complete_when_query_changes_with_no_matches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = create_temp_tree(/*file_count*/ 200);
         fs::write(dir.path().join("alpha.txt"), "alpha").unwrap();
         fs::write(dir.path().join("beta.txt"), "beta").unwrap();
-        let reporter = Arc::new(RecordingReporter::default());
+        let reporter = RecordingReporter::new();
         let session = create_session(
             vec![dir.path().to_path_buf()],
             FileSearchOptions::default(),
@@ -914,78 +883,68 @@ mod tests {
         )
         .expect("session");
 
-        session.update_query("asdf");
-        assert!(reporter.wait_for_complete(Duration::from_secs(5)));
+        for (query, extension) in [("asdf", "asdfa"), ("zzzzzzzz", "zzzzzzzzq")] {
+            session.update_query(query);
+            let updates = reporter.completed_query(query);
+            let last = updates.last().unwrap();
+            assert_eq!(last.matches, Vec::new());
+            assert_eq!(last.total_match_count, 0);
 
-        let completed_snapshot = reporter.snapshot();
-        assert_eq!(completed_snapshot.matches, Vec::new());
-        assert_eq!(completed_snapshot.total_match_count, 0);
-
-        reporter.clear();
-
-        session.update_query("asdfa");
-        assert!(reporter.wait_for_complete(Duration::from_secs(5)));
-        assert!(!reporter.updates().is_empty());
+            session.update_query(extension);
+            assert_eq!(
+                reporter.completed_query(extension),
+                vec![FileSearchSnapshot {
+                    query: extension.into(),
+                    scanned_file_count: last.scanned_file_count,
+                    walk_complete: true,
+                    ..FileSearchSnapshot::default()
+                }]
+            );
+        }
     }
 
     #[test]
     fn dropping_session_does_not_cancel_siblings_with_shared_cancel_flag() {
-        let root_a = create_temp_tree(/*file_count*/ 200);
-        let root_b = create_temp_tree(/*file_count*/ 4_000);
+        let root_a = create_temp_tree(/*file_count*/ 1);
+        let root_b = tempfile::tempdir().unwrap();
+        fs::write(root_b.path().join("file-1000.txt"), "match").unwrap();
         let cancel_flag = Arc::new(AtomicBool::new(false));
-
-        let reporter_a = Arc::new(RecordingReporter::default());
         let session_a = create_session(
             vec![root_a.path().to_path_buf()],
             FileSearchOptions::default(),
-            reporter_a,
+            RecordingReporter::new(),
             Some(cancel_flag.clone()),
         )
         .expect("session_a");
-
-        let reporter_b = Arc::new(RecordingReporter::default());
+        let reporter = RecordingReporter::new();
         let session_b = create_session(
             vec![root_b.path().to_path_buf()],
             FileSearchOptions::default(),
-            reporter_b.clone(),
-            Some(cancel_flag),
+            reporter.clone(),
+            Some(cancel_flag.clone()),
         )
         .expect("session_b");
 
         session_a.update_query("file-0");
         session_b.update_query("file-1");
-
-        thread::sleep(Duration::from_millis(5));
         drop(session_a);
+        assert!(!cancel_flag.load(Ordering::Relaxed));
 
-        let completed = reporter_b.wait_for_complete(Duration::from_secs(5));
-        assert_eq!(completed, true);
-    }
-
-    #[test]
-    fn session_emits_updates_when_query_changes() {
-        let dir = create_temp_tree(/*file_count*/ 200);
-        let reporter = Arc::new(RecordingReporter::default());
-        let session = create_session(
-            vec![dir.path().to_path_buf()],
-            FileSearchOptions::default(),
-            reporter.clone(),
-            /*cancel_flag*/ None,
-        )
-        .expect("session");
-
-        session.update_query("zzzzzzzz");
-        let completed = reporter.wait_for_complete(Duration::from_secs(5));
-        assert!(completed);
-
-        reporter.clear();
-
-        session.update_query("zzzzzzzzq");
-        let completed = reporter.wait_for_complete(Duration::from_secs(5));
-        assert!(completed);
-
-        let updates = reporter.updates();
-        assert_eq!(updates.len(), 1);
+        // Prove the sibling still processes new work even if its first query
+        // completed before the drop.
+        reporter.completed_query("file-1");
+        session_b.update_query("file-1000");
+        let updates = reporter.completed_query("file-1000");
+        assert_eq!(
+            updates
+                .last()
+                .unwrap()
+                .matches
+                .iter()
+                .map(FileMatch::full_path)
+                .collect::<Vec<_>>(),
+            vec![root_b.path().join("file-1000.txt")]
+        );
     }
 
     #[test]
