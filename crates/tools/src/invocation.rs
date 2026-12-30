@@ -47,6 +47,7 @@ pub trait ToolOutput: Send {
 /// Callers may persist or forward this value, so display-only shortening should
 /// use `ToolOutput::display_content` instead of changing these variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum ToolContent {
     Text(String),
     Json(serde_json::Value),
@@ -206,48 +207,68 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn tool_name_newtype() {
-        let name = ToolName("bash".into());
-        assert_eq!(name.0.as_str(), "bash");
-        let json = serde_json::to_string(&name).unwrap();
-        assert_eq!(json, "\"bash\"");
+    fn invocation_identifiers_are_transparent_json_strings() {
+        for (name, id) in [("bash", "call-1"), ("exec_command", "id-42")] {
+            let identifiers = (ToolName(name.into()), ToolCallId(id.into()));
+            let wire = serde_json::json!([name, id]);
+            assert_eq!(serde_json::to_value(&identifiers).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<(ToolName, ToolCallId)>(wire).unwrap(),
+                identifiers
+            );
+        }
     }
 
     #[test]
-    fn tool_call_id_newtype() {
-        let id = ToolCallId("call-1".into());
-        assert_eq!(id.0, "call-1");
-        let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(json, "\"call-1\"");
+    fn text_and_json_standalone_content_reaches_both_views() {
+        for (content, text, expected) in [
+            (ToolContent::Text("hello".into()), Some("hello"), "hello"),
+            (
+                ToolContent::Json(serde_json::json!({"key":"val"})),
+                None,
+                r#"{"key":"val"}"#,
+            ),
+        ] {
+            assert_eq!(content.text_part(), text);
+            assert_eq!(content.into_string_byte_len(), expected.len());
+            assert_eq!(content.text_for_model_byte_len(), expected.len());
+            assert_eq!(content.clone().into_string(), expected);
+            assert_eq!(content.text_for_model(), expected);
+        }
     }
 
     #[test]
-    fn tool_content_text() {
-        let c = ToolContent::Text("hello".into());
-        assert_eq!(c.text_part(), Some("hello"));
-        assert_eq!(c.into_string(), "hello");
-    }
+    fn mixed_content_preserves_payload_order_and_model_visibility() {
+        use serde_json::json;
 
-    #[test]
-    fn tool_content_json() {
-        let c = ToolContent::Json(serde_json::json!({"key": "val"}));
-        assert_eq!(c.text_part(), None);
-        assert!(c.into_string().contains("val"));
-    }
-
-    #[test]
-    fn tool_content_mixed() {
-        let c = ToolContent::Mixed {
-            text: Some("text".into()),
-            json: Some(serde_json::json!({"key": 1})),
-        };
-        assert_eq!(c.text_part(), Some("text"));
-        assert_eq!(c.text_for_model_byte_len(), 4);
-        let s = c.clone().into_string();
-        assert!(s.contains("text"));
-        assert!(s.contains("key"));
-        assert_eq!(c.clone().text_for_model(), "text");
-        assert_eq!(c.into_string_byte_len(), s.len());
+        // Empty text is still a stream, so metadata stays out of the model view.
+        for (text, json, full, model) in [
+            (None, None, "", ""),
+            (Some("just text"), None, "just text", "just text"),
+            (None, Some(json!(42)), "42", "42"),
+            (
+                Some("text"),
+                Some(json!({"key":1})),
+                "text\n{\"key\":1}",
+                "text",
+            ),
+            (Some(""), Some(json!(42)), "\n42", ""),
+            (Some("😀"), Some(json!("界")), "😀\n\"界\"", "😀"),
+        ] {
+            let content = ToolContent::Mixed {
+                text: text.map(str::to_owned),
+                json,
+            };
+            assert_eq!(content.text_part(), text);
+            assert_eq!(content.into_string_byte_len(), full.len(), "{content:?}");
+            assert_eq!(
+                content.text_for_model_byte_len(),
+                model.len(),
+                "{content:?}"
+            );
+            assert_eq!(content.clone().into_string(), full);
+            assert_eq!(content.text_for_model(), model);
+        }
     }
 
     #[test]
@@ -269,52 +290,30 @@ mod tests {
     }
 
     #[test]
-    fn tool_content_mixed_text_only() {
-        let c = ToolContent::Mixed {
-            text: Some("just text".into()),
-            json: None,
-        };
-        assert_eq!(c.into_string(), "just text");
+    fn plain_output_preserves_text_and_error_status() {
+        for (out, text, is_error) in [
+            (FunctionToolOutput::success("done"), "done", false),
+            (FunctionToolOutput::error("failed"), "failed", true),
+        ] {
+            assert_eq!((out.is_error, out.display_content()), (is_error, None));
+            assert_eq!(out.content, ToolContent::Text(text.into()));
+        }
     }
 
     #[test]
-    fn tool_content_mixed_json_only() {
-        let c = ToolContent::Mixed {
-            text: None,
-            json: Some(serde_json::json!(42)),
-        };
-        assert_eq!(c.text_part(), None);
-        assert_eq!(c.into_string(), "42");
-    }
-
-    #[test]
-    fn function_tool_output_success() {
-        let out = FunctionToolOutput::success("done");
-        assert!(!out.is_error);
-        assert_eq!(out.display_content(), None);
-        assert!(matches!(out.content, ToolContent::Text(ref t) if t == "done"));
-    }
-
-    #[test]
-    fn function_tool_output_error() {
-        let out = FunctionToolOutput::error("failed");
-        assert!(out.is_error);
-        assert_eq!(out.display_content(), None);
-        assert!(matches!(out.content, ToolContent::Text(ref t) if t == "failed"));
-    }
-
-    #[test]
-    fn function_tool_output_success_with_metadata() {
-        let out =
-            FunctionToolOutput::success_with_metadata("result", serde_json::json!({"key": "val"}));
-        assert!(!out.is_error);
-        assert_eq!(out.display_content(), None);
-        match out.content {
-            ToolContent::Mixed { text, json } => {
-                assert_eq!(text, Some("result".into()));
-                assert_eq!(json, Some(serde_json::json!({"key": "val"})));
-            }
-            _ => panic!("expected Mixed"),
+    fn structured_metadata_survives_success_and_failure() {
+        let metadata = serde_json::json!({"key": "val"});
+        let success = FunctionToolOutput::success_with_metadata("result", metadata.clone());
+        let failure = FunctionToolOutput::error_with_metadata("failed", metadata.clone());
+        for (out, text, is_error) in [(success, "result", false), (failure, "failed", true)] {
+            assert_eq!((out.is_error, out.display_content()), (is_error, None));
+            assert_eq!(
+                out.content,
+                ToolContent::Mixed {
+                    text: Some(text.into()),
+                    json: Some(metadata.clone()),
+                }
+            );
         }
     }
 
@@ -332,21 +331,5 @@ mod tests {
         assert_eq!(out.display_content(), None);
         let content = out.to_content();
         assert!(matches!(content, ToolContent::Text(ref t) if t == "trait test"));
-    }
-
-    #[test]
-    fn tool_name_serde_roundtrip() {
-        let name = ToolName("exec_command".into());
-        let json = serde_json::to_string(&name).unwrap();
-        let back: ToolName = serde_json::from_str(&json).unwrap();
-        assert_eq!(name, back);
-    }
-
-    #[test]
-    fn tool_call_id_serde_roundtrip() {
-        let id = ToolCallId("id-42".into());
-        let json = serde_json::to_string(&id).unwrap();
-        let back: ToolCallId = serde_json::from_str(&json).unwrap();
-        assert_eq!(id, back);
     }
 }

@@ -56,7 +56,7 @@ and concrete integration tests wherever effects can escape the model.
 | harness | 30 | Check create, content-only drift and provenance through real writes. Keep corruption, drift and rollback. |
 | tasks | 9 | Check every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
 | provider | 237 | Checked Unicode streaming partitions and partial tags. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
-| tools | 68 | Review wire and output contracts. Guard file freshness and isolation. |
+| tools | 68 | Verify event JSON, model-visible bytes, output metadata and per-path freshness. |
 | file-search | 17 | Replace timing-only evidence of sibling independence and monotone delivery. |
 | mcp | 11 | Check stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
 | web-mcp | 9 | Exercise real query validation at Unicode limits. Keep supplier response mappings. |
@@ -166,6 +166,12 @@ and concrete integration tests wherever effects can escape the model.
   header changes and recognizing only the first partial closing tag each
   survived the respective old tests and failed now. Passed 161 provider and
   79 config library tests, one ignored.
+- **Tools.** 24 tests in three modules become 11 focused checks. Pin full
+  event values in both directions, transparent IDs, success and error data,
+  full and model-visible output including empty and multibyte content,
+  and isolation across read, write and invalidate. Removing the comparison
+  of known modification times passed all five old ledger checks, then failed
+  with identical text and a changed time. Library passed 54, one ignored.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

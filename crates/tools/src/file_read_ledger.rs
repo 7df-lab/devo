@@ -108,51 +108,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn require_fresh_fails_when_never_read() {
-        let ledger = FileReadLedger::new();
-        let err = ledger
-            .require_fresh(Path::new("missing.txt"), "content", None)
-            .expect_err("not read");
-        assert_eq!(err, FileReadFreshnessError::NotRead);
-    }
+    fn reads_writes_and_invalidation_are_scoped_to_one_path() {
+        use FileReadFreshnessError::{NotRead, Stale};
 
-    #[test]
-    fn require_fresh_passes_after_full_read() {
         let ledger = FileReadLedger::new();
         let path = Path::new("file.txt");
-        ledger.record_full_read(path, "hello", None);
-        assert_eq!(ledger.require_fresh(path, "hello", None), Ok(()));
-    }
+        let other = Path::new("missing.txt");
+        let check = |path: &Path, content: &str| {
+            ledger.require_fresh(path, content, /*current_mtime*/ None)
+        };
+        assert_eq!(check(other, "content"), Err(NotRead));
+        ledger.record_full_read(path, "hello", /*mtime*/ None);
+        assert_eq!(check(path, "hello"), Ok(()));
+        assert_eq!(check(path, "hello!"), Err(Stale));
+        assert_eq!(check(other, "hello"), Err(NotRead));
 
-    #[test]
-    fn require_fresh_detects_content_change() {
-        let ledger = FileReadLedger::new();
-        let path = Path::new("file.txt");
-        ledger.record_full_read(path, "hello", None);
-        let err = ledger
-            .require_fresh(path, "hello!", None)
-            .expect_err("stale");
-        assert_eq!(err, FileReadFreshnessError::Stale);
-    }
-
-    #[test]
-    fn write_updates_ledger_for_subsequent_edit() {
-        let ledger = FileReadLedger::new();
-        let path = Path::new("file.txt");
-        ledger.record_full_read(path, "old", None);
-        ledger.record_write(path, "new", None);
-        assert_eq!(ledger.require_fresh(path, "new", None), Ok(()));
-    }
-
-    #[test]
-    fn invalidate_removes_entry() {
-        let ledger = FileReadLedger::new();
-        let path = Path::new("file.txt");
-        ledger.record_full_read(path, "hello", None);
+        ledger.record_full_read(other, "old", /*mtime*/ None);
+        ledger.record_write(other, "new", /*mtime*/ None);
+        assert_eq!(check(other, "new"), Ok(()));
+        assert_eq!(check(other, "old"), Err(Stale));
         ledger.invalidate(path);
+        assert_eq!(check(path, "hello"), Err(NotRead));
+        assert_eq!(check(other, "new"), Ok(()));
+    }
+
+    #[test]
+    fn known_mtime_changes_invalidate_even_unchanged_contents() {
+        let ledger = FileReadLedger::new();
+        let path = Path::new("file.txt");
+        let before = SystemTime::UNIX_EPOCH;
+        let after = before + std::time::Duration::from_secs(1);
+        let stale = Err(FileReadFreshnessError::Stale);
+        ledger.record_full_read(path, "hello", Some(before));
+        assert_eq!(ledger.require_fresh(path, "hello", Some(after)), stale);
+        ledger.record_write(path, "hello", Some(after));
+        assert_eq!(ledger.require_fresh(path, "hello", Some(after)), Ok(()));
+        assert_eq!(ledger.require_fresh(path, "hello", Some(before)), stale);
+        assert_eq!(ledger.require_fresh(path, "hello!", Some(after)), stale);
+
+        // Without comparable timestamps, content remains authoritative.
         assert_eq!(
-            ledger.require_fresh(path, "hello", None),
-            Err(FileReadFreshnessError::NotRead)
+            ledger.require_fresh(path, "hello", /*current_mtime*/ None),
+            Ok(())
         );
+        ledger.record_full_read(path, "hello", /*mtime*/ None);
+        assert_eq!(ledger.require_fresh(path, "hello", Some(before)), Ok(()));
+        assert_eq!(ledger.require_fresh(path, "hello!", Some(after)), stale);
     }
 }
