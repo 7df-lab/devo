@@ -65,8 +65,8 @@ and concrete integration tests wherever effects can escape the model.
 | stress-tools | 0 | Investigate invalid rollout diagnostics at a UTF-8 boundary. |
 | network-proxy | 9 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
 | sandbox-network-proxy | 4 | Checked complete GET headers, filtered Proxy-Connection and binary CONNECT traffic before and after establishment, with deadlines. |
-| safety | 37 | Check decision precedence and ties. Preserve compound shell, symlink and path cases. |
-| execpolicy | 33 | Check order and fallback. Retain exact match provenance, host resolution and parsing. |
+| safety | 37 | Verified precedence and ties. Preserved compound shell, symlink and path cases. |
+| execpolicy | 33 | Verified order and fallback. Retained exact match provenance, host resolution and parsing. |
 | sandbox | 144 | Retain glob vs regex cross-checks, deny limits, origin precedence and OS controls. Namespace skip conditions differ. |
 | linux-sandbox | 0 | Helper argument construction covered by sandbox. Native execution and namespace behavior need Linux. |
 | windows-sandbox | 150 | Keep ACL, provisioning, transport, cancellation and explicit home grants (`3f84c264`). Needs Windows. |
@@ -76,7 +76,7 @@ and concrete integration tests wherever effects can escape the model.
 | utils/git | 24 | Retain real repository preflight, conflict, revert, snapshot and ignored asset scenarios. |
 | utils/paths | 39 | Keep native drive, root, URI, runtime and home cases including FromStr (`f43f5fcd`). |
 | utils/process | 18 | Keep real PTY/pipe output, inherited descriptors and termination. Driver behavior is platform-dependent. |
-| utils/shell-command | 109 | Review malformed operator gaps. Retain shell-specific safety and quoting cases. |
+| utils/shell-command | 109 | Generated 3 valid and 15 malformed operator cases, including all three old gaps. Retained shell-specific safety and quoting cases. |
 
 ## Evidence and next steps
 
@@ -98,6 +98,13 @@ and concrete integration tests wherever effects can escape the model.
   fallback survived all nine original network-proxy tests and failed the new
   CONNECT probe. Three whole-environment checks replace six partial examples.
   Loopback exercises routing and framing up to the TLS handshake.
+- **Policy.** All 125 triples of five representative safety decisions
+  (including two denial reasons) agree under both groupings. All nine
+  explicit/heuristic pairs in both command orders check the complete decision
+  and match provenance. These finite checks cover combination, not OS
+  enforcement. Reversing the reason tie or selecting the last match survived
+  the corresponding old library tests and now fails. Passed 76 library tests
+  across safety, execpolicy and shell-command plus 50 policy integrations.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

@@ -373,3 +373,54 @@ impl Evaluation {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Decision::{Allow, Forbidden, Prompt};
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn mixed_matches_preserve_order_and_choose_the_strictest_decision() -> Result<()> {
+        let known = vec!["git".to_string()];
+        let unknown = vec!["python".to_string()];
+        let precedence = [Forbidden, Prompt, Allow];
+        for explicit in precedence {
+            let mut policy = Policy::empty();
+            policy.add_prefix_rule(&known, explicit)?;
+            let matched = RuleMatch::PrefixRuleMatch {
+                matched_prefix: known.clone(),
+                decision: explicit,
+                resolved_program: None,
+                justification: None,
+            };
+            for fallback in precedence {
+                let heuristic = RuleMatch::HeuristicsRuleMatch {
+                    command: unknown.clone(),
+                    decision: fallback,
+                };
+                let decision = precedence
+                    .into_iter()
+                    .find(|d| [explicit, fallback].contains(d))
+                    .unwrap();
+                for (commands, matched_rules) in [
+                    ([&known, &unknown], vec![matched.clone(), heuristic.clone()]),
+                    ([&unknown, &known], vec![heuristic, matched.clone()]),
+                ] {
+                    assert_eq!(
+                        policy.check_multiple(commands, &|cmd| {
+                            assert_eq!(cmd, unknown.as_slice());
+                            fallback
+                        }),
+                        Evaluation {
+                            decision,
+                            matched_rules
+                        },
+                        "{commands:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

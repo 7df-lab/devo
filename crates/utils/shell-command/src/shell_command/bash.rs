@@ -423,23 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_trailing_operator_parse_error() {
-        assert!(parse_seq("ls &&").is_none());
-    }
-
-    #[test]
-    fn rejects_empty_command_position_with_leading_operator() {
-        assert!(parse_seq("&& ls").is_none());
+    fn binary_operators_require_commands_on_both_sides() {
+        let operators = ["&&", "||", "|"];
+        for op in operators {
+            let valid = format!("ls {op} wc");
+            assert_eq!(
+                parse_seq(&valid),
+                Some(vec![vec!["ls".to_string()], vec!["wc".to_string()]]),
+                "{valid}"
+            );
+            assert_eq!(parse_seq(&format!("{op} ls")), None, "leading {op}");
+            assert_eq!(parse_seq(&format!("ls {op}")), None, "trailing {op}");
+            for next in operators {
+                let gap = format!("ls {op} {next} wc");
+                assert_eq!(parse_seq(&gap), None, "{gap}");
+            }
+        }
     }
 
     #[test]
     fn rejects_empty_command_position_with_double_separator() {
         assert!(parse_seq("ls ;; pwd").is_none());
-    }
-
-    #[test]
-    fn rejects_empty_command_position_with_empty_pipeline_segment() {
-        assert!(parse_seq("ls | | wc").is_none());
     }
 
     #[test]
