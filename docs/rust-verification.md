@@ -59,7 +59,7 @@ and concrete integration tests wherever effects can escape the model.
 | tools | 68 | Verify event JSON, model-visible bytes, output metadata and per-path freshness. |
 | file-search | 17 | Observe query-specific updates, monotone counts and sibling work after drop. |
 | mcp | 11 | Verified stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
-| web-mcp | 9 | Exercise real query validation at Unicode limits. Keep supplier response mappings. |
+| web-mcp | 9 | Exercise the actual query builder and URL limits. Keep supplier response mappings. |
 | rmcp-client | 44 | Removed an empty support target. Review credential modes. Keep 404-only retry, cancellation, locale and child ownership. |
 | skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
 | stress-tools | 0 | Fixed UTF-8 diagnostic truncation. Full invalid JSONL input checks parser error, line and preview. |
@@ -184,6 +184,12 @@ and concrete integration tests wherever effects can escape the model.
   identities. Omitting slot invalidation passed all 11 old tests and now fails.
   All 12 manager tests and 6 HTTP loopbacks passed. Moving the unchanged
   HTTP support file into its own module removes a zero-test executable.
+- **Web MCP.** All nine original checks passed with the private query
+  payload extraction. Counting bytes instead of characters also passed
+  them, but fails the new Unicode check. Eight tests pass on the candidate
+  including blank and 128/129-character searches, 8,192/8,193-byte URLs,
+  the old oversized URL, credential rejection and full read-only schemas.
+  No supplier network requests are needed.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

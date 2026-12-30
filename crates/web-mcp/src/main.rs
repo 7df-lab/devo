@@ -289,17 +289,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_two_canonical_tools_for_every_supplier() {
+    fn accepts_http_and_https_urls_up_to_the_byte_limit() {
+        assert!(valid_fetch_url("https://example.com/page?q=hello"));
+        assert!(valid_fetch_url("http://localhost:8080/"));
+
+        let prefix = "https://example.com/界";
+        let limit = format!("{prefix}{}", "a".repeat(8192 - prefix.len()));
+        assert!(valid_fetch_url(&limit));
+        assert!(!valid_fetch_url(&format!("{limit}a")));
+        assert!(!valid_fetch_url(&format!(
+            "https://example.com/{}",
+            "a".repeat(8192)
+        )));
+    }
+
+    #[test]
+    fn rejects_invalid_or_credentialed_fetch_urls() {
+        for url in [
+            "",
+            "ftp://example.com/file",
+            "https:///missing-host",
+            "https://@example.com/",
+            "https://user@example.com/",
+            "https://user:secret@example.com/",
+            "not a URL",
+        ] {
+            assert!(!valid_fetch_url(url), "unexpectedly accepted {url:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_tools_are_read_only_and_reject_extra_arguments() {
         let tools = web_tools();
+        let [search, fetch] = tools.as_slice() else {
+            panic!("expected exactly two web tools");
+        };
         assert_eq!(
-            tools
-                .iter()
-                .map(|tool| (tool.name.as_ref(), &tool.input_schema["required"]))
-                .collect::<Vec<_>>(),
-            [
-                ("web_search", &json!(["query"])),
-                ("web_fetch", &json!(["url"]))
-            ]
+            (search.name.as_ref(), fetch.name.as_ref()),
+            ("web_search", "web_fetch")
         );
+        assert_eq!(
+            serde_json::to_value(search.input_schema.as_ref()).unwrap(),
+            json!({
+                "type":"object", "properties":{"query":{"type":"string"}},
+                "required":["query"], "additionalProperties":false
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(fetch.input_schema.as_ref()).unwrap(),
+            json!({
+                "type":"object", "properties":{"url":{"type":"string"}},
+                "required":["url"], "additionalProperties":false
+            })
+        );
+        for tool in tools {
+            assert_eq!(tool.annotations.and_then(|a| a.read_only_hint), Some(true));
+        }
     }
 }

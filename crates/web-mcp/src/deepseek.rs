@@ -9,19 +9,22 @@ const MAX_SEARCH_QUERY_CHARS: usize = 128;
 use super::{upstream, valid_fetch_url};
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-pub(super) async fn search(
-    http: &Client,
-    api_key: &str,
-    query: String,
-) -> Result<CallToolResult, ErrorData> {
+fn search_payload(query: String) -> Result<Value, ErrorData> {
     if query.trim().is_empty() || query.chars().count() > MAX_SEARCH_QUERY_CHARS {
         return Err(ErrorData::invalid_params(
             "query must contain 1–128 non-whitespace characters",
             None,
         ));
     }
+    Ok(json!({ "query": query }))
+}
 
-    match request(http, api_key, SEARCH_ENDPOINT, json!({ "query": query })).await {
+pub(super) async fn search(
+    http: &Client,
+    api_key: &str,
+    query: String,
+) -> Result<CallToolResult, ErrorData> {
+    match request(http, api_key, SEARCH_ENDPOINT, search_payload(query)?).await {
         Ok(result) => Ok(result),
         Err(upstream::UpstreamError::AuthRejected) => {
             Ok(upstream::auth_rejected_result("DeepSeek"))
@@ -109,34 +112,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_http_and_https_urls_with_hosts() {
-        assert!(valid_fetch_url("https://example.com/page?q=hello"));
-        assert!(valid_fetch_url("http://localhost:8080/"));
-    }
-
-    #[test]
-    fn rejects_invalid_or_credentialed_fetch_urls() {
-        for url in [
-            "",
-            "ftp://example.com/file",
-            "https:///missing-host",
-            "https://user@example.com/",
-            "https://user:secret@example.com/",
-            "not a URL",
-        ] {
-            assert!(!valid_fetch_url(url), "unexpectedly accepted {url:?}");
-        }
-    }
-
-    #[test]
-    fn enforces_fetch_url_byte_limit() {
-        let url = format!("https://example.com/{}", "a".repeat(8192));
-        assert!(!valid_fetch_url(&url));
-    }
-
-    #[test]
     fn search_length_uses_unicode_characters() {
-        assert_eq!("界".repeat(MAX_SEARCH_QUERY_CHARS).chars().count(), 128);
-        assert!("界".repeat(MAX_SEARCH_QUERY_CHARS + 1).chars().count() > 128);
+        let limit = "界".repeat(128);
+        assert_eq!(
+            search_payload(limit.clone()).unwrap(),
+            json!({"query": limit})
+        );
+        for invalid in ["".into(), "  ".into(), "界".repeat(129)] {
+            assert_eq!(
+                search_payload(invalid),
+                Err(ErrorData::invalid_params(
+                    "query must contain 1–128 non-whitespace characters",
+                    /*data*/ None
+                ))
+            );
+        }
     }
 }
