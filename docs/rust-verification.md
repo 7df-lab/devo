@@ -60,7 +60,7 @@ and concrete integration tests wherever effects can escape the model.
 | file-search | 17 | Observe query-specific updates, monotone counts and sibling work after drop. |
 | mcp | 11 | Verified stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
 | web-mcp | 9 | Exercise the actual query builder and URL limits. Keep supplier response mappings. |
-| rmcp-client | 44 | Removed an empty support target. Review credential modes. Keep 404-only retry, cancellation, locale and child ownership. |
+| rmcp-client | 44 | Removed an empty support target and verified credential modes in isolated files. Keep 404-only retry, cancellation, locale and child ownership. |
 | skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
 | stress-tools | 0 | Fixed UTF-8 diagnostic truncation. Full invalid JSONL input checks parser error, line and preview. |
 | network-proxy | 9 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
@@ -190,6 +190,14 @@ and concrete integration tests wherever effects can escape the model.
   including blank and 128/129-character searches, 8,192/8,193-byte URLs,
   the old oversized URL, credential rejection and full read-only schemas.
   No supplier network requests are needed.
+- **Credential storage.** Inject the private fallback path resolver so tests
+  never set or clear process-wide DEVO_HOME. Keep resolution lazy and repeat
+  it before writes as before. All ten existing OAuth cases passed with the
+  new path argument. A separate probe for an unavailable home verified
+  keyring success, a missing entry and disappearance between read and write.
+  The former file-mode test selected Auto. Test all three modes for cleanup,
+  idempotence and keyring errors. Propagating the error in File mode passed
+  the previous cases and now fails. Nine revised tests pass with mock stores.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
