@@ -38,7 +38,6 @@ use devo_server::test_support::TestRuntime;
 const PROVIDER_ERROR_TEXT: &str = "Internal server error";
 const FAILING_ATTEMPTS: usize = 6;
 const OLD_CONTEXT: &str = "stale-background-context";
-const RECOVERY_DIRECTION: &str = "Apply the corrected recovery instructions.";
 
 #[derive(Default)]
 struct ExhaustingRouter {
@@ -63,7 +62,9 @@ impl ProviderRouter for ExhaustingRouter {
     {
         let over_limit = self.force_resume_compaction && {
             let messages = serde_json::to_string(&request.messages).expect("serialize messages");
-            messages.contains(OLD_CONTEXT) && messages.contains(RECOVERY_DIRECTION)
+            self.attempts.load(Ordering::SeqCst) >= FAILING_ATTEMPTS
+                && messages.contains(OLD_CONTEXT)
+                && messages.contains("try the provider")
         };
         self.requests.lock().expect("lock requests").push(request);
         if over_limit {

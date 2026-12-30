@@ -7,6 +7,36 @@ import {
 } from "./protocol-validation"
 
 describe("desktop protocol runtime validation", () => {
+	test("recovery accepts exactly the session and request identity", () => {
+		const command = { direction: "outgoingRequest", method: "session/recover" } as const
+		const payload = { sessionId: "s1", idempotencyKey: "k1" }
+		expect(assertValidProtocolPayload({ ...command, payload })).toBe(payload)
+		for (const extra of [{ input: [{ type: "text", text: "old" }] }, { input: [] }, { message: "extra" }]) {
+			expect(() => assertValidProtocolPayload({ ...command, payload: { ...payload, ...extra } })).toThrow(ProtocolValidationError)
+		}
+	})
+
+	test("duplicate push and steering receipts use the same camelCase item ID whether delivered or removed", () => {
+		for (const method of ["session/queue/push", "turn/steer"]) {
+			for (const turnId of [null, "turn-1"]) {
+				const payload = { outcome: "alreadyAccepted", queueItemId: "item-1", turnId }
+				expect(assertValidProtocolPayload({ direction: "incomingResult", method, payload })).toBe(payload)
+			}
+		}
+	})
+
+	test("queue notifications separate delivery changes from dequeue and removal", () => {
+		const notification = { direction: "incomingNotification", method: "queue/updated" } as const
+		const snapshot = { sessionId: "s1", queueItemId: "item-1", revision: 3, queue: [] }
+		for (const change of ["added", "updated", "removed", "dequeued"]) {
+			const payload = { ...snapshot, change }
+			expect(assertValidProtocolPayload({ ...notification, payload })).toBe(payload)
+		}
+		for (const change of ["promoted", "drained", "claimed"]) {
+			expect(() => assertValidProtocolPayload({ ...notification, payload: { ...snapshot, change } })).toThrow(ProtocolValidationError)
+		}
+	})
+
 	test("accepts valid Native session creation requests", () => {
 		const payload = {
 			cwd: "/repo",
@@ -109,7 +139,6 @@ describe("desktop protocol runtime validation", () => {
 			settings: {
 				permissionProfile: "default",
 				reasoningEffort: "enabled",
-				mode: "plan",
 			},
 			usage: {
 				total: {

@@ -544,18 +544,19 @@ impl ServerRuntime {
         let mut deleted_session_ids = Vec::new();
         for plan in plans {
             let session_id = plan.session_id;
-            self.ephemeral_inbox_claimed
-                .lock()
-                .expect("ephemeral inbox claims poisoned")
-                .retain(|(id, _)| *id != session_id);
             self.ephemeral_inbox_consumed
                 .lock()
                 .expect("ephemeral inbox consumption poisoned")
                 .retain(|(id, _)| *id != session_id);
+            self.recovery_gates.lock().await.remove(&session_id);
+            self.recovery_idempotency
+                .lock()
+                .await
+                .retain(|(id, _), _| *id != session_id);
             self.ephemeral_inbox_receipts
                 .lock()
                 .expect("ephemeral inbox receipts poisoned")
-                .retain(|(id, _)| *id != session_id);
+                .retain(|(id, _), _| *id != session_id);
             let removed = removed_by_id.get(&session_id).copied().unwrap_or(false);
             let persisted = self
                 .deps

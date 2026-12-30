@@ -1,7 +1,6 @@
 pub use devo_protocol::{
-    ActiveTurnSteeringState, CollaborationMode, SteerInputRecord, TurnExecutionMode,
-    TurnInputDisposition, TurnInterruptParams, TurnInterruptResult, TurnKind, TurnStartParams,
-    TurnStartResult,
+    ActiveTurnSteeringState, SteerInputRecord, TurnExecutionMode, TurnInputDisposition,
+    TurnInterruptParams, TurnInterruptResult, TurnKind, TurnStartParams, TurnStartResult,
 };
 
 /// Native-first runtime turn held by the session actor.

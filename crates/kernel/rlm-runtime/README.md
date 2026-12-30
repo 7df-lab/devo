@@ -235,9 +235,8 @@ reuse a later turn's handler. Requests that arrive while no cell is active fall
 back to the narrow idle Bash route or are denied.
 
 Python is trusted code running with the user's OS privileges. The kernel
-launcher does not apply an OS sandbox. Plan mode is not an OS read-only
-guarantee for Python. Host-mediated actions still go through their own policy
-checks. The Rust launcher strips provider credentials from the kernel
+launcher does not apply an OS sandbox. Host-mediated actions go through their
+own policy checks. The Rust launcher strips provider credentials from the kernel
 environment; it does not isolate trusted Python from files or the network.
 
 ## Bash and shell
@@ -393,7 +392,7 @@ await rlm.harness.create_subagent(
 
 The Python facade is long-lived and cached. Successful mutations refresh its view from the host result. There is no local filesystem fallback when the host is missing or denies a request. Existing callers must add `await` to persistent writes and use `await load()` to refresh reads.
 
-Rust serializes host CRUD and `/refine` through a shared file transaction lock, re-reads the latest state, and atomically replaces it with a unique temporary file. New stores are private; replacement preserves existing file permissions. Plan mode rejects mutations. A session without a persistent artifact directory has an empty local read view and rejects local persistence. Explicit `HarnessState(in_memory=True)` remains available for temporary state.
+Rust serializes host CRUD and `/refine` through a shared file transaction lock, re-reads the latest state, and atomically replaces it with a unique temporary file. New stores are private; replacement preserves existing file permissions. A session without a persistent artifact directory has an empty local read view and rejects local persistence. Explicit `HarnessState(in_memory=True)` remains available for temporary state.
 
 ### How the two sides cooperate
 

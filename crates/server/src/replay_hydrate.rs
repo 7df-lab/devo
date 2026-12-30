@@ -39,7 +39,6 @@ impl ReplayedSession {
             session_context: None,
             cli_version: String::new(),
             source: String::new(),
-            collaboration_mode: None,
             permission_preset: None,
             agent_path: None,
             agent_nickname: None,
@@ -92,6 +91,7 @@ impl ReplayedTurn {
         Self {
             native,
             extras: extras.unwrap_or(TurnPersistenceExtras {
+                inherited_from_session_id: None,
                 session_context: None,
                 turn_context: None,
                 request_thinking: None,
@@ -185,7 +185,6 @@ mod tests {
             settings: SessionSettings {
                 permission_profile: PermissionProfile::AutoReview,
                 reasoning_effort: None,
-                mode: None,
                 sandbox_profile: None,
                 effective_context_window: None,
                 auto_refine_enabled: None,
@@ -216,7 +215,6 @@ mod tests {
             session_context: None,
             cli_version: String::new(),
             source: String::new(),
-            collaboration_mode: None,
             permission_preset: None,
             agent_path: Some("root/planner/reviewer".into()),
             agent_nickname: Some("reviewer".into()),

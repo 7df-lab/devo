@@ -41,7 +41,6 @@ use devo_core::tools::{
     ToolCallError, ToolCallId, ToolContext, ToolHandler, ToolPermissionRequest, ToolResult,
     ToolResultContent, ToolTerminalStatus,
 };
-use devo_protocol::CollaborationMode;
 use devo_protocol::InputModality;
 use devo_protocol::native::ids::{SessionId, TurnId};
 use devo_safety::ResourceKind;
@@ -56,7 +55,6 @@ pub(crate) struct HostBridge {
     pub cwd: PathBuf,
     /// Session artifact directory (parent of rollout JSONL); harness local store root.
     pub session_dir: Option<PathBuf>,
-    pub collaboration_mode: CollaborationMode,
     pub permission: PermissionChecker,
     pub client_filesystem: Option<Arc<dyn ClientFilesystem>>,
     pub file_read_ledger: Arc<FileReadLedger>,
@@ -89,7 +87,6 @@ impl HostBridge {
             turn_id: None,
             cwd: std::env::temp_dir(),
             session_dir: None,
-            collaboration_mode: CollaborationMode::Build,
             permission: PermissionChecker::always_allow(),
             client_filesystem: None,
             file_read_ledger: Arc::new(FileReadLedger::new()),
@@ -160,7 +157,6 @@ pub(crate) fn tool_context_from_bridge(bridge: &HostBridge, tool_call_id: String
         },
         cancel_token: bridge.cancel_token.clone(),
         agent_scope: bridge.agent_scope,
-        collaboration_mode: bridge.collaboration_mode,
         agent_coordinator: bridge
             .runtime()
             .map(|rt| rt as Arc<dyn devo_core::tools::AgentToolCoordinator>),
@@ -176,17 +172,6 @@ pub(crate) fn tool_context_from_bridge(bridge: &HostBridge, tool_call_id: String
         python_cell_completion: None,
         session_dir: bridge.session_dir.clone(),
     }
-}
-
-fn plan_mode_denies_mutation(bridge: &HostBridge) -> bool {
-    matches!(bridge.collaboration_mode, CollaborationMode::Plan)
-}
-
-fn deny_plan_mutation(action: &str) -> Value {
-    json!({
-        "status": "error",
-        "error": format!("denied: {action} blocked in Plan mode"),
-    })
 }
 
 fn error_reply(msg: impl Into<String>) -> Value {
@@ -285,9 +270,7 @@ fn path_from_write_input(cwd: &Path, input: &Value) -> Option<PathBuf> {
 fn tool_result_to_reply(result: ToolResult) -> Value {
     let (status, error_msg) = match &result.structured_status {
         ToolTerminalStatus::Completed => ("ok", None),
-        ToolTerminalStatus::Denied { reason } | ToolTerminalStatus::BlockedByMode { reason } => {
-            ("error", Some(reason.clone()))
-        }
+        ToolTerminalStatus::Denied { reason } => ("error", Some(reason.clone())),
         ToolTerminalStatus::NeedsConfiguration { message } => ("error", Some(message.clone())),
         ToolTerminalStatus::InvalidInput { details } => ("error", Some(details.clone())),
         ToolTerminalStatus::Failed(err) => ("error", Some(err.to_string())),
@@ -350,9 +333,6 @@ async fn check_or_grant(
 }
 
 pub(crate) async fn handle_write(bridge: &HostBridge, params: &Value) -> Value {
-    if plan_mode_denies_mutation(bridge) {
-        return deny_plan_mutation("write");
-    }
     let input = params.clone();
     let path = path_from_write_input(&bridge.cwd, &input);
     let tool_call_id = synthetic_tool_call_id("write");
@@ -378,9 +358,6 @@ pub(crate) async fn handle_write(bridge: &HostBridge, params: &Value) -> Value {
 }
 
 pub(crate) async fn handle_edit(bridge: &HostBridge, params: &Value) -> Value {
-    if plan_mode_denies_mutation(bridge) {
-        return deny_plan_mutation("edit");
-    }
     let input = params.clone();
     let path = path_from_write_input(&bridge.cwd, &input);
     let tool_call_id = synthetic_tool_call_id("edit");
@@ -515,7 +492,7 @@ fn read_mediated_bytes(file: File, canonical: &Path, operation: &str) -> Result<
 
 /// Front-door single-file read (design doc §6.1/§7): the Python facade tries a
 /// direct `open()` first and only reaches this handler when the OS fence
-/// refused (or the caller asked explicitly). Reads stay allowed in Plan mode.
+/// refused (or the caller asked explicitly).
 /// The approval target is the canonicalized absolute path; a 1 MiB cap keeps
 /// the mediated reply bounded.
 pub(crate) async fn handle_fs_read(bridge: &HostBridge, params: &Value) -> Value {
@@ -615,9 +592,6 @@ pub(crate) async fn handle_web_search(bridge: &HostBridge, params: &Value) -> Va
     let tool_call_id = synthetic_tool_call_id("web_search");
     let mut summary = format!("Web search: {query}");
     if let Some(route) = mcp {
-        if !route.is_builtin() && plan_mode_denies_mutation(bridge) {
-            return deny_plan_mutation("mcp.call");
-        }
         if let Err(error) = &route.manager {
             return error_reply(error.clone());
         }
@@ -738,9 +712,6 @@ pub(crate) async fn handle_web_fetch(bridge: &HostBridge, params: &Value) -> Val
     }
     if let Some((server_id, tool_name, manager)) = mcp {
         if custom_mcp {
-            if plan_mode_denies_mutation(bridge) {
-                return deny_plan_mutation("mcp.call");
-            }
             let qualified = format!("{}/{tool_name}", server_id.0);
             let req = permission_request(
                 bridge,

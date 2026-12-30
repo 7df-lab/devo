@@ -27,9 +27,11 @@ fn rewriting_a_tool_output_and_truncating_the_tail_replay_losslessly() {
             results: vec![output("long output")],
         })
         .unwrap();
+    let id = devo_protocol::native::ids::ItemId::new();
     for tail in [vec![output("artifact reference")], vec![]] {
         let full = ExecutionRecord::PromptCheckpoint {
             items: std::iter::once(call.clone()).chain(tail.clone()).collect(),
+            incorporated_input_ids: vec![id],
             turn_input_indices: vec![0],
             counters: None,
         };
@@ -39,6 +41,7 @@ fn rewriting_a_tool_output_and_truncating_the_tail_replay_losslessly() {
             ExecutionRecord::LegCheckpoint {
                 from: 1,
                 items: tail,
+                incorporated_input_ids: vec![id],
                 turn_input_indices: vec![0],
                 counters: None,
             }

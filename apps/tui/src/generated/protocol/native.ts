@@ -10,8 +10,6 @@ export type TurnId = string;
 
 export type ItemId = string;
 
-export type QueueItemId = string;
-
 export type SessionTitleState = "unset" | "generating" | { "final": SessionTitleFinalSource };
 
 export type SessionTitleFinalSource = "ModelGenerated" | "UserRename" | "ExplicitCreate" | "Heuristic";
@@ -130,7 +128,7 @@ entry: UserMessageEntry, } | { "type": "assistantMessage", text: string, } | { "
  * Tool-call id when this plan item came from an `update_plan` call.
  * Clients key the running tool row by call id; without it the plan
  * completion cannot be correlated and the row stays open forever.
- * `None` for proposed-plan markdown (plan mode) and legacy persisted
+ * `None` for legacy proposals and persisted
  * items written before the field existed.
  */
 callId?: string | null, entries: Array<PlanEntry>, } | { "type": "toolCall", callId: string, toolName: string, source: ToolSource, serverName?: string | null, input?: JsonValue | null, } | { "type": "toolResult", callId: string, output: JsonValue,
@@ -363,7 +361,7 @@ history_items: Array<SessionHistoryEntry>,
  */
 pending_texts: Array<string>, };
 
-export type SessionHistoryEntry = { "entryType": "item", item: Item, } | { "entryType": "turnSummary", title: string, body: string, durationMs?: bigint | null, collaborationMode: CollaborationMode, } | { "entryType": "error", title: string, body: string, };
+export type SessionHistoryEntry = { "entryType": "item", item: Item, } | { "entryType": "turnSummary", title: string, body: string, durationMs?: bigint | null, } | { "entryType": "error", title: string, body: string, };
 
 export type SessionForkCut = "through" | "before";
 
@@ -394,10 +392,6 @@ export type SessionSettings = { permissionProfile: PermissionProfile,
  * `SessionSettingsPatch.reasoning_effort`).
  */
 reasoningEffort?: string | null,
-/**
- * ACP-style session mode id, if one is active.
- */
-mode?: string | null,
 /**
  * Active sandbox profile description; needed to restore the sandbox when
  * resuming the session.
@@ -630,8 +624,6 @@ export type UserInput = { "type": "text", text: string, } | { "type": "image", u
 
 export type ImageDetail = "low" | "high" | "auto";
 
-export type CollaborationMode = "build" | "plan";
-
 export type TurnExecutionMode = "regular";
 
 export type TurnStartParams = { session_id: SessionId,
@@ -647,7 +639,7 @@ model?: string | null,
 /**
  * Provider model binding selected for this turn.
  */
-model_binding_id?: string | null, reasoning_effort_selection?: string | null, sandbox: string | null, approval_policy: string | null, cwd: string | null, collaboration_mode: CollaborationMode, execution_mode?: TurnExecutionMode, };
+model_binding_id?: string | null, reasoning_effort_selection?: string | null, sandbox: string | null, approval_policy: string | null, cwd: string | null, execution_mode?: TurnExecutionMode, };
 
 export namespace NativeTurn {
   export type Turn = { id: TurnId, sessionId: SessionId,
@@ -660,12 +652,7 @@ sequence: number, kind: TurnKind, status: TurnStatus,
  * change afterwards; history must faithfully answer "what did this turn
  * run with".
  */
-model: ModelBinding,
-/**
- * Collaboration mode captured for this turn. Older servers may omit it;
- * clients may then fall back to the session's current mode.
- */
-collaborationMode?: CollaborationMode | null, startedAt: string, completedAt?: string | null, error?: AgentError | null, usage?: TurnUsage | null, };
+model: ModelBinding, startedAt: string, completedAt?: string | null, error?: AgentError | null, usage?: TurnUsage | null, };
 }
 
 export namespace NativeTurn {
@@ -715,13 +702,13 @@ export type TurnRecoveryReadParams = { sessionId: SessionId, };
 
 export type TurnRecoveryReadResult = { recovery: TurnRecovery | null, };
 
-export type TurnResumeParams = { sessionId: SessionId, expectedTurnId: TurnId, recoveryRevision: bigint, idempotencyKey: string,
-/**
- * Optional user direction to apply before the first resumed model request.
- */
-input?: Array<UserInput> | null, };
+export type TurnResumeParams = { sessionId: SessionId, expectedTurnId: TurnId, recoveryRevision: bigint, idempotencyKey: string, };
+
+export type SessionRecoverParams = { sessionId: SessionId, idempotencyKey: string, };
 
 export type TurnResumeResult = { turn: Turn, attempt: number, };
+
+export type SessionRecoverResult = { "disposition": "resumed", turn: Turn, } | { "disposition": "queued" } | { "disposition": "nothing" };
 
 export type TurnInputDisposition = "started" | "queued" | "steered";
 

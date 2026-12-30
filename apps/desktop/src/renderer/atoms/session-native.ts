@@ -6,7 +6,6 @@ import type { ContextOccupancy } from "../lib/context-occupancy"
 export interface SessionNativeState {
 	commands: unknown[]
 	configOptions: unknown[]
-	modeID?: string
 	usage?: {
 		used: unknown
 		size: unknown

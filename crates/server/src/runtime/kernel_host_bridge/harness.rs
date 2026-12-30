@@ -5,10 +5,7 @@ use devo_harness::{
 };
 use serde_json::{Value, json};
 
-use super::{
-    HostBridge, check_or_error, deny_plan_mutation, error_reply, permission_request,
-    plan_mode_denies_mutation, synthetic_tool_call_id,
-};
+use super::{HostBridge, check_or_error, error_reply, permission_request, synthetic_tool_call_id};
 use devo_safety::ResourceKind;
 
 pub(crate) async fn handle_harness(bridge: &HostBridge, action: &str, params: &Value) -> Value {
@@ -21,9 +18,6 @@ pub(crate) async fn handle_harness(bridge: &HostBridge, action: &str, params: &V
         "create" | "update" | "upsert" | "delete" | "record_refinement" => true,
         _ => return error_reply(format!("unknown harness action: {action}")),
     };
-    if mutation && plan_mode_denies_mutation(bridge) {
-        return deny_plan_mutation(action);
-    }
     let scope: HarnessScope = match params.get("scope") {
         Some(value) => match serde_json::from_value(value.clone()) {
             Ok(scope) => scope,
@@ -110,13 +104,11 @@ pub(crate) async fn handle_harness(bridge: &HostBridge, action: &str, params: &V
 mod tests {
     use super::*;
     use devo_core::tools::PermissionChecker;
-    use devo_protocol::CollaborationMode;
     use pretty_assertions::assert_eq;
 
     #[tokio::test]
-    async fn plan_and_ephemeral_mutations_fail_without_creating_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut bridge = HostBridge::for_tests("ses_00000000-0000-0000-0000-000000000001");
+    async fn ephemeral_sessions_reject_local_mutations() {
+        let bridge = HostBridge::for_tests("ses_00000000-0000-0000-0000-000000000001");
         let params = json!({"kind":"memory","id":"m","title":"M","content":"value"});
         assert_eq!(
             handle_harness(&bridge, "harness.create", &params).await,
@@ -130,15 +122,6 @@ mod tests {
                 "status":"ok", "result":{"state":HarnessState::default(), "file_path":null, "scope":"local"}
             })
         );
-        bridge.session_dir = Some(dir.path().to_path_buf());
-        bridge.collaboration_mode = CollaborationMode::Plan;
-        assert_eq!(
-            handle_harness(&bridge, "harness.create", &params).await,
-            json!({
-                "status":"error", "error":"denied: harness.create blocked in Plan mode"
-            })
-        );
-        assert!(!HarnessState::file_path(dir.path()).exists());
     }
 
     #[tokio::test]

@@ -206,7 +206,6 @@ define_opaque_id!(GoalId, "goal_");
 define_opaque_id!(EventId, "evt_");
 define_opaque_id!(RunId, "run_");
 define_opaque_id!(SubscriptionId, "sub_");
-define_opaque_id!(QueueItemId, "qit_");
 define_opaque_id!(RestorePlanId, "rpl_");
 define_opaque_id!(JobId, "job_");
 

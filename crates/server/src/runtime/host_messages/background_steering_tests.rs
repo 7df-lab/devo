@@ -322,7 +322,7 @@ async fn background_steering_does_not_overtake_an_explicit_followup() -> Result<
             .collect::<Vec<_>>(),
         vec![HostMessageDelivery::FollowUp, HostMessageDelivery::Steer]
     );
-    env.runtime.claim_inbox_steers(env.session, turn).await?;
+    env.runtime.deliver_inbox_steers(env.session, turn).await?;
     assert_eq!(
         json!(
             env.runtime
@@ -381,8 +381,8 @@ async fn background_after_owner_interrupt_waits_for_new_human_input() -> Result<
         .handle_incoming(
             env.connection,
             json!({
-                "id": 5, "method": "turn/steer", "params": {
-                    "sessionId": env.session, "expectedTurnId": TurnId::new(),
+                "id": 5, "method": "session/queue/push", "params": {
+                    "sessionId": env.session,
                     "idempotencyKey": "wake", "input": [{"type": "text", "text": "wake input"}]
                 }
             }),

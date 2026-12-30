@@ -51,7 +51,6 @@ fn sample_native_session(
         settings: SessionSettings {
             permission_profile: PermissionProfile::AutoReview,
             reasoning_effort: None,
-            mode: Some("build".into()),
             sandbox_profile: None,
             effective_context_window: None,
             auto_refine_enabled: None,
@@ -328,7 +327,6 @@ fn native_session_metadata_update_params_roundtrip() {
     assert_eq!(minimal.permission_profile, PermissionProfile::Default);
     assert_eq!(minimal.sandbox_profile, None);
     assert_eq!(minimal.reasoning_effort, None);
-    assert_eq!(minimal.mode, None);
     assert_eq!(minimal.effective_context_window, None);
 }
 
@@ -344,7 +342,6 @@ fn native_session_settings_patch_is_partial() {
     assert_eq!(patch.permission_profile, None);
     assert_eq!(patch.sandbox_profile.as_deref(), Some("strict"));
     assert_eq!(patch.reasoning_effort, None);
-    assert_eq!(patch.mode, None);
     assert_eq!(patch.effective_context_window, None);
     assert_eq!(
         serde_json::to_value(&patch).expect("serialize"),
@@ -445,7 +442,6 @@ fn native_turn_started_identity_wire() {
                 variant: None,
                 reasoning_effort: None,
             },
-            collaboration_mode: None,
             started_at: Utc::now(),
             completed_at: None,
             error: None,

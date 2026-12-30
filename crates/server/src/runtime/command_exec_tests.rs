@@ -181,7 +181,6 @@ async fn host_bash_tasks_list_and_read_after_python_forgets_handle() {
     use devo_core::tools::contracts::ToolBudgets;
     use devo_core::tools::host_bash::{self, SandboxRetry};
     use devo_core::tools::{ToolAgentScope, ToolCallId, ToolContext};
-    use devo_protocol::CollaborationMode;
     use tokio_util::sync::CancellationToken;
 
     let home = tempfile::tempdir().unwrap();
@@ -201,7 +200,6 @@ async fn host_bash_tasks_list_and_read_after_python_forgets_handle() {
         },
         cancel_token: CancellationToken::new(),
         agent_scope: ToolAgentScope::Parent,
-        collaboration_mode: CollaborationMode::Build,
         agent_coordinator: None,
         client_filesystem: None,
         file_read_ledger: None,

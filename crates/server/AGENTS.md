@@ -5,7 +5,7 @@ The server runtime uses **one session actor per session**. Durable session state
 ### Ownership and actor boundaries
 
 - **Mutate durable session state only through `SessionHandle` → `SessionCommand`.** Do not reach into `SessionActorState` from handlers or turn tasks except inside the actor loop or via explicit snapshot/command APIs.
-- **Actor mailbox commands must be short.** No unbounded I/O (`query()`, tool waits, client reverse-RPC) inside the actor task. See `L2-DES-SERVER-002`.
+- **Actor mailbox commands must be short.** No unbounded I/O (`query()`, tool waits, client reverse-RPC) inside the actor task.
 - **Turns execute on a spawned task** with a checked-out `TurnWorkingSet`. Checkout / `MergeTurn` are the only turn↔actor crossings for conversation ownership.
 - **`ActiveTurnRegistry` is the single source for in-flight turn execution handles** (cancel tokens, abort handles, connection routing, spawn snapshots, active stream state). Register on turn start. Retain stream/spawn mirrors and turn metadata until merge; use one `clear_active_turn_runtime_handles` after merge to release admission and consume an explicit pending goal activation atomically.
 - **Use `turn_lifecycle` helpers** (`register_active_turn_execution`, `spawn_active_turn_task`, `signal_active_turn_interrupt`) instead of touching `ActiveTurnRegistry` fields ad hoc from handlers.
@@ -31,8 +31,8 @@ The server runtime uses **one session actor per session**. Durable session state
 ### Queues
 
 - **`pending_turn_queue`:** user-visible queued turns while a session is busy. Enqueue via shared mutex or `SessionHandle::enqueue_pending_turn_input`.
-- **`steer_input_queue`:** input for injection into an active turn. Active-turn handlers mutate it through the reservation snapshot's shared mutex; finalization either consumes it or degrades unconsumed input to `pending_turn_queue`.
-- **After dequeuing,** broadcast queue updates and start the next turn from a spawned task (`chain_queued_followup_turn` / `spawn_next_turn_from_queue`).
+- **`steer_input_queue`:** turn-owned, materialized input staged for prompt inclusion. Finalization clears staging. Only Turn Recovery may continue committed input missing from a checkpoint.
+- **After ownership transfer,** emit `Dequeued` only after the ordinary user record and receipt have committed, or the exceptional execution receipt is durable. Start queued turns through `spawn_next_turn_from_queue`.
 
 ### Tests
 

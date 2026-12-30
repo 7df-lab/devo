@@ -38,7 +38,7 @@ const nativeSession = {
 	archived: false,
 	ephemeral: false,
 	model: { provider: "unknown", model: "test-model", reasoningEffort: "high" },
-	settings: { permissionProfile: "default", mode: "plan", reasoningEffort: "high" },
+	settings: { permissionProfile: "default", reasoningEffort: "high" },
 	preview: "",
 	queuedCount: 0,
 	usage: {
@@ -143,7 +143,6 @@ describe("subscription replay forward compatibility", () => {
 			reasoningEffort: "high",
 		})
 		expect(session.settings).toEqual({
-			mode: "plan",
 			reasoningEffort: "high",
 			permissionProfile: "default",
 		})
@@ -159,7 +158,7 @@ describe("subscription replay forward compatibility", () => {
 					sessionId: "session-1",
 					expectedVersion: 0,
 					model: { provider: "", model: "test-model" },
-					settings: { reasoningEffort: "high", mode: "plan" },
+					settings: { reasoningEffort: "high", permissionProfile: "autoReview" },
 				})
 				return { session: nativeSession }
 			}
@@ -171,7 +170,7 @@ describe("subscription replay forward compatibility", () => {
 			sessionId: "session-1",
 			modelID: "test-model",
 			reasoningEffort: "high",
-			mode: "plan",
+			permissionProfile: "autoReview",
 		})
 		expect(
 			transport.requests.some((request) => request.method === "session/metadata/update"),
@@ -213,7 +212,7 @@ describe("subscription replay forward compatibility", () => {
 			}
 			if (method === "session/metadata/update") {
 				const request = params as { settings?: Record<string, string> }
-				if (!request.settings?.mode) await firstRequest
+				if (!request.settings?.permissionProfile) await firstRequest
 				return {
 					session: {
 						...nativeSession,
@@ -227,13 +226,13 @@ describe("subscription replay forward compatibility", () => {
 		const client = createDevoClient({ directory: "/repo", transport })
 		const first = client.session.updateSettings({ sessionId: "session-1", modelID: "model-a" })
 		await Promise.resolve()
-		const second = client.session.updateSettings({ sessionId: "session-1", mode: "plan" })
+		const second = client.session.updateSettings({ sessionId: "session-1", permissionProfile: "autoReview" })
 		releaseFirst?.()
 		await Promise.all([first, second])
 
 		const updates = transport.requests.filter((request) => request.method === "session/metadata/update")
 		expect(updates).toHaveLength(2)
-		expect(updates[1]?.params).toMatchObject({ settings: { mode: "plan" } })
+		expect(updates[1]?.params).toMatchObject({ settings: { permissionProfile: "autoReview" } })
 		expect("model" in (updates[1]?.params ?? {})).toBe(false)
 	})
 

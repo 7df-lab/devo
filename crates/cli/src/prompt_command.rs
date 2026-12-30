@@ -109,8 +109,7 @@ pub(crate) async fn run_prompt(
         let (kernel, _, imports) = handlers::ensure_kernel_with_skills(
             &None,
             &cwd,
-            None,
-            devo_protocol::CollaborationMode::Build,
+            /*session_dir*/ None,
             &python_skills,
         )
         .await?;
@@ -133,7 +132,6 @@ pub(crate) async fn run_prompt(
             turn_id: None,
             cwd: cwd.clone(),
             agent_scope: devo_core::tools::ToolAgentScope::Parent,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
             agent_coordinator: None,
             client_filesystem: None,
             file_read_ledger: std::sync::Arc::new(devo_core::tools::FileReadLedger::new()),

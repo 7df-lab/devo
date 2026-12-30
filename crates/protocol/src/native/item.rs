@@ -117,7 +117,7 @@ pub enum Item {
         /// Tool-call id when this plan item came from an `update_plan` call.
         /// Clients key the running tool row by call id; without it the plan
         /// completion cannot be correlated and the row stays open forever.
-        /// `None` for proposed-plan markdown (plan mode) and legacy persisted
+        /// `None` for legacy proposals and persisted
         /// items written before the field existed.
         #[schemars(rename = "callId")]
         #[ts(rename = "callId")]
@@ -224,9 +224,9 @@ pub enum Item {
     },
 
     // ── Interaction ──
-    /// One logical approval interaction = one item (merges the legacy
-    /// `ApprovalRequest` + `ApprovalDecision` pair); `decision = None` is the
-    /// waiting state, filled in place on response.
+    /// One approval and its eventual decision share an item. Only a live
+    /// control request can accept a decision. An interrupted item can have
+    /// no decision and remains historical after restart.
     Approval {
         #[schemars(rename = "approvalId")]
         #[ts(rename = "approvalId")]
@@ -262,8 +262,9 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<ApprovalDecision>,
     },
-    /// Structured questions from a tool (options/forms). Must be persisted so
-    /// pending questions survive reconnect/resume and remain answerable.
+    /// A structured question stays answerable across reconnection only while
+    /// its execution is waiting. Stop or process loss interrupts the item.
+    /// Explicit recovery can issue a fresh request with a new identity.
     UserInputRequest {
         #[schemars(rename = "requestId")]
         #[ts(rename = "requestId")]
@@ -474,9 +475,9 @@ pub enum UserMessageEntry {
     /// Submitted while idle; immediately started a new turn.
     #[default]
     TurnStart,
-    /// Submitted while busy into the queue; started its own turn when drained.
+    /// Queued input that starts a new turn when dequeued.
     Queue,
-    /// Injected into a running turn (including promotion from the queue).
+    /// Delivered to the active turn at an eligible model boundary.
     Steer,
 }
 

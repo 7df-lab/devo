@@ -151,7 +151,7 @@ async fn assert_queued_turn_interrupt(queued_start: QueuedStart) -> Result<()> {
             match queued_start {
                 QueuedStart::AfterFirstTurn
                     if value["method"] == "queue/updated"
-                        && value["params"]["change"] == "drained" =>
+                        && value["params"]["change"] == "dequeued" =>
                 {
                     return Ok(value["params"]["startedTurnId"].clone());
                 }
@@ -224,7 +224,7 @@ async fn assert_queued_turn_interrupt(queued_start: QueuedStart) -> Result<()> {
 }
 
 #[tokio::test]
-async fn session_interrupt_cancels_a_drained_followup_turn() -> Result<()> {
+async fn session_interrupt_cancels_a_dequeued_followup_turn() -> Result<()> {
     assert_queued_turn_interrupt(QueuedStart::AfterFirstTurn).await
 }
 
@@ -337,7 +337,7 @@ async fn queued_session_commands_run_at_the_idle_head_before_later_input() -> Re
     );
 
     provider.finish_first.add_permits(1);
-    let mut drained = Vec::new();
+    let mut dequeued = Vec::new();
     let mut compaction = None;
     let mut echoed = Vec::new();
     let mut refinement_finished = false;
@@ -374,7 +374,7 @@ async fn queued_session_commands_run_at_the_idle_head_before_later_input() -> Re
                         .is_none()
                 );
             }
-            if event["method"] == "queue/updated" && p["change"] == "drained" {
+            if event["method"] == "queue/updated" && p["change"] == "dequeued" {
                 let id = p["queueItemId"].clone();
                 if id == queue_ids[0] {
                     assert_eq!(compaction, Some(p["startedTurnId"].clone()));
@@ -385,8 +385,8 @@ async fn queued_session_commands_run_at_the_idle_head_before_later_input() -> Re
                         "refinement must finish before starting the next input"
                     );
                 }
-                drained.push(id);
-                if drained.len() == 3 {
+                dequeued.push(id);
+                if dequeued.len() == 3 {
                     break;
                 }
             }
@@ -394,7 +394,7 @@ async fn queued_session_commands_run_at_the_idle_head_before_later_input() -> Re
     })
     .await
     .context("queued commands and edited follow-up did not drain")?;
-    assert_eq!(drained, queue_ids);
+    assert_eq!(dequeued, queue_ids);
     assert_eq!(
         echoed,
         vec![

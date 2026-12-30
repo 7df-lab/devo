@@ -63,9 +63,8 @@ fn usage_record_is_appended_to_the_session_rollout() {
     ledger
         .record(
             "test-call",
-            &RuntimeCallContext::new(session_id, None, UsagePurpose::TitleGeneration),
-            "test-provider",
-            &request,
+            &RuntimeCallContext::new(MeteredCall::TitleGeneration { session_id }),
+            &model_binding("test-provider", &request),
             UsageCallOutcome::Succeeded,
             Some(&usage),
         )
@@ -163,14 +162,17 @@ impl Fixture {
     ) {
         let context = RuntimeCallContext {
             parent,
-            ..RuntimeCallContext::new(session, Some(turn), UsagePurpose::TurnQuery)
+            call: MeteredCall::TurnQuery {
+                session_id: session,
+                turn_id: turn,
+            },
         };
+        let request = request();
         self.ledger
             .record(
                 &Uuid::now_v7().to_string(),
                 &context,
-                "test",
-                &request(),
+                &model_binding("test", &request),
                 UsageCallOutcome::Succeeded,
                 Some(&usage),
             )
@@ -246,14 +248,15 @@ fn instrument(
     events: Vec<Result<StreamEvent>>,
     pending: bool,
 ) -> Arc<dyn ModelProviderSDK> {
-    f.ledger.instrumented_provider(
+    f.ledger.metered_provider(
         Arc::new(ScriptedProvider {
             events: std::sync::Mutex::new(Some(events)),
             pending,
         }),
-        f.session.id,
-        Some(turn),
-        UsagePurpose::TurnQuery,
+        MeteredCall::TurnQuery {
+            session_id: f.session.id,
+            turn_id: turn,
+        },
     )
 }
 
@@ -400,26 +403,36 @@ fn records_are_idempotent_and_overhead_is_counted_without_changing_context() {
     let turn = TurnId::new();
     f.record(f.session.id, turn, reported(100, 20), None);
     let query_context = f.ledger.latest_query(f.session.id);
-    for purpose in [
-        UsagePurpose::AutoReview,
-        UsagePurpose::Compaction,
-        UsagePurpose::TitleGeneration,
-        UsagePurpose::Refine,
-        UsagePurpose::PythonCellWatch,
+    let request = request();
+    let model = model_binding("test", &request);
+    for call in [
+        MeteredCall::AutoReview {
+            session_id: f.session.id,
+            turn_id: turn,
+        },
+        MeteredCall::Compaction {
+            session_id: f.session.id,
+            turn_id: turn,
+        },
+        MeteredCall::TitleGeneration {
+            session_id: f.session.id,
+        },
+        MeteredCall::Refine {
+            session_id: f.session.id,
+        },
+        MeteredCall::PythonCellWatch {
+            session_id: f.session.id,
+            turn_id: turn,
+        },
     ] {
-        let context = RuntimeCallContext::new(
-            f.session.id,
-            (purpose != UsagePurpose::TitleGeneration).then_some(turn),
-            purpose,
-        );
+        let context = RuntimeCallContext::new(call);
         let id = Uuid::now_v7().to_string();
         for _ in 0..2 {
             f.ledger
                 .record(
                     &id,
                     &context,
-                    "test",
-                    &request(),
+                    &model,
                     UsageCallOutcome::Succeeded,
                     Some(&reported(1, 2)),
                 )
@@ -440,11 +453,11 @@ fn records_are_idempotent_and_overhead_is_counted_without_changing_context() {
     assert_eq!(
         f.ledger.turn_usage(f.session.id, turn).overhead,
         UsageTotals {
-            input_tokens: 4,
-            output_tokens: 8,
-            total_tokens: 12,
-            call_count: 4,
-            metered_call_count: 4,
+            input_tokens: 3,
+            output_tokens: 6,
+            total_tokens: 9,
+            call_count: 3,
+            metered_call_count: 3,
             ..UsageTotals::default()
         }
     );

@@ -6,31 +6,39 @@ impl Database {
         &self,
         session_id: &SessionId,
         key: &str,
-    ) -> Result<Option<(QueueItemId, Option<TurnId>)>> {
+    ) -> Result<Option<(ItemId, Option<TurnId>)>> {
         use rusqlite::OptionalExtension;
         let conn = self.conn.lock().expect("database mutex poisoned");
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_receipts')", [], |row| row.get(0))?;
-        if !exists {
-            return Ok(None);
-        }
-        Ok(conn.query_row("SELECT r.pending_input_id, c.turn_id FROM inbox_receipts r LEFT JOIN queue_steer_receipts c ON r.session_id=c.session_id AND r.pending_input_id=c.pending_input_id WHERE r.session_id=?1 AND r.event_key=?2",
-            params![session_id.as_str(), key], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
-            .optional()?.map(|(item, turn)| (QueueItemId::from_string(item), turn.map(TurnId::from_string))))
+        Ok(conn
+            .query_row(
+                "SELECT pending_input_id, delivered_turn_id FROM inbox_receipts
+             WHERE session_id=?1 AND event_key=?2",
+                params![session_id.as_str(), key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .map(|(item, turn)| (ItemId::from_string(item), turn.map(TurnId::from_string))))
     }
 
     pub fn admit_inbox(&self, session_id: &SessionId, item: &PendingInputItem) -> Result<bool> {
+        self.admit_with_effect(session_id, item, AdmissionEffect::Preserve)
+    }
+
+    pub(crate) fn admit_with_effect(
+        &self,
+        session_id: &SessionId,
+        item: &PendingInputItem,
+        effect: AdmissionEffect,
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS inbox_receipts (
-            session_id TEXT NOT NULL, event_key TEXT NOT NULL,
-            pending_input_id TEXT NOT NULL, PRIMARY KEY(session_id, event_key)
-        )",
-        )?;
         let event_key = item.admission_key();
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO inbox_receipts VALUES (?1,?2,?3)",
-            params![session_id.as_str(), event_key, item.id.to_string()],
+            "INSERT INTO inbox_receipts(session_id,event_key,pending_input_id)
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                 SELECT 1 FROM inbox_consumptions WHERE session_id=?1 AND event_key=?2)
+             ON CONFLICT(session_id,event_key) DO NOTHING",
+            params![session_id.as_str(), event_key, item.id.as_str()],
         )?;
         if inserted == 0 {
             return Ok(false);
@@ -40,8 +48,11 @@ impl Database {
             (session_id,queue_type,kind,content,pending_input_id,metadata,created_at,position)
             SELECT ?1,'turn',?2,?3,?4,?5,?6,
             (SELECT COALESCE(MAX(position),0)+1 FROM pending_messages WHERE session_id=?1 AND queue_type IN ('turn','steer'))",
-            params![session_id.as_str(),kind,content,item.id.to_string(),
+            params![session_id.as_str(),kind,content,item.id.as_str(),
                 item.metadata.as_ref().map(serde_json::Value::to_string),item.created_at.timestamp()])?;
+        if let AdmissionEffect::Human { supersedes } = effect {
+            Self::authorize_fifo(&tx, *session_id, supersedes)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -52,6 +63,64 @@ mod tests {
     use super::*;
     use devo_protocol::PendingInputKind;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn fresh_admission_is_one_durable_decision_even_if_acknowledgement_is_lost() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("admission.db");
+        let db = Database::open(path.clone())?;
+        let session = SessionId::new();
+        let stopped = TurnId::new();
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO sessions (id,cwd,created_at,updated_at) VALUES (?1,'.',0,0)",
+            [session.as_str()],
+        )?;
+        db.pause_inbox(session, Some(stopped))?;
+        let item = PendingInputItem::new(
+            PendingInputKind::UserText {
+                text: "fresh".into(),
+            },
+            Some(serde_json::json!({"clientUserMessageId":"stable"})),
+            chrono::Utc::now(),
+        );
+        let effect = AdmissionEffect::Human {
+            supersedes: Some(stopped),
+        };
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_release BEFORE DELETE ON inbox_pause BEGIN SELECT RAISE(ABORT, 'test'); END;"
+        )?;
+        assert!(db.admit_with_effect(&session, &item, effect).is_err());
+        assert!(db.stopped_turn(session, stopped)?);
+        assert!(!db.recovery_superseded(session, stopped)?);
+        assert_eq!(db.inbox_receipt(&session, &item.admission_key())?, None);
+        assert!(db.list_pending(&session, QueueType::Turn)?.is_empty());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_release;")?;
+        assert!(db.admit_with_effect(&session, &item, effect)?);
+        drop(db);
+        let db = Database::open(path)?;
+        assert!(!db.inbox_paused(session)?);
+        assert!(db.recovery_superseded(session, stopped)?);
+        let next_stop = TurnId::new();
+        db.pause_inbox(session, Some(next_stop))?;
+        assert!(!db.admit_with_effect(
+            &session,
+            &item,
+            AdmissionEffect::Human {
+                supersedes: Some(next_stop)
+            }
+        )?);
+        assert!(db.stopped_turn(session, next_stop)?);
+        assert!(!db.recovery_superseded(session, next_stop)?);
+        let pending = db.list_pending(&session, QueueType::Turn)?;
+        assert_eq!(
+            pending.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![item.id]
+        );
+        Ok(())
+    }
 
     #[test]
     fn admission_after_archiving_ambiguous_claim_preserves_fifo() {

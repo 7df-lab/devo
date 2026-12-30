@@ -14,6 +14,15 @@ pub use snapshot::ExecutionReplaySnapshot;
 #[error("failed to persist model-call accounting: {0:#}")]
 pub struct ModelCallPersistenceError(#[source] pub anyhow::Error);
 
+/// Returns whether an error chain contains a local model-call accounting write
+/// failure. Retrying the remote request cannot repair this failure and may
+/// duplicate a request that already succeeded.
+pub fn is_model_call_persistence_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<ModelCallPersistenceError>())
+}
+
 /// One atomic execution fact. Calls are accepted only after complete model assembly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -38,6 +47,10 @@ pub enum ExecutionRecord {
     },
     PromptCheckpoint {
         items: Vec<ResponseItem>,
+        /// Cumulative input identities in incorporation order, independent of
+        /// how many prompt parts each input produced or compaction retained.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        incorporated_input_ids: Vec<devo_protocol::native::ids::ItemId>,
         /// Absolute indices of resolved human input parts in the resulting prompt.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         turn_input_indices: Vec<usize>,
@@ -53,6 +66,10 @@ pub enum ExecutionRecord {
     LegCheckpoint {
         from: usize,
         items: Vec<ResponseItem>,
+        /// Cumulative input identities in incorporation order, independent of
+        /// how many prompt parts each input produced or compaction retained.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        incorporated_input_ids: Vec<devo_protocol::native::ids::ItemId>,
         /// Absolute indices of resolved human input parts in the resulting prompt.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         turn_input_indices: Vec<usize>,
@@ -110,10 +127,16 @@ pub struct RecoveryState {
     pub idempotency_key: Option<String>,
 }
 
-/// User direction durably accepted with a recovery revision. The next prompt
-/// checkpoint acknowledges that these inputs have been installed in context.
+/// Resolved input captured with a durable Inbox delivery. The next checkpoint
+/// includes its item ID once the prompt contains its resolved parts. Older
+/// journals also embed this payload in accepted recovery directives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryInput {
+    /// When present, the issuing service must confirm this exact item against
+    /// the command receipt before installing a replayed instruction. Older
+    /// turn/resume records committed the instruction with the journal alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_key: Option<String>,
     pub item_id: devo_protocol::native::ids::ItemId,
     pub content: Vec<devo_protocol::native::item::UserInput>,
     pub prompt_text: String,
@@ -151,9 +174,12 @@ pub struct ExecutionReplay {
     pub completed: bool,
     pub stop_reason: Option<crate::StopReason>,
     pub recovery: Option<RecoveryState>,
+    /// Legacy directives accepted before recovery became argument-free.
     pub recovery_inputs: Vec<RecoveryInput>,
     pub items: Vec<ResponseItem>,
     pub has_checkpoint: bool,
+    #[serde(default)]
+    pub incorporated_input_ids: Vec<devo_protocol::native::ids::ItemId>,
     pub turn_input_indices: Vec<usize>,
     committed: std::collections::HashMap<String, ResponseItem>,
 }
@@ -219,8 +245,10 @@ impl ExecutionReplay {
             ExecutionRecord::PromptCheckpoint {
                 items,
                 counters,
+                incorporated_input_ids,
                 turn_input_indices,
             } => {
+                self.record_incorporated_inputs(incorporated_input_ids)?;
                 self.turn_input_indices.clone_from(turn_input_indices);
                 self.counters.clone_from(counters);
                 self.items.clone_from(items);
@@ -232,6 +260,7 @@ impl ExecutionReplay {
                 from,
                 items,
                 counters,
+                incorporated_input_ids,
                 turn_input_indices,
             } => {
                 anyhow::ensure!(
@@ -239,6 +268,7 @@ impl ExecutionReplay {
                     "leg checkpoint base {from} exceeds replay length {}",
                     self.items.len()
                 );
+                self.record_incorporated_inputs(incorporated_input_ids)?;
                 self.turn_input_indices.clone_from(turn_input_indices);
                 self.counters.clone_from(counters);
                 self.items.truncate(*from);
@@ -279,6 +309,29 @@ impl ExecutionReplay {
             self.committed.insert(key, item.clone());
         }
         Ok(())
+    }
+
+    fn record_incorporated_inputs(
+        &mut self,
+        ids: &[devo_protocol::native::ids::ItemId],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            ids.starts_with(&self.incorporated_input_ids)
+                && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len(),
+            "prompt checkpoint lost, reordered or repeated an incorporated input"
+        );
+        ids.clone_into(&mut self.incorporated_input_ids);
+        Ok(())
+    }
+
+    /// These IDs cannot be dispatched again in this turn. Use acknowledged
+    /// intent/outcome facts because compaction can remove calls from the prompt.
+    pub(crate) fn reserved_tool_ids(&self) -> std::collections::HashSet<String> {
+        self.committed
+            .values()
+            .filter_map(|item| item.tool_call_id().or_else(|| item.tool_call_output_id()))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Missing outcomes are uncertainty reports, never instructions to rerun.
@@ -519,6 +572,53 @@ mod tests {
         replay
     }
 
+    #[test]
+    fn checkpoints_retain_incorporated_message_identity_when_prompt_parts_are_identical() {
+        use serde_json::json;
+        let ids = [
+            devo_protocol::native::ids::ItemId::new(),
+            devo_protocol::native::ids::ItemId::new(),
+        ];
+        let part = ResponseItem::Message(crate::Message::user("same text"));
+        let full =
+            json!({"type":"promptCheckpoint","items":[part],"incorporated_input_ids":[ids[0]]});
+        let delta =
+            json!({"type":"legCheckpoint","from":1,"items":[part],"incorporated_input_ids":ids});
+        let records = [full, delta].map(|record| serde_json::from_value(record).unwrap());
+        let replay = replay_of(&records);
+        assert_eq!(replay.incorporated_input_ids, ids);
+        assert_eq!(replay.items, vec![part.clone(), part]);
+    }
+
+    #[test]
+    fn checkpoint_cannot_revoke_reorder_or_duplicate_incorporated_ids() {
+        let first = devo_protocol::ItemId::new();
+        let second = devo_protocol::ItemId::new();
+        let checkpoint = |ids| ExecutionRecord::PromptCheckpoint {
+            items: Vec::new(),
+            incorporated_input_ids: ids,
+            turn_input_indices: Vec::new(),
+            counters: None,
+        };
+        let mut replay = replay_of(&[checkpoint(vec![first, second])]);
+        let original = replay.clone();
+        for ids in [vec![first], vec![second, first], vec![first, second, first]] {
+            assert!(replay.apply(&checkpoint(ids)).is_err());
+            assert_eq!(replay, original);
+        }
+    }
+
+    #[test]
+    fn legacy_checkpoint_without_id_metadata_replays() {
+        let record = serde_json::from_value(serde_json::json!({
+            "type":"promptCheckpoint", "items":[], "turn_input_indices":[]
+        }))
+        .unwrap();
+        let replay = replay_of(&[record]);
+        assert!(replay.has_checkpoint);
+        assert!(replay.incorporated_input_ids.is_empty());
+    }
+
     /// A delta checkpoint replays to exactly the state of the equivalent
     /// full checkpoint — replay consumers cannot tell the encodings apart.
     #[test]
@@ -527,11 +627,13 @@ mod tests {
         let tail = vec![call_item("c")];
         let delta_replay = replay_of(&[
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: prompt_a.clone(),
                 counters: None,
             },
             ExecutionRecord::LegCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 from: prompt_a.len(),
                 items: tail,
@@ -539,6 +641,7 @@ mod tests {
             },
         ]);
         let full_replay = replay_of(&[ExecutionRecord::PromptCheckpoint {
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: Vec::new(),
             items: vec![call_item("a"), call_item("b"), call_item("c")],
             counters: None,
@@ -552,11 +655,13 @@ mod tests {
     fn leg_checkpoint_replaces_tail_not_appends() {
         let replay = replay_of(&[
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: vec![call_item("a"), call_item("b"), call_item("c")],
                 counters: None,
             },
             ExecutionRecord::LegCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 from: 1,
                 items: vec![call_item("x")],
@@ -571,11 +676,13 @@ mod tests {
     #[test]
     fn leg_checkpoint_beyond_replay_length_is_rejected() {
         let mut replay = replay_of(&[ExecutionRecord::PromptCheckpoint {
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: Vec::new(),
             items: vec![call_item("a")],
             counters: None,
         }]);
         let result = replay.apply(&ExecutionRecord::LegCheckpoint {
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: Vec::new(),
             from: 5,
             items: vec![call_item("b")],
@@ -648,6 +755,7 @@ mod tests {
                 calls: vec![call_item("a")],
             },
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: vec![call_item("a"), call_item("b")],
                 counters: Some(ExecutionCounters {
@@ -662,6 +770,7 @@ mod tests {
                 }),
             },
             ExecutionRecord::LegCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 from: 1,
                 items: vec![call_item("x")],
@@ -757,17 +866,20 @@ mod tests {
                 calls: vec![call_item("before")],
             },
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: vec![call_item("first"), call_item("second")],
                 counters: Some(counters(2)),
             },
             ExecutionRecord::LegCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 from: 1,
                 items: vec![call_item("delta")],
                 counters: Some(counters(3)),
             },
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: vec![call_item("final")],
                 counters: Some(counters(4)),
@@ -864,11 +976,13 @@ mod tests {
             last_turn_tokens: total,
         };
         let checkpoint = |names: &[&str], total: usize| ExecutionRecord::PromptCheckpoint {
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: Vec::new(),
             items: names.iter().map(|name| call_item(name)).collect(),
             counters: Some(counters(total)),
         };
         let item_line = crate::RolloutLine::Item {
+            delivery: None,
             v: 2,
             timestamp: now,
             item: ItemEnvelope {
@@ -972,6 +1086,7 @@ mod tests {
                 seq: 0,
                 entry: InternalRecord::Execution {
                     record: ExecutionRecord::PromptCheckpoint {
+                        incorporated_input_ids: Vec::new(),
                         turn_input_indices: Vec::new(),
                         items: vec![call_item("a")],
                         counters: None,

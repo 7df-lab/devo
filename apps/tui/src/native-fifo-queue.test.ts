@@ -71,7 +71,10 @@ test("accepted steering remains visible until server consumption; editing never 
     assert.deepEqual(await conn.getQueue(), { steering: ["first", "third"], followUp: ["second"], ordered });
     assert.equal(await conn.mutateQueuedMessage("steering", 1, "third", { type: "move", direction: -1 }), "rejected");
     assert.equal(await conn.mutateQueuedMessage("steering", 1, "third", { type: "delete", queueItemId: "already-consumed" }), "rejected");
-    assert.equal(await conn.mutateQueuedMessage("steering", 1, "third", { type: "replace", text: "edit third", lane: "steering" }), "applied");
+    // The same text and lane index can belong to a new item after a dequeue.
+    assert.equal(await conn.mutateQueuedMessage("steering", 1, "third", { type: "delete" }), "rejected");
+    assert.equal(await conn.mutateQueuedMessage("steering", 1, "third", { type: "replace", text: "stale edit", lane: "steering" }), "rejected");
+    assert.equal(await conn.mutateQueuedMessage("steering", 1, "third", { type: "replace", queueItemId: "c", text: "edit third", lane: "steering" }), "applied");
     const update = requests.find(r => r.method === "session/queue/update");
     assert.equal(update?.params.queueItemId, "c");
     assert.equal(requests.some(r => r.method === "session/queue/remove"), false);

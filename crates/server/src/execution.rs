@@ -11,7 +11,6 @@ use devo_core::AppConfigStore;
 use devo_core::normalize_native_path;
 use lru::LruCache;
 use tokio::sync::Mutex;
-use tokio::sync::oneshot;
 
 use devo_core::McpManager;
 use devo_core::ModelCatalog;
@@ -21,10 +20,8 @@ use devo_core::SkillError;
 #[cfg(test)]
 use devo_core::TurnConfig;
 use devo_core::tools::ToolRegistry;
-use devo_protocol::ApprovalDecisionValue;
 use devo_protocol::PendingInputItem;
-use devo_protocol::RequestUserInputResponse;
-use devo_protocol::native::ids::{SessionId, TurnId};
+use devo_protocol::native::ids::TurnId;
 use devo_provider::ProviderRouter;
 
 use crate::SkillRecord;
@@ -70,8 +67,6 @@ pub(crate) fn sandbox_bypass_key_from_pending(
 }
 
 pub(crate) struct PendingApproval {
-    pub(crate) owner_session_id: SessionId,
-    pub(crate) turn_id: TurnId,
     pub(crate) tool_name: String,
     pub(crate) resource: Option<devo_safety::ResourceKind>,
     pub(crate) path: Option<PathBuf>,
@@ -82,27 +77,6 @@ pub(crate) struct PendingApproval {
     pub(crate) command: Option<String>,
     pub(crate) cwd: PathBuf,
     pub(crate) sandbox_permissions: String,
-    pub(crate) persisted: Option<PersistedLivingItem>,
-    pub(crate) tx: oneshot::Sender<ApprovalDecisionValue>,
-    /// Durable resume snapshot when the turn blocks on approval.
-    pub(crate) checkpoint: Option<devo_core::TurnApprovalCheckpointRecordedRecord>,
-}
-
-pub(crate) struct PendingUserInput {
-    pub(crate) owner_session_id: SessionId,
-    pub(crate) turn_id: TurnId,
-    /// The questions the tool asked; kept so subscription snapshots can
-    /// rebuild the waiting `UserInputRequest` item (08 §4).
-    pub(crate) questions: Vec<devo_protocol::RequestUserInputQuestion>,
-    pub(crate) persisted: Option<PersistedLivingItem>,
-    pub(crate) tx: oneshot::Sender<RequestUserInputResponse>,
-}
-
-#[derive(Clone)]
-pub(crate) struct PersistedLivingItem {
-    pub(crate) item_id: devo_protocol::native::ids::ItemId,
-    pub(crate) seq: u64,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -632,8 +606,8 @@ invocation_method = "openai_chat_completions"
             .expect("load workspace context");
 
         assert!(Arc::ptr_eq(
-            &context.provider,
-            &deps.process_context.provider
+            context.default_provider_for_tests(),
+            deps.process_context.default_provider_for_tests()
         ));
         assert!(Arc::ptr_eq(
             &context.provider_router(),
@@ -688,7 +662,7 @@ proxy_url = "http://workspace-proxy.example:8080"
             .await
             .expect("load workspace context");
 
-        assert_eq!(context.provider.name(), "openai");
+        assert_eq!(context.default_provider_for_tests().name(), "openai");
 
         let _ = std::fs::remove_dir_all(workspace);
     }

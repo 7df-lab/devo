@@ -84,33 +84,11 @@ fn apply_at_boundary_persists_jsonl() {
         trajectory_item_ids: Vec::new(),
     };
     assert!(schedule_refine_run(&id, &params, true, Some(dir.path())).scheduled);
-    let applied = apply_pending_refine_at_boundary(&id, dir.path(), false).expect("applied");
+    let applied = apply_pending_refine_at_boundary(&id, dir.path()).expect("applied");
     assert!(!applied.proposal.id.is_empty());
     let log = std::fs::read_to_string(devo_harness::refinements_log_path(dir.path())).unwrap();
     assert!(log.contains(&applied.proposal.id));
     assert!(!peek_pending_refine(&id));
-}
-
-/// Verifies: Plan Mode holds autonomous pending without applying.
-#[test]
-fn plan_mode_defers_autonomous_apply() {
-    let dir = tempfile::tempdir().unwrap();
-    let id = devo_protocol::native::ids::SessionId::from_string(format!("ses_{}", Uuid::new_v4()));
-    let settings = AutoRefineSettings {
-        turn_interval: 1,
-        ..AutoRefineSettings::default()
-    };
-    assert!(maybe_schedule_auto_refine(
-        &id,
-        &settings,
-        true,
-        false,
-        true,
-        Some(dir.path())
-    ));
-    assert!(apply_pending_refine_at_boundary(&id, dir.path(), true).is_none());
-    assert!(peek_pending_refine(&id));
-    clear_pending_refine(&id);
 }
 
 #[test]
@@ -354,7 +332,7 @@ fn rollback_restores_entries_and_missing_history_reports_failure() {
         trajectory_item_ids: Vec::new(),
     };
     assert!(schedule_refine_run(&id, &params, true, Some(dir.path())).scheduled);
-    let applied = apply_pending_refine_at_boundary(&id, dir.path(), false).unwrap();
+    let applied = apply_pending_refine_at_boundary(&id, dir.path()).unwrap();
     assert!(applied.failure.is_none());
     let params = SessionRefineRunParams {
         instructions: None,
@@ -362,13 +340,13 @@ fn rollback_restores_entries_and_missing_history_reports_failure() {
         ..params
     };
     assert!(schedule_refine_run(&id, &params, true, Some(dir.path())).scheduled);
-    let undone = apply_pending_refine_at_boundary(&id, dir.path(), false).unwrap();
+    let undone = apply_pending_refine_at_boundary(&id, dir.path()).unwrap();
     assert!(undone.failure.is_none());
     let state = HarnessState::load(&HarnessState::file_path(dir.path())).unwrap();
     assert!(state.entries["memory"].is_empty());
     assert_eq!(state.refinement_history.len(), 2);
     assert!(schedule_refine_run(&id, &params, true, Some(dir.path())).scheduled);
-    let duplicate = apply_pending_refine_at_boundary(&id, dir.path(), false).unwrap();
+    let duplicate = apply_pending_refine_at_boundary(&id, dir.path()).unwrap();
     assert!(
         matches!(duplicate.native_item(), Item::Warning { code, .. } if code == "refinement_not_applied")
     );
@@ -379,7 +357,7 @@ fn rollback_restores_entries_and_missing_history_reports_failure() {
 }
 
 #[test]
-fn manual_plan_mode_defers_and_mirror_failure_keeps_undo() {
+fn manual_mirror_failure_keeps_undo() {
     let dir = tempfile::tempdir().unwrap();
     let id = devo_protocol::native::ids::SessionId::new();
     let params = SessionRefineRunParams {
@@ -390,10 +368,9 @@ fn manual_plan_mode_defers_and_mirror_failure_keeps_undo() {
         trajectory_item_ids: Vec::new(),
     };
     assert!(schedule_refine_run(&id, &params, true, Some(dir.path())).scheduled);
-    assert!(apply_pending_refine_at_boundary(&id, dir.path(), true).is_none());
     assert!(!dir.path().join("harness").exists());
     std::fs::create_dir_all(devo_harness::refinements_log_path(dir.path())).unwrap();
-    let applied = apply_pending_refine_at_boundary(&id, dir.path(), false).unwrap();
+    let applied = apply_pending_refine_at_boundary(&id, dir.path()).unwrap();
     assert!(applied.failure.is_none());
     assert_eq!(
         HarnessState::load(&HarnessState::file_path(dir.path()))
@@ -593,12 +570,7 @@ async fn prepared_refine_defers_across_missing_inline_then_commits_once() {
         .await;
     assert!(
         runtime
-            .apply_pending_refine_at_boundary(
-                session_id,
-                &session_id,
-                temp.path(),
-                /*plan_mode*/ false
-            )
+            .apply_pending_refine_at_boundary(session_id, &session_id, temp.path(),)
             .await
             .is_none()
     );
@@ -613,12 +585,7 @@ async fn prepared_refine_defers_across_missing_inline_then_commits_once() {
     // No model is available in this fixture: success proves the completed plan
     // survived deferral rather than rerunning planning or applying twice.
     let applied = runtime
-        .apply_pending_refine_at_boundary(
-            session_id,
-            &session_id,
-            temp.path(),
-            /*plan_mode*/ false,
-        )
+        .apply_pending_refine_at_boundary(session_id, &session_id, temp.path())
         .await
         .unwrap();
     assert!(applied.failure.is_none());
@@ -630,12 +597,7 @@ async fn prepared_refine_defers_across_missing_inline_then_commits_once() {
     );
     assert!(
         runtime
-            .apply_pending_refine_at_boundary(
-                session_id,
-                &session_id,
-                temp.path(),
-                /*plan_mode*/ false
-            )
+            .apply_pending_refine_at_boundary(session_id, &session_id, temp.path(),)
             .await
             .is_none()
     );
@@ -716,12 +678,7 @@ async fn refine_requeue_recovers_boundary_that_already_observed_empty_pending() 
     let dir = temp.path().to_path_buf();
     let task = tokio::spawn(async move {
         task_runtime
-            .apply_pending_refine_at_boundary(
-                session_id,
-                &session_id,
-                &dir,
-                /*plan_mode*/ false,
-            )
+            .apply_pending_refine_at_boundary(session_id, &session_id, &dir)
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
@@ -732,12 +689,7 @@ async fn refine_requeue_recovers_boundary_that_already_observed_empty_pending() 
     runtime.unregister_active_stream(session_id).await;
     assert!(
         runtime
-            .apply_pending_refine_at_boundary(
-                session_id,
-                &session_id,
-                temp.path(),
-                /*plan_mode*/ false
-            )
+            .apply_pending_refine_at_boundary(session_id, &session_id, temp.path(),)
             .await
             .is_none()
     );

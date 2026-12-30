@@ -4,6 +4,7 @@ use super::super::compact_host::{
 use super::super::*;
 use std::panic::AssertUnwindSafe;
 
+use crate::usage_ledger::MeteredCall;
 use devo_protocol::approx_tokens_from_byte_count;
 use devo_protocol::native::item::CompactionTrigger;
 use futures::FutureExt;
@@ -191,7 +192,6 @@ impl ServerRuntime {
                     variant: turn_config.variant.clone(),
                     reasoning_effort: resolved_request.effective_reasoning_effort,
                 },
-                collaboration_mode: None,
                 started_at: now,
                 completed_at: None,
                 error: None,
@@ -464,7 +464,6 @@ impl ServerRuntime {
                         variant: turn_config.variant.clone(),
                         reasoning_effort: resolved_request.effective_reasoning_effort,
                     },
-                    collaboration_mode: None,
                     started_at: now,
                     completed_at: None,
                     error: None,
@@ -629,7 +628,7 @@ impl ServerRuntime {
             .unwrap_or_else(CancellationToken::new);
 
         // Snapshot under the gate, then release it before the model call so
-        // admission / queue / metadata RPCs stay responsive (L2-DES-SERVER-002).
+        // admission / queue / metadata RPCs stay responsive.
         let (items, token_info, model_slug, request_model, max_tokens, provider_route, budget) = {
             let _state_change_guard = session_handle.lock_state_change().await;
             let Some(runtime_session) = session_handle.export_runtime_session().await else {
@@ -719,7 +718,7 @@ impl ServerRuntime {
             output_tokens = token_info.output_tokens,
             "starting compaction summarization"
         );
-        let provider = self.usage_ledger.instrumented_provider(
+        let provider = self.usage_ledger.metered_provider(
             {
                 // Resolve provider without holding the session gate.
                 let Some(runtime_session) = session_handle.export_runtime_session().await else {
@@ -737,11 +736,12 @@ impl ServerRuntime {
                 };
                 runtime_session
                     .runtime_context
-                    .provider_for_route(provider_route)
+                    .raw_provider_for_route(provider_route)
             },
-            session_id,
-            Some(turn.turn_id()),
-            devo_protocol::native::usage::UsagePurpose::Compaction,
+            MeteredCall::Compaction {
+                session_id,
+                turn_id: turn.turn_id(),
+            },
         );
         let config = CompactionConfig {
             budget,

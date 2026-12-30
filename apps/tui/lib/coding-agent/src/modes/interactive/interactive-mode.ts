@@ -4449,6 +4449,9 @@ export class InteractiveMode {
 		text: string;
 		localImages: Array<{ path: string }>;
 	} {
+		// Preserve every argument for Native command validation, even when a
+		// text-only model would normally omit a local image attachment.
+		if (/^\/recover(?:\s|$)/iu.test(text.trimStart())) return { text, localImages: [] };
 		const ext = String.raw`png|jpe?g|gif|webp`;
 		const abs = String.raw`(?:~[/\\]|[A-Za-z]:[/\\]|\/)`;
 		// Prefer quoted paths; otherwise allow spaces until an image extension.
@@ -5284,7 +5287,8 @@ export class InteractiveMode {
 						if (generation !== this.sessionEventGeneration) return;
 						resetTimings();
 						this.resetSideQuestion();
-						this.resetExtensionUI();
+						// onBeforeSessionInvalidate closed the previous dialogs. The new
+						// subscription may already have issued a live request.
 						this.applyConnectionStateSnapshot(event.state);
 						this.resetCurrentSessionRenderState();
 						await measureAsync("replace.rebind_current_session", () => this.rebindCurrentSession());
@@ -7925,7 +7929,7 @@ export class InteractiveMode {
 			const pending = this.connectionState.sessionActions.pendingAgentMessages ?? 0;
 			const messages = pending ? ` · ${pending} agent message${pending === 1 ? "" : "s"} pending` : "";
 			this.queuedMessagesContainer.addChild(new Text(
-				theme.fg("warning", `Turn paused${messages}. /continue to resume, or send a message to continue with it.`),
+				theme.fg("warning", `Turn paused${messages}. /recover resumes work. A new message skips this turn and runs the queue.`),
 				1, 0,
 			));
 		}

@@ -18,11 +18,8 @@ Object.assign(globalThis, {
 const list = mock(async (_params: unknown) => ({ data: { entries: [] } }))
 const update = mock(async (_params: unknown) => ({}))
 const remove = mock(async (_params: unknown) => ({}))
-const accepted = { data: { outcome: "accepted" } }
-const steer = mock(async (_params: unknown) => accepted)
-const retry = mock(async (_params: unknown) => ({}))
 mock.module("../services/connection-manager", () => ({
-	getProjectClient: () => ({ session: { queue: { list, update, remove, steer, retry } } }),
+	getProjectClient: () => ({ session: { queue: { list, update, remove } } }),
 }))
 const { useComposerQueue } = await import("./use-composer-queue")
 let queue: ReturnType<typeof useComposerQueue>
@@ -31,7 +28,7 @@ let container: HTMLElement
 let store: ReturnType<typeof createStore>
 function Harness({ sessionId }: { sessionId: string }) {
 	queue = useComposerQueue(sessionId, "/repo")
-	return <ComposerStatusStack queueItems={queue.queueItems} onRetryQueueItem={queue.retryQueueItem} onRemoveQueueItem={queue.removeQueueItem} onEditQueueItem={queue.editQueueItem} onSteerQueueItem={queue.steerQueueItem} />
+	return <ComposerStatusStack queueItems={queue.queueItems} onRemoveQueueItem={queue.removeQueueItem} onEditQueueItem={queue.editQueueItem} onSteerQueueItem={queue.steerQueueItem} />
 }
 const entries: QueueWireEntry[] = ["first", "second", "third"].map((text, index) => ({
 	queueItemId: `queue-${index + 1}`,
@@ -54,10 +51,9 @@ async function navigate(sessionId: string) {
 	})
 }
 beforeEach(() => {
-	for (const fn of [list, update, remove, steer, retry]) fn.mockClear()
+	for (const fn of [list, update, remove]) fn.mockClear()
 	update.mockImplementation(async () => ({}))
 	remove.mockImplementation(async () => ({}))
-	steer.mockImplementation(async () => accepted)
 })
 afterEach(async () => { await act(async () => { root?.unmount() }) })
 afterAll(() => {
@@ -70,54 +66,47 @@ afterAll(() => {
 })
 
 describe("composer queue actions", () => {
-	test("reorders upward and downward using one-based Native positions", async () => {
+	test("edits text in place while stopped and never removes or resends it", async () => {
 		await mount()
-		await act(async () => { await queue.reorderQueueItem("queue-1", "queue-2") })
-		await act(async () => { await queue.reorderQueueItem("queue-1", "queue-3") })
-		await act(async () => { await queue.reorderQueueItem("queue-3", "queue-1") })
-		expect(update.mock.calls).toEqual([
-			[{ sessionId: "session-1", queueItemId: "queue-1", position: 2 }],
-			[{ sessionId: "session-1", queueItemId: "queue-1", position: 3 }],
-			[{ sessionId: "session-1", queueItemId: "queue-3", position: 1 }],
-		])
+		await act(async () => { store.set(sessionActiveTurnFamily("session-1"), null) })
+		await act(async () => { expect(await queue.editQueueItem(queue.queueItems[0], "fixed")).toBe(true) })
+		expect(update.mock.calls).toEqual([[{
+			sessionId: "session-1", queueItemId: "queue-1", parts: [{ type: "text", text: "fixed" }],
+		}]])
+		expect(remove.mock.calls).toEqual([])
 	})
 
 	test("steers by queue identity rather than the lossy text preview", async () => {
 		await mount([{ ...entries[0], input: [{ type: "image" }, { type: "skill" }] }])
 		await act(async () => { await queue.steerQueueItem(queue.queueItems[0]) })
-		expect([steer.mock.calls, remove.mock.calls]).toEqual([
-			[[{ sessionId: "session-1", queueItemId: "queue-1", expectedTurnId: "turn-1" }]],
+		expect([update.mock.calls, remove.mock.calls]).toEqual([
+			[[{ sessionId: "session-1", queueItemId: "queue-1", delivery: "steer" }]],
 			[],
 		])
 	})
 
-	test("reorders the original message if an earlier entry drains during dragging", async () => {
-		await mount()
-		await act(async () => { store.set(sessionQueueFamily("session-1"), entries.slice(1)) })
-		await act(async () => { await queue.reorderQueueItem("queue-2", "queue-3") })
+	test("can switch back to follow-up without promoting a locked command", async () => {
+		await mount([{ ...entries[0], delivery: "steer" }, { ...entries[1], deliveryLocked: true }])
+		await act(async () => {
+			await queue.steerQueueItem(queue.queueItems[0])
+			await queue.steerQueueItem(queue.queueItems[1])
+		})
 		expect(update.mock.calls).toEqual([[{
-			sessionId: "session-1", queueItemId: "queue-2", position: 2,
+			sessionId: "session-1", queueItemId: "queue-1", delivery: "followUp",
 		}]])
-	})
-
-	test("does not reorder a replacement when the dragged message has already drained", async () => {
-		await mount()
-		await act(async () => { store.set(sessionQueueFamily("session-1"), entries.slice(1)) })
-		await act(async () => { await queue.reorderQueueItem("queue-1", "queue-3") })
-		expect(update.mock.calls).toEqual([])
 	})
 
 	test("keeps non-text inputs in the queue when text-only editing is requested", async () => {
 		await mount([{ ...entries[0], input: [{ type: "skill" }] }])
-		let result: string | null | undefined
-		await act(async () => { result = await queue.editQueueItem(queue.queueItems[0]) })
-		expect([queue.queueItems[0].canEdit, result, remove.mock.calls]).toEqual([false, null, []])
+		let result: boolean | undefined
+		await act(async () => { result = await queue.editQueueItem(queue.queueItems[0], "new") })
+		expect([queue.queueItems[0].canEdit, result, remove.mock.calls]).toEqual([false, false, []])
 	})
 
 	test("locks repeated clicks and retries the same identity after an uncertain response", async () => {
 		await mount()
 		let fail!: () => void
-		steer.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("Response lost")) }))
+		update.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("Response lost")) }))
 		const item = queue.queueItems[0]
 		await act(async () => {
 			const pending = queue.steerQueueItem(item)
@@ -125,18 +114,18 @@ describe("composer queue actions", () => {
 			fail()
 			await pending
 		})
-		expect(steer.mock.calls.length).toBe(1)
+		expect(update.mock.calls.length).toBe(1)
 		expect(queue.queueItems[0].error).toBe("Response lost")
 		await act(async () => { await queue.steerQueueItem(queue.queueItems[0]) })
-		expect(steer.mock.calls[1]).toEqual(steer.mock.calls[0])
+		expect(update.mock.calls[1]).toEqual(update.mock.calls[0])
 		expect(remove.mock.calls).toEqual([])
 	})
 
 	test("scopes late failures to the original session across navigation", async () => {
 		await mount()
 		let fail!: () => void
-		steer.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("Offline")) }))
-		let pending!: Promise<void>
+		update.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("Offline")) }))
+		let pending!: Promise<boolean>
 		await act(async () => { pending = queue.steerQueueItem(queue.queueItems[0]) })
 		await navigate("session-2")
 		expect(queue.queueItems[0].status).toBe("queued")
@@ -146,44 +135,17 @@ describe("composer queue actions", () => {
 		expect(queue.queueItems[0].error).toBe("Offline")
 	})
 
-	test("keeps stale-turn messages queued without a deletion", async () => {
-		await mount()
-		steer.mockImplementationOnce(async () => ({ data: { outcome: "keptQueued" } }))
-		await act(async () => { await queue.steerQueueItem(queue.queueItems[0]) })
-		expect(queue.queueItems[0].error).toContain("still queued")
-		expect(remove.mock.calls).toEqual([])
-	})
-
-	test("held messages require explicit recovery and cannot steer, edit, or reorder", async () => {
-		await mount([{ ...entries[0], recoveryRequired: true }, entries[1], entries[2]])
+	test("held entries cannot be edited, steered, deleted or automatically retried", async () => {
+		await mount([{ ...entries[0], recoveryRequired: true }])
 		const item = queue.queueItems[0]
 		await act(async () => {
 			await queue.steerQueueItem(item)
-			expect(await queue.editQueueItem(item)).toBeNull()
-			await queue.reorderQueueItem(item.id, "queue-2")
-			await queue.reorderQueueItem("queue-2", item.id)
-			await queue.reorderQueueItem("queue-2", "queue-3")
+			expect(await queue.editQueueItem(item, "new")).toBe(false)
+			await queue.removeQueueItem(item)
 		})
-		expect([steer.mock.calls, remove.mock.calls, update.mock.calls, retry.mock.calls]).toEqual([[], [], [], []])
-		await act(async () => { await queue.retryQueueItem(item) })
-		expect(retry.mock.calls).toEqual([[{ sessionId: "session-1", queueItemId: "queue-1" }]])
-		await act(async () => { await queue.removeQueueItem(item) })
-		expect(remove.mock.calls.length).toBe(1)
-	})
-
-	test("rendered Retry is explicit and locked while recovery is pending", async () => {
-		await mount([{ ...entries[0], recoveryRequired: true }])
+		expect([remove.mock.calls, update.mock.calls]).toEqual([[], []])
 		expect(container.textContent).toContain("Prior effects may have occurred")
-		expect(retry.mock.calls).toEqual([])
-		let finish!: () => void
-		retry.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({}) }))
-		const button = [...container.querySelectorAll("button")].find((item) => item.textContent === "Retry")
-		if (!button) throw new Error("Recovery Retry button is missing")
-		await act(async () => { button.click(); button.click() })
-		expect(retry.mock.calls.length).toBe(1)
-		expect(button.disabled).toBe(true)
-		await act(async () => { finish() })
-		expect(button.disabled).toBe(false)
+		expect(container.textContent).not.toContain("Retry")
 	})
 
 	test("remount retries the same queue identity without removal", async () => {
@@ -191,7 +153,7 @@ describe("composer queue actions", () => {
 		await act(async () => { await queue.steerQueueItem(queue.queueItems[0]); root.unmount() })
 		await mount()
 		await act(async () => { await queue.steerQueueItem(queue.queueItems[0]) })
-		expect(steer.mock.calls[1]).toEqual(steer.mock.calls[0])
+		expect(update.mock.calls[1]).toEqual(update.mock.calls[0])
 		expect(remove.mock.calls).toEqual([])
 	})
 
@@ -199,18 +161,16 @@ describe("composer queue actions", () => {
 		await mount()
 		remove.mockImplementation(async () => { throw new Error("Offline") })
 		let removed: boolean | undefined
-		let text: string | null | undefined
 		await act(async () => { removed = await queue.removeQueueItem(queue.queueItems[0]) })
-		await act(async () => { text = await queue.editQueueItem(queue.queueItems[0]) })
-		expect([removed, text, queue.queueItems[0].error]).toEqual([false, null, "Offline"])
+		expect([removed, queue.queueItems[0].error]).toEqual([false, "Offline"])
 	})
 
-	test("reports failed reordering and refreshes authoritative order", async () => {
+	test("reports failed editing and refreshes authoritative order", async () => {
 		await mount()
-		update.mockImplementationOnce(async () => { throw new Error("Reorder unavailable") })
-		await act(async () => { await queue.reorderQueueItem("queue-1", "queue-3") })
+		update.mockImplementationOnce(async () => { throw new Error("Edit unavailable") })
+		await act(async () => { await queue.editQueueItem(queue.queueItems[0], "new") })
 		expect([queue.queueItems[0].error, queue.queueItems[0].status, list.mock.calls.length]).toEqual([
-			"Reorder unavailable", "queued", 2,
+			"Edit unavailable", "queued", 2,
 		])
 	})
 })
@@ -222,8 +182,8 @@ test("host queue entries retain origin and cannot be edited or steered as human 
  expect(queue.queueItems[0]!.origin).toEqual(origin)
  await act(async () => {
   await queue.steerQueueItem(queue.queueItems[0]!)
-  expect(await queue.editQueueItem(queue.queueItems[0]!)).toBeNull()
+  expect(await queue.editQueueItem(queue.queueItems[0]!, "new")).toBe(false)
  })
- expect(steer).not.toHaveBeenCalled()
+ expect(update).not.toHaveBeenCalled()
  expect(remove).not.toHaveBeenCalled()
 })

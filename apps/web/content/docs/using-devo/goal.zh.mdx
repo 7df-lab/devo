@@ -43,17 +43,16 @@ goal active 时，status view 会建议 `/goal edit`、`/goal pause` 和 `/goal 
 
 ## Continuation 如何工作
 
-Active goal 会作为 goal context 插入 Build-mode turns。Devo 接收 objective、当前 usage、token budget 和 remaining tokens，然后继续朝同一最终状态推进。
+每轮对话都会包含当前生效的目标。devo 接收 objective、当前 usage、token budget 和 remaining tokens，然后继续朝同一最终状态推进。
 
-一个 turn 完成后，server 可能为 active goal 启动内部 continuation turn。该 continuation 是普通 Build-mode turn，但由 runtime 启动，而不是新的用户输入。
+一个 turn 完成后，server 可能为 active goal 启动内部 continuation turn。此时无需你再次发送消息。
 
 只有 session idle 时 continuation 才会启动。以下情况不会启动：
 
 - 另一个 turn 正在运行；
 - approval 正在等待响应；
 - Devo 正在等待用户输入；
-- 有 user turn 排队；
-- session 当前处于 Plan Mode。
+- 有 user turn 排队。
 
 如果上一个 turn 在 goal 最后更新后失败，Devo 会暂停 goal，而不是盲目继续。
 
@@ -73,19 +72,15 @@ Goal state 支持可选 token budget。有 budget 时，`/goal` status 会同时
 
 达到 token budget 时，runtime 会将 goal 标记为受 budget 限制，并启动 wrap-up turn。该 turn 不应开始新的实质性工作，而应总结进展、指出剩余事项并留下明确下一步。
 
-## Goal Mode 和 Plan Mode
+## 设置目标前先规划
 
-Goals 应用于 Build-mode 工作。Plan Mode 会抑制 goal continuation context，避免规划时意外执行长期目标。
-
-当 objective 本身需要讨论时，先使用 Plan Mode：
+你可以先用 [/plan 技能](./plan) 讨论目标。这个技能不会改变已有目标的状态。如果已有目标正在执行，可先用 `/goal pause` 暂停自动继续，再审阅方案。
 
 ```text
-Shift+Tab to PLAN
-Plan how to split the docs rebuild into product docs, user guide, contributor
-docs, and provider reference.
+/plan 将文档拆分为用户指南、贡献者文档和服务提供商参考手册。
 ```
 
-期望结果明确后，切回 Build mode 并设置 goal：
+确定结构后，可以直接设置目标。
 
 ```text
 /goal Rebuild the docs in the agreed structure and verify the rendered site.

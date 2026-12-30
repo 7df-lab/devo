@@ -55,6 +55,7 @@ mod tests {
             seq: 0,
             entry: InternalRecord::Execution {
                 record: ExecutionRecord::PromptCheckpoint {
+                    incorporated_input_ids: Vec::new(),
                     turn_input_indices: Vec::new(),
                     items: Vec::new(),
                     counters: None,

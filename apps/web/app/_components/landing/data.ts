@@ -188,11 +188,11 @@ export const landingCopy = {
           ],
         },
         {
-          capability: "Plan mode",
+          capability: "Planning",
           products: [
             {
               status: "yes",
-              evidence: "Steps before edits.",
+              evidence: "Bundled /plan skill.",
             },
             {
               status: "yes",
@@ -570,11 +570,11 @@ export const landingCopy = {
           ],
         },
         {
-          capability: "Plan 模式",
+          capability: "任务规划",
           products: [
             {
               status: "yes",
-              evidence: "先规划再修改。",
+              evidence: "内置 /plan 技能。",
             },
             {
               status: "yes",

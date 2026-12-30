@@ -18,24 +18,25 @@ afterAll(() => {
 	void dom.happyDOM.close()
 })
 
-test("drag retains message identity when the queue changes before drop", async () => {
+test("an inline edit stays attached to its identity when the previous row drains", async () => {
 	const container = dom.document.createElement("div")
 	const root = createRoot(container as unknown as HTMLElement)
-	const onReorder = mock((_from: string, _to: string) => {})
+	const onEdit = mock(async (_item: ComposerQueueItem, _text: string) => false)
 	const items: ComposerQueueItem[] = ["A", "B", "C", "D"].map((id) => ({ id, text: id, status: "queued" }))
 	const render = async (queueItems: ComposerQueueItem[]) => {
-		await act(async () => { root.render(<ComposerStatusStack queueItems={queueItems} onReorderQueueItem={onReorder} />) })
+		await act(async () => { root.render(<ComposerStatusStack queueItems={queueItems} onEditQueueItem={onEdit} />) })
 	}
 	try {
 		await render(items)
-		const start = new dom.Event("dragstart", { bubbles: true })
-		Object.assign(start, { dataTransfer: { effectAllowed: "", setData: mock(() => {}) } })
-		await act(async () => { container.querySelectorAll('[draggable="true"]')[1].dispatchEvent(start) })
+		await act(async () => { container.querySelectorAll("button[aria-label='Edit queued message']")[1].dispatchEvent(new dom.Event("click", { bubbles: true })) })
 		await render(items.slice(1))
-		await act(async () => {
-			container.querySelectorAll('[draggable="true"]')[2].dispatchEvent(new dom.Event("drop", { bubbles: true }))
-		})
-		expect(onReorder.mock.calls).toEqual([["B", "D"]])
+		const save = () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Save")!.click()
+		await act(async () => { save() })
+		expect(container.querySelector("textarea")?.value).toBe("B")
+		onEdit.mockResolvedValueOnce(true)
+		await act(async () => { save() })
+		expect(onEdit.mock.calls).toEqual([[items[1], "B"], [items[1], "B"]])
+		expect(container.querySelector("textarea")).toBeNull()
 	} finally {
 		await act(async () => { root.unmount() })
 	}

@@ -238,9 +238,6 @@ pub struct SessionSettings {
     /// `SessionSettingsPatch.reasoning_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// ACP-style session mode id, if one is active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
     /// Active sandbox profile description; needed to restore the sandbox when
     /// resuming the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,7 +292,6 @@ mod tests {
             let settings = SessionSettings {
                 permission_profile: PermissionProfile::Default,
                 reasoning_effort: Some(literal.to_string()),
-                mode: None,
                 sandbox_profile: None,
                 effective_context_window: None,
                 auto_refine_enabled: None,

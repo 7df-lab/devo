@@ -175,11 +175,14 @@ fn split_user_content(content: &[UserInput]) -> (String, Vec<PathBuf>) {
                 }
                 text.push_str(part_text);
             }
+            UserInput::Skill { name } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[skill:{name}]"));
+            }
             UserInput::LocalImage { path, .. } => images.push(path.clone()),
-            UserInput::Image { .. }
-            | UserInput::Audio { .. }
-            | UserInput::Skill { .. }
-            | UserInput::Mention { .. } => {}
+            UserInput::Image { .. } | UserInput::Audio { .. } | UserInput::Mention { .. } => {}
         }
     }
     (text, images)

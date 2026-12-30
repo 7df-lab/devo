@@ -4,8 +4,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use devo_protocol::{
     AgentInfo, AgentListParams, AgentMessageParams, AgentMessageResult, CloseAgentParams,
-    CloseAgentResult, CollaborationMode, SessionId, SpawnAgentParams, SpawnAgentResult,
-    WaitAgentParams, WaitAgentResult,
+    CloseAgentResult, SessionId, SpawnAgentParams, SpawnAgentResult, WaitAgentParams,
+    WaitAgentResult,
 };
 use devo_tools::{AgentToolCoordinator, ToolAgentScope};
 use pretty_assertions::assert_eq;
@@ -92,7 +92,6 @@ fn context(session_id: SessionId, coordinator: Arc<RecordingCoordinator>) -> Too
         },
         cancel_token: CancellationToken::new(),
         agent_scope: ToolAgentScope::Parent,
-        collaboration_mode: CollaborationMode::Build,
         agent_coordinator: Some(coordinator),
         client_filesystem: None,
         file_read_ledger: None,

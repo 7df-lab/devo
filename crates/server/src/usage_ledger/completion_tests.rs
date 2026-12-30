@@ -37,12 +37,13 @@ async fn responses_failed_completion_persists_real_http_usage_before_returning_e
         devo_provider::openai::OpenAIResponsesProvider::new(format!("http://{address}")),
     ))
     .deps(fixture._temp.path());
-    let provider = fixture.ledger.instrumented_provider(
+    let provider = fixture.ledger.metered_provider(
         deps.process_context
-            .provider_for_route(devo_provider::ProviderRoute::Default),
-        fixture.session.id,
-        Some(TurnId::new()),
-        UsagePurpose::Compaction,
+            .raw_provider_for_route(devo_provider::ProviderRoute::Default),
+        MeteredCall::Compaction {
+            session_id: fixture.session.id,
+            turn_id: TurnId::new(),
+        },
     );
     assert!(provider.completion(request()).await.is_err());
     server.await.unwrap();
@@ -93,12 +94,12 @@ async fn cancelled_completion_keeps_the_observed_sample_and_cancellation_outcome
         observed: observed.clone(),
     }))
     .deps(fixture._temp.path());
-    let provider = fixture.ledger.instrumented_provider(
+    let provider = fixture.ledger.metered_provider(
         deps.process_context
-            .provider_for_route(devo_provider::ProviderRoute::Default),
-        fixture.session.id,
-        None,
-        UsagePurpose::TitleGeneration,
+            .raw_provider_for_route(devo_provider::ProviderRoute::Default),
+        MeteredCall::TitleGeneration {
+            session_id: fixture.session.id,
+        },
     );
     let mut completion = Box::pin(provider.completion(request()));
     tokio::select! {
@@ -145,11 +146,12 @@ impl ModelProviderSDK for ProvisionalZeroCompletion {
 #[tokio::test]
 async fn completion_observer_does_not_promote_provisional_zero() {
     let f = Fixture::new();
-    let provider = f.ledger.instrumented_provider(
+    let provider = f.ledger.metered_provider(
         Arc::new(ProvisionalZeroCompletion),
-        f.session.id,
-        None,
-        UsagePurpose::Compaction,
+        MeteredCall::Compaction {
+            session_id: f.session.id,
+            turn_id: TurnId::new(),
+        },
     );
     let result = provider.completion(request()).await.unwrap();
     assert!(!result.usage.is_reported());
@@ -220,11 +222,12 @@ async fn explicit_failed_terminal_zero_replaces_positive_progress_for_both_entry
                 "event: response.in_progress\ndata: {{\"usage\":{{\"input_tokens\":7,\"output_tokens\":2}}}}\n\nevent: {wire_event}\ndata: {terminal}\n\n"
             );
             let url = serve_terminal_usage(body).await;
-            let provider = f.ledger.instrumented_provider(
+            let provider = f.ledger.metered_provider(
                 Arc::new(devo_provider::openai::OpenAIResponsesProvider::new(url)),
-                f.session.id,
-                None,
-                UsagePurpose::Compaction,
+                MeteredCall::Compaction {
+                    session_id: f.session.id,
+                    turn_id: TurnId::new(),
+                },
             );
             if completion {
                 assert!(provider.completion(request()).await.is_err(), "{event}");
@@ -257,11 +260,12 @@ async fn real_responses_initial_zero_without_final_usage_stays_unmeasured() {
             "event: response.completed\ndata: {\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
         );
         let url = serve_terminal_usage(body.to_owned()).await;
-        let provider = f.ledger.instrumented_provider(
+        let provider = f.ledger.metered_provider(
             Arc::new(devo_provider::openai::OpenAIResponsesProvider::new(url)),
-            f.session.id,
-            None,
-            UsagePurpose::Compaction,
+            MeteredCall::Compaction {
+                session_id: f.session.id,
+                turn_id: TurnId::new(),
+            },
         );
         let final_usage = if completion {
             provider.completion(request()).await.unwrap().usage

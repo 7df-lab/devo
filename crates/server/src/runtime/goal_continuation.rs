@@ -1,7 +1,7 @@
 //! Server-owned autonomous continuation for active thread goals.
 //!
 //! The TUI persists goal state through `goal/set`; this module decides when an
-//! active goal is eligible to become an internal Build turn and launches that
+//! active goal is eligible to become an internal turn and launches that
 //! turn without adding a synthetic user message to the transcript.
 
 use super::*;
@@ -16,11 +16,7 @@ struct GoalContinuationCandidate {
 
 impl ServerRuntime {
     async fn session_allows_goal_continuation(&self, session_id: SessionId) -> bool {
-        if self
-            .session_interactive
-            .has_pending_interactive(session_id)
-            .await
-        {
+        if self.session_interactive.has_pending_interactive(session_id) {
             return false;
         }
         let Some(session_handle) = self.session(session_id).await else {
@@ -30,10 +26,6 @@ impl ServerRuntime {
             return false;
         };
         if reservation.active_turn.is_some() {
-            return false;
-        }
-        if session_handle.collaboration_mode().await == Some(devo_protocol::CollaborationMode::Plan)
-        {
             return false;
         }
         let Some(snapshot) = session_handle.pending_queue_snapshot().await else {
@@ -490,7 +482,6 @@ mod tests {
                     variant: None,
                     reasoning_effort: None,
                 },
-                collaboration_mode: None,
                 started_at: completed_at - chrono::Duration::seconds(1),
                 completed_at: Some(completed_at),
                 error: None,

@@ -24,11 +24,7 @@ use crate::AcpPromptResult;
 use crate::AcpSessionNotification;
 use crate::AcpSessionUpdate;
 use crate::AcpStopReason;
-use crate::CollaborationMode;
 use crate::SuccessResponse;
-use crate::TurnExecutionMode;
-use crate::TurnStartParams;
-use crate::TurnStartResult;
 use crate::acp_error_response;
 use crate::acp_success_response;
 use devo_protocol::native::item::UserInput;
@@ -36,7 +32,7 @@ use devo_protocol::native::item::UserInput;
 pub(super) enum AcpSlashCommandPromptResult {
     NotCommand,
     Response(serde_json::Value),
-    Pending,
+    Input(Result<Vec<UserInput>, String>),
 }
 
 impl ServerRuntime {
@@ -66,18 +62,8 @@ impl ServerRuntime {
         let Some((command_name, argument)) = acp_slash_command_text(prompt) else {
             return AcpSlashCommandPromptResult::NotCommand;
         };
-        // Desktop requirement: /plan is a composer trigger chip, not a user-defined
-        // command. Keep it on the ACP prompt path so the client waits for the plan turn.
         if command_name == "plan" {
-            return self
-                .handle_acp_plan_slash_command(
-                    connection_id,
-                    request_id,
-                    session_id,
-                    argument,
-                    prompt,
-                )
-                .await;
+            return AcpSlashCommandPromptResult::Input(plan_skill_input(argument, prompt));
         }
         let Ok(command) = command_name.parse::<SlashCommand>() else {
             return AcpSlashCommandPromptResult::NotCommand;
@@ -343,85 +329,6 @@ impl ServerRuntime {
         AcpSlashCommandPromptResult::Response(acp_prompt_success_response(request_id))
     }
 
-    async fn handle_acp_plan_slash_command(
-        self: &Arc<Self>,
-        connection_id: u64,
-        request_id: serde_json::Value,
-        session_id: SessionId,
-        argument: &str,
-        prompt: &[AcpContentBlock],
-    ) -> AcpSlashCommandPromptResult {
-        let input = match input_items_from_argument_slash_prompt(
-            argument,
-            prompt,
-            "Usage: /plan <task to plan>",
-        ) {
-            Ok(input) => input,
-            Err(error) => {
-                return AcpSlashCommandPromptResult::Response(acp_error_response(
-                    request_id,
-                    AcpErrorCode::InvalidParams,
-                    error,
-                ));
-            }
-        };
-        let legacy_response = self
-            .handle_turn_start_with_queue_policy(
-                Some(connection_id),
-                request_id.clone(),
-                TurnStartParams {
-                    session_id,
-                    input,
-                    model: None,
-                    model_binding_id: None,
-                    reasoning_effort_selection: None,
-                    sandbox: None,
-                    approval_policy: None,
-                    cwd: None,
-                    collaboration_mode: CollaborationMode::Plan,
-                    execution_mode: TurnExecutionMode::Regular,
-                },
-                TurnStartQueuePolicy::RejectActive,
-            )
-            .await;
-        let legacy: SuccessResponse<TurnStartResult> =
-            match serde_json::from_value(legacy_response.clone()) {
-                Ok(legacy) => legacy,
-                Err(_) => {
-                    return AcpSlashCommandPromptResult::Response(legacy_error_to_acp(
-                        request_id,
-                        legacy_response,
-                    ));
-                }
-            };
-        let Some(turn_id) = legacy.result.turn_id() else {
-            return AcpSlashCommandPromptResult::Response(acp_error_response(
-                request_id,
-                AcpErrorCode::ServerError,
-                "session/prompt cannot queue behind an active turn",
-            ));
-        };
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            let stop_reason = runtime
-                .wait_for_acp_prompt_stop_reason(session_id, turn_id)
-                .await;
-            runtime
-                .send_raw_to_connection(
-                    connection_id,
-                    acp_success_response(
-                        request_id,
-                        AcpPromptResult {
-                            stop_reason,
-                            meta: None,
-                        },
-                    ),
-                )
-                .await;
-        });
-        AcpSlashCommandPromptResult::Pending
-    }
-
     async fn send_acp_agent_message(
         &self,
         connection_id: u64,
@@ -480,11 +387,7 @@ fn acp_slash_command_text(prompt: &[AcpContentBlock]) -> Option<(&str, &str)> {
     Some((command, argument))
 }
 
-fn input_items_from_argument_slash_prompt(
-    argument: &str,
-    prompt: &[AcpContentBlock],
-    usage: &str,
-) -> Result<Vec<UserInput>, String> {
+fn plan_skill_input(argument: &str, prompt: &[AcpContentBlock]) -> Result<Vec<UserInput>, String> {
     let mut input = Vec::new();
     let trimmed = argument.trim();
     if !trimmed.is_empty() {
@@ -496,8 +399,14 @@ fn input_items_from_argument_slash_prompt(
         input.extend(block.into_user_inputs()?);
     }
     if input.is_empty() {
-        return Err(usage.to_string());
+        return Err("Usage: /plan <task to plan>".to_string());
     }
+    input.insert(
+        0,
+        UserInput::Skill {
+            name: "plan".into(),
+        },
+    );
     Ok(input)
 }
 
@@ -554,19 +463,21 @@ mod tests {
 
     #[test]
     fn plan_prompt_uses_command_argument_and_preserves_extra_content() {
-        let input = input_items_from_argument_slash_prompt(
+        let input = plan_skill_input(
             "desktop slash triggers",
             &[
                 AcpContentBlock::text("/plan desktop slash triggers"),
                 AcpContentBlock::text("include footer chip behavior"),
             ],
-            "Usage: /plan <task to plan>",
         )
         .expect("plan input");
 
         assert_eq!(
             input,
             vec![
+                UserInput::Skill {
+                    name: "plan".into()
+                },
                 UserInput::Text {
                     text: "desktop slash triggers".to_string()
                 },

@@ -49,7 +49,7 @@ pub struct RolloutWriteState {
     /// at 1 and is strictly increasing within the session.
     next_seq: u64,
     /// Next epoch to assign to a field-level session settings line
-    /// (L2-DES-CONV-002 DD-4). Hydrated from existing v2 lines and strictly
+    /// ( DD-4). Hydrated from existing v2 lines and strictly
     /// increasing within the session.
     next_settings_epoch: u64,
     /// Session cwd learned from SessionMeta; the fallback `CommandExecution`

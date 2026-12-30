@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -19,43 +20,28 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-/// Build a Native user-message item for first-party emit (no legacy payload bag).
-///
-/// Images are listed before text so the TUI projects
-/// `[image:path] describe it.` rather than `describe it.[image:path]`.
+/// Keep selectors as Native input so replay and editing preserve the user's
+/// skill choice without storing the expanded skill instructions in the bubble.
+/// Display resolved images first and avoid duplicate image placeholders.
 pub(crate) fn native_user_message_item(
-    text: impl Into<String>,
-    image_paths: &[PathBuf],
-    entry: UserMessageEntry,
-) -> NativeItem {
-    native_user_message_item_with_identity(text, image_paths, entry, None)
-}
-
-/// Preserves a caller-supplied domain ID for downstream message replay checks.
-pub(crate) fn native_user_message_item_with_client_message_id(
-    text: impl Into<String>,
-    image_paths: &[PathBuf],
-    entry: UserMessageEntry,
-    client_user_message_id: String,
-) -> NativeItem {
-    native_user_message_item_with_identity(text, image_paths, entry, Some(client_user_message_id))
-}
-
-fn native_user_message_item_with_identity(
-    text: impl Into<String>,
+    input: &[UserInput],
     image_paths: &[PathBuf],
     entry: UserMessageEntry,
     client_user_message_id: Option<String>,
 ) -> NativeItem {
-    let text = text.into();
-    let mut content = Vec::with_capacity(1 + image_paths.len());
-    for path in image_paths {
-        content.push(UserInput::LocalImage {
-            path: path.clone(),
-            detail: None,
-        });
-    }
-    if !text.trim().is_empty() {
+    let mut content = Vec::with_capacity(input.len());
+    content.extend(image_paths.iter().map(|path| UserInput::LocalImage {
+        path: path.clone(),
+        detail: None,
+    }));
+    content.extend(
+        input
+            .iter()
+            .filter(|part| matches!(part, UserInput::Skill { .. }))
+            .cloned(),
+    );
+    let text = render_input_text_without_images(input);
+    if !text.is_empty() {
         content.push(UserInput::Text { text });
     }
     NativeItem::UserMessage {
@@ -259,6 +245,11 @@ impl ServerRuntime {
         use crate::persisted_native_item::PersistedNativeItem;
         use crate::persisted_native_item::history_entry_from_native_item;
 
+        let session_handle = self
+            .session(session_id)
+            .await
+            .context("session disappeared before item persistence")?;
+        let _writer = session_handle.transcript_writer.lock().await;
         let history_entry = history_entry_from_native_item(&native_item);
         if let Some(stream) = self.active_stream_state(session_id).await {
             // Mutate inline state under the lock, then release before any
@@ -331,9 +322,6 @@ impl ServerRuntime {
                 "persist_item skipped: active turn stream has no inline state"
             );
             anyhow::bail!("active stream has no inline state");
-        }
-        let Some(session_handle) = self.session(session_id).await else {
-            anyhow::bail!("session disappeared before item persistence");
         };
         if let Some(history_entry) = history_entry {
             session_handle.append_history_item(history_entry).await;
@@ -436,11 +424,8 @@ pub(crate) fn render_input_items(
     (!rendered.is_empty()).then_some(rendered)
 }
 
-/// User-bubble text without image placeholders. Image parts stay as structured
-/// `LocalImage` / `Image` content so clients do not render `[image:…]` twice.
-pub(crate) fn render_input_text_without_images(
-    input: &[devo_protocol::native::item::UserInput],
-) -> String {
+/// Text for the user bubble. Images and skill selectors are separate parts.
+fn render_input_text_without_images(input: &[devo_protocol::native::item::UserInput]) -> String {
     use devo_protocol::native::item::UserInput;
     let mut rendered = String::new();
     for item in input {
@@ -452,7 +437,7 @@ pub(crate) fn render_input_text_without_images(
                 }
                 Cow::Borrowed(text)
             }
-            UserInput::Skill { name } => Cow::Owned(format!("[skill:{name}]")),
+            UserInput::Skill { .. } => continue,
             UserInput::Mention { uri } => Cow::Owned(format!("[mention:{uri}]")),
             UserInput::LocalImage { .. } | UserInput::Image { .. } | UserInput::Audio { .. } => {
                 continue;
@@ -474,32 +459,24 @@ mod client_message_id_tests {
 
     #[test]
     fn user_message_identity_is_preserved_in_the_native_item() {
-        assert_eq!(
-            native_user_message_item_with_client_message_id(
-                "hello",
-                &[],
-                UserMessageEntry::TurnStart,
-                "schedule:job:occurrence-1".to_string(),
-            ),
-            NativeItem::UserMessage {
-                origin: None,
-                client_user_message_id: Some("schedule:job:occurrence-1".to_string()),
-                content: vec![UserInput::Text {
-                    text: "hello".to_string(),
-                }],
-                entry: UserMessageEntry::TurnStart,
-            }
-        );
-        assert_eq!(
-            native_user_message_item("hello", &[], UserMessageEntry::TurnStart),
-            NativeItem::UserMessage {
-                origin: None,
-                client_user_message_id: None,
-                content: vec![UserInput::Text {
-                    text: "hello".to_string(),
-                }],
-                entry: UserMessageEntry::TurnStart,
-            }
-        );
+        let input = vec![
+            UserInput::Skill {
+                name: "plan".into(),
+            },
+            UserInput::Text {
+                text: "hello".into(),
+            },
+        ];
+        for id in [Some("schedule:job:occurrence-1".to_string()), None] {
+            assert_eq!(
+                native_user_message_item(&input, &[], UserMessageEntry::TurnStart, id.clone()),
+                NativeItem::UserMessage {
+                    origin: None,
+                    client_user_message_id: id,
+                    content: input.clone(),
+                    entry: UserMessageEntry::TurnStart,
+                }
+            );
+        }
     }
 }

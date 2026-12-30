@@ -63,17 +63,19 @@ async fn interleaved_calls_link_provider_logs_to_journal_without_leaking_context
     fixture
         .ledger
         .register_owner(fixture.session.id, parent.clone());
-    let completion = fixture.ledger.instrumented_provider(
+    let completion = fixture.ledger.metered_provider(
         Arc::new(LoggingProvider),
-        fixture.session.id,
-        Some(first_turn),
-        UsagePurpose::Compaction,
+        MeteredCall::Compaction {
+            session_id: fixture.session.id,
+            turn_id: first_turn,
+        },
     );
-    let streaming = fixture.ledger.instrumented_provider(
+    let streaming = fixture.ledger.metered_provider(
         Arc::new(LoggingProvider),
-        fixture.session.id,
-        Some(second_turn),
-        UsagePurpose::TurnQuery,
+        MeteredCall::TurnQuery {
+            session_id: fixture.session.id,
+            turn_id: second_turn,
+        },
     );
     let buffer = LogBuffer::default();
     let writer = buffer.clone();
@@ -200,11 +202,11 @@ async fn compaction_diagnostics_do_not_copy_prompt_or_summary_text() {
 #[tokio::test]
 async fn failed_and_cancelled_calls_keep_the_same_terminal_identity() {
     let fixture = Fixture::new();
-    let provider = fixture.ledger.instrumented_provider(
+    let provider = fixture.ledger.metered_provider(
         Arc::new(LoggingProvider),
-        fixture.session.id,
-        /*turn_id*/ None,
-        UsagePurpose::TitleGeneration,
+        MeteredCall::TitleGeneration {
+            session_id: fixture.session.id,
+        },
     );
     let buffer = LogBuffer::default();
     let writer = buffer.clone();

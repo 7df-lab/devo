@@ -143,16 +143,6 @@ pub enum ExecutionSurface {
     Rlm,
 }
 
-/// Host-requested workspace access for mode-aware kernel reuse.
-/// This tag does not grant or restrict permissions in the trusted kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceAccess {
-    /// Plan mode: the host requests read-only workspace access.
-    ReadOnly,
-    /// Build mode: the host requests read-write workspace access.
-    ReadWrite,
-}
-
 /// Configuration for spawning a kernel session.
 #[derive(Debug, Clone)]
 pub struct KernelSessionConfig {
@@ -164,8 +154,6 @@ pub struct KernelSessionConfig {
     pub python_path_entries: Vec<PathBuf>,
     /// Extra environment variables for the kernel process (harness paths, depth, …).
     pub extra_env: Vec<(String, String)>,
-    /// Records the access requested by the host for subsequent kernel reuse.
-    pub workspace_access: WorkspaceAccess,
 }
 
 impl KernelSessionConfig {
@@ -212,7 +200,6 @@ impl KernelSessionConfig {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             python_path_entries,
             extra_env,
-            workspace_access: WorkspaceAccess::ReadWrite,
         })
     }
 }
@@ -536,7 +523,6 @@ pub struct KernelSession {
     active_request: Arc<Mutex<Option<session_event_pump::ActiveRequestContext>>>,
     /// Only `bash.completed` may use this handler after a cell's `done` event.
     idle_bash_handler: Arc<Mutex<Option<HostRequestHandler>>>,
-    workspace_access: WorkspaceAccess,
     workspace_root: PathBuf,
 }
 
@@ -689,7 +675,6 @@ mod credential_env_tests {
                 ("REDIS_URL".into(), "redis://cache.example:6379/0".into()),
                 ("RLM_SESSION_DIR".into(), "/tmp/session".into()),
             ],
-            workspace_access: super::WorkspaceAccess::ReadWrite,
         };
         assert_eq!(
             kernel_env_overrides(&config),
@@ -800,7 +785,6 @@ impl KernelSession {
             host_handler: Mutex::new(None),
             active_request,
             idle_bash_handler,
-            workspace_access: config.workspace_access,
             workspace_root,
         }))
     }
@@ -852,7 +836,6 @@ impl KernelSession {
             host_handler: Mutex::new(host_handler),
             active_request,
             idle_bash_handler,
-            workspace_access: WorkspaceAccess::ReadWrite,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }))
     }
@@ -869,11 +852,6 @@ impl KernelSession {
     /// Handshake details recorded at spawn: protocol version and Python version.
     pub fn ready(&self) -> &ReadyEvent {
         &self.ready
-    }
-
-    /// Access mode requested by the host at spawn for reuse decisions.
-    pub fn workspace_access(&self) -> WorkspaceAccess {
-        self.workspace_access
     }
 
     /// Resolved workspace location when this kernel process started.

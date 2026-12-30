@@ -143,17 +143,13 @@ impl ServerRuntime {
             Some(parent_session_id) => {
                 self.session_interactive
                     .has_pending_approval_for_session(*parent_session_id, info.session_id)
-                    .await
                     || self
                         .session_interactive
                         .has_pending_approval_for_session(info.session_id, info.session_id)
-                        .await
             }
-            None => {
-                self.session_interactive
-                    .has_pending_approval_for_session(info.session_id, info.session_id)
-                    .await
-            }
+            None => self
+                .session_interactive
+                .has_pending_approval_for_session(info.session_id, info.session_id),
         };
         let state = if waiting_approval {
             devo_protocol::TaskState::WaitingApproval
@@ -321,10 +317,10 @@ impl AgentToolCoordinator for ServerRuntime {
         self: Arc<Self>,
         session_id: SessionId,
         turn_id: TurnId,
-        tool_call_id: String,
+        _tool_call_id: String,
         args: devo_protocol::RequestUserInputArgs,
     ) -> Result<devo_protocol::RequestUserInputResponse, ToolCallError> {
-        self.request_user_input_for_tool(session_id, turn_id, tool_call_id, args)
+        self.request_user_input_for_tool(session_id, turn_id, args)
             .await
     }
 

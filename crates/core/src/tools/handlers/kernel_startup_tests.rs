@@ -5,14 +5,9 @@ use pretty_assertions::assert_eq;
 async fn inspecting_workspace_modules_leaves_no_import_cache() {
     let workspace = tempfile::tempdir().expect("workspace");
     std::fs::write(workspace.path().join("local_palette.py"), "shade = 17\n").expect("module");
-    let kernel = ensure_kernel(
-        &None,
-        workspace.path(),
-        /*session_dir*/ None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    .expect("start kernel");
+    let kernel = ensure_kernel(&None, workspace.path(), /*session_dir*/ None)
+        .await
+        .expect("start kernel");
     let result = kernel
         .execute("import local_palette\nprint(local_palette.shade)")
         .await
@@ -30,14 +25,10 @@ async fn inspecting_workspace_modules_leaves_no_import_cache() {
 async fn session_kernel_uses_owned_temp_and_reuses_namespace() {
     let workspace = tempfile::tempdir().expect("workspace");
     let artifacts = tempfile::tempdir().expect("artifacts");
-    let (kernel, state) = ensure_kernel_with_restore_state(
-        &None,
-        workspace.path(),
-        Some(artifacts.path()),
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    .expect("kernel");
+    let (kernel, state) =
+        ensure_kernel_with_restore_state(&None, workspace.path(), Some(artifacts.path()))
+            .await
+            .expect("kernel");
     assert_eq!(state, Some(KernelNamespaceRestoreState::Fresh));
     let output = kernel
         .execute(
@@ -64,7 +55,6 @@ print(json.dumps({'owned': Path(tempfile.gettempdir()) == expected,
         &Some(Arc::clone(&kernel)),
         workspace.path(),
         Some(artifacts.path()),
-        devo_protocol::CollaborationMode::Build,
     )
     .await
     .expect("reuse");
@@ -80,43 +70,19 @@ print(json.dumps({'owned': Path(tempfile.gettempdir()) == expected,
     kernel.shutdown().await.expect("shutdown");
 }
 
-/// Plan constrains host actions, not native Python running as the user.
 #[tokio::test]
-async fn trusted_plan_kernel_writes_reuses_and_restarts_on_mode_or_workspace_change() {
+async fn trusted_kernel_writes_reuses_and_restarts_on_workspace_change() {
     let workspace = tempfile::tempdir().expect("workspace");
     let artifacts = tempfile::tempdir().expect("artifacts");
     let mut existing = None;
-    for (mode, root, reuse) in [
-        (
-            devo_protocol::CollaborationMode::Plan,
-            workspace.path(),
-            false,
-        ),
-        (
-            devo_protocol::CollaborationMode::Plan,
-            workspace.path(),
-            true,
-        ),
-        (
-            devo_protocol::CollaborationMode::Build,
-            workspace.path(),
-            false,
-        ),
-        (
-            devo_protocol::CollaborationMode::Plan,
-            workspace.path(),
-            false,
-        ),
-        (
-            devo_protocol::CollaborationMode::Plan,
-            artifacts.path(),
-            false,
-        ),
+    for (root, reuse) in [
+        (workspace.path(), false),
+        (workspace.path(), true),
+        (artifacts.path(), false),
     ] {
-        let (kernel, _) =
-            ensure_kernel_with_restore_state(&existing, root, Some(artifacts.path()), mode)
-                .await
-                .expect("trusted kernel");
+        let (kernel, _) = ensure_kernel_with_restore_state(&existing, root, Some(artifacts.path()))
+            .await
+            .expect("trusted kernel");
         if let Some(previous) = &existing {
             assert_eq!(Arc::ptr_eq(previous, &kernel), reuse);
             if !reuse {
@@ -157,8 +123,7 @@ async fn skill_refresh_does_not_wait_for_a_parked_cell() {
     let (kernel, _, _) = super::ensure_kernel_with_skills(
         &None,
         workspace.path(),
-        None,
-        devo_protocol::CollaborationMode::Build,
+        /*session_dir*/ None,
         &skills,
     )
     .await
@@ -172,8 +137,7 @@ async fn skill_refresh_does_not_wait_for_a_parked_cell() {
         super::ensure_kernel_with_skills(
             &Some(Arc::clone(&kernel)),
             workspace.path(),
-            None,
-            devo_protocol::CollaborationMode::Build,
+            /*session_dir*/ None,
             &[],
         ),
     )
@@ -188,8 +152,7 @@ async fn skill_refresh_does_not_wait_for_a_parked_cell() {
     let (_, _, imports) = super::ensure_kernel_with_skills(
         &Some(Arc::clone(&kernel)),
         workspace.path(),
-        None,
-        devo_protocol::CollaborationMode::Build,
+        /*session_dir*/ None,
         &[],
     )
     .await
@@ -218,15 +181,10 @@ async fn selected_skill_aliases_survive_namespace_restore() {
         module: "restore_skill".into(),
         package_dir: package,
     }];
-    let (kernel, _, imports) = super::ensure_kernel_with_skills(
-        &None,
-        workspace.path(),
-        Some(artifacts.path()),
-        devo_protocol::CollaborationMode::Build,
-        &skills,
-    )
-    .await
-    .expect("kernel");
+    let (kernel, _, imports) =
+        super::ensure_kernel_with_skills(&None, workspace.path(), Some(artifacts.path()), &skills)
+            .await
+            .expect("kernel");
     assert_eq!(imports, vec!["restore_skill"]);
     let output = kernel
         .execute(
@@ -244,15 +202,10 @@ async fn selected_skill_aliases_survive_namespace_restore() {
         .expect("snapshot");
     assert_eq!(snapshot.status, "ok", "{snapshot:?}");
     kernel.shutdown().await.expect("shutdown");
-    let (kernel, restored, imports) = super::ensure_kernel_with_skills(
-        &None,
-        workspace.path(),
-        Some(artifacts.path()),
-        devo_protocol::CollaborationMode::Build,
-        &skills,
-    )
-    .await
-    .expect("restored kernel");
+    let (kernel, restored, imports) =
+        super::ensure_kernel_with_skills(&None, workspace.path(), Some(artifacts.path()), &skills)
+            .await
+            .expect("restored kernel");
     assert_eq!(
         (restored, imports),
         (

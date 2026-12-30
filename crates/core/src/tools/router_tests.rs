@@ -414,7 +414,6 @@ async fn mutating_tool_permission_request_carries_context_and_summary() {
             turn_id: Some("turn-1".into()),
             cwd: PathBuf::from("C:/workspace"),
             agent_scope: ToolAgentScope::Parent,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
             ..ToolRuntimeContext::default()
         },
     );

@@ -4,7 +4,7 @@
  * Desktop intentionally exposes only first-party composer commands here:
  * - /compact executes immediately
  * - /goal becomes a footer trigger chip
- * - /plan switches to plan mode (footer badge only while plan mode is active)
+ * - /plan leaves the task editable until the user submits the planning skill
  * - /research stays in the composer so the user can add a research question
  * - Keyboard navigation (Arrow keys, Enter/Tab, Escape)
  *
@@ -31,6 +31,7 @@ import {
 	composerPopoverIconClass,
 	useComposerPopoverNavigation,
 } from "./composer-popover"
+import { useSkills } from "./skill-picker-dialog"
 
 // ============================================================
 // Types
@@ -50,6 +51,7 @@ export interface SlashCommandPopoverHandle {
 
 interface SlashCommandPopoverProps {
 	session: "new" | "existing"
+	directory: string | null
 	/** The query text after `/` */
 	query: string
 	/** Whether the popover is visible */
@@ -70,6 +72,11 @@ const CLIENT_COMMANDS: SlashCommand[] = [
 	{
 		name: "model",
 		description: "Choose a model or connect a provider",
+		icon: SparklesIcon,
+	},
+	{
+		name: "recover",
+		description: "Resume unfinished work, then run waiting messages. Takes no arguments.",
 		icon: SparklesIcon,
 	},
 	{
@@ -96,7 +103,7 @@ const CLIENT_COMMANDS: SlashCommand[] = [
 	},
 	{
 		name: "plan",
-		description: "Create a plan from the next message",
+		description: "Use the plan skill to propose an approach",
 		icon: ListTodoIcon,
 		insertText: "/plan ",
 	},
@@ -122,13 +129,16 @@ const commandIconClass = composerPopoverIconClass
 
 export const SlashCommandPopover = memo(
 	forwardRef<SlashCommandPopoverHandle, SlashCommandPopoverProps>(function SlashCommandPopover(
-		{ session, query, open, enabled, onSelect, onClose },
+		{ session, directory, query, open, enabled, onSelect, onClose },
 		ref,
 	) {
+		const { available } = useSkills(directory, open && enabled)
+		const showPlan = available?.has("plan") ?? true
 		const flatList = useMemo<SlashCommand[]>(() => {
-			const commands = session === "existing"
-				? CLIENT_COMMANDS
-				: CLIENT_COMMANDS.filter(command => !requiresExistingSession(command.name))
+			const commands = CLIENT_COMMANDS.filter(command =>
+				(session === "existing" || !requiresExistingSession(command.name)) &&
+				(command.name !== "plan" || showPlan),
+			)
 			if (!query) return commands
 			return fuzzysort
 				.go(query, commands, {
@@ -136,7 +146,7 @@ export const SlashCommandPopover = memo(
 					threshold: 0.3,
 				})
 				.map((result) => result.obj)
-		}, [query, session])
+		}, [query, session, showPlan])
 
 		const handleSelect = useCallback(
 			(cmd: SlashCommand) => {

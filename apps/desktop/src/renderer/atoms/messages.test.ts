@@ -45,6 +45,34 @@ describe("Native item ordering", () => {
 		})
 	}
 
+	for (const steerFirst of [true, false]) {
+		test(`same-turn steering arriving ${steerFirst ? "before" : "after"} the start reply cannot settle its optimistic prompt`, () => {
+			const store = createStore()
+			const optimistic = userItem("optimistic-1", "t1", Number.MAX_SAFE_INTEGER, "2026-01-01T00:00:01.000Z")
+			const steer = userItem("item-2", "t1", 2, "2026-01-01T00:00:02.000Z")
+			steer.item.entry = "steer"
+			for (const item of steerFirst ? [steer, optimistic] : [optimistic, steer]) {
+				store.set(upsertItemAtom, item)
+			}
+			expect(store.get(itemsFamily("s1")).map(item => item.id).sort()).toEqual(["item-2", "optimistic-1"])
+			const start = userItem("item-1", "t1", 1, "2026-01-01T00:00:01.000Z")
+			store.set(upsertItemAtom, start)
+			expect(store.get(itemsFamily("s1"))).toEqual([start, steer])
+		})
+	}
+
+	test("a history refresh reconciles the canonical prompt without hiding same-turn steering", () => {
+		const store = createStore()
+		const optimistic = userItem("optimistic-1", "t1", Number.MAX_SAFE_INTEGER, "2026-01-01T00:00:01.000Z")
+		const start = userItem("item-1", "t1", 1, "2026-01-01T00:00:01.000Z")
+		start.item.entry = "queue"
+		const steer = userItem("item-2", "t1", 2, "2026-01-01T00:00:02.000Z")
+		steer.item.entry = "steer"
+		store.set(upsertItemAtom, optimistic)
+		store.set(setItemsAtom, { sessionId: "s1", items: [start, steer] })
+		expect(store.get(itemsFamily("s1"))).toEqual([start, steer])
+	})
+
 	test("keeps identical prompts in distinct turns", () => {
 		const store = createStore()
 		const canonical = userItem("u1", "t1", 1, "2026-01-01T00:00:01.000Z")

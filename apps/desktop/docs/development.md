@@ -40,35 +40,24 @@ stopped across connections even when their session has no active model turn.
 Confirmed deletions leave the sidebar immediately. Failed deletions retain
 the folder and its connection so removal can be retried.
 
-## Queued follow-up controls
+## Inbox controls
 
-Dragging queued messages tracks stable queue IDs and resolves Native's one-based
-positions at drop time, so draining a previous message cannot move the wrong
-entry. Text-only editing is unavailable for messages with non-text context so
-editing cannot silently discard attachments, skills, or mentions.
+The composer lists waiting messages in admission order. The pencil saves a
+single text input in place. The delivery control switches eligible human
+messages between Steering and Follow-up. Both operations use
+`session/queue/update` with the original `ItemId` in `queueItemId`. They emit
+`updated` and preserve the original order, pause and recovery opportunity. The client never
+converts an edit into removal followed by a new admission. Attachment, skill
+and mention inputs cannot be flattened into a text edit. Host messages are
+read-only except for removal, and delivery-locked entries cannot switch modes.
 
-Steering uses one Native `session/queue/steer` request with the session, queue
-identity, and expected active turn. The server claims the stored input and
-persists an admission receipt. The client never resubmits the input or removes
-it in a second request. An accepted receipt triggers an authoritative queue refresh; it never by itself
-removes a row that may have returned as held recovery input. `keptQueued` also refreshes
-the queue when the turn cannot accept input (for example, a stale turn
-or pending approval). Unsupported servers
-show an error without falling back to the unsafe two-request operation.
-Direct-text `turn/steer` is unchanged.
+The UI scopes pending requests and errors to their project, session and entry.
+A failed edit preserves the draft while the row remains present and refreshes
+the server state. An entry leaving the waiting view does not prove that a model
+ran. The client cannot retry uncertain operations as new input on its own.
 
-Pending operations and errors belong to their originating project and session;
-navigation cannot redirect an in-flight action. Repeated clicks are locked while
-a request is pending. Local pending/error state is not durable across unmounts
-or restarts. Safety after a lost response or remount instead comes from the
-server's durable admission receipt: repeating the same session and queue identity
-retrieves the same outcome, even when the client has no cached input or turn.
-
-Entries marked `recoveryRequired` are held rather than automatically released.
-They cannot be steered or edited, and all queue reordering is disabled while any
-held row exists so another entry cannot cross it. The row warns that prior effects
-may have occurred and retrying may repeat them. An explicit **Retry** invokes
-`session/queue/retry`, which creates a fresh queue identity; the SDK refreshes the
-queue after success or failure but never retries recovery automatically. Discard
-remains available. Durable admission deduplicates transfer, not arbitrary tool
-side effects: explicit recovery can repeat effects from interrupted execution.
+Use `/recover` to try unfinished work and then eligible waiting messages.
+Both composers reject arguments and attachments before dispatching the
+command. Sending an ordinary message abandons previous recovery
+on successful new admission and wakes FIFO processing. Merely viewing history,
+reconnecting or switching sessions does neither.

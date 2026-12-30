@@ -3,10 +3,10 @@ title: Resume and History
 description: Continue saved sessions and understand session history.
 ---
 
-Devo persists interactive sessions so you can leave a task and continue it
+devo persists interactive sessions so you can leave a task and continue it
 later.
 
-When you exit a session, Devo prints a resume command when a session id is
+When you exit a session, devo prints a resume command when a session id is
 available:
 
 ```bash
@@ -29,7 +29,7 @@ and pending text state where available.
 
 ## Resume From The TUI
 
-Use `/resume` to browse persisted sessions from inside Devo.
+Use `/resume` to browse persisted sessions from inside devo.
 
 The resume browser opens in the bottom pane. It selects the active session when
 that session appears in the list.
@@ -42,19 +42,39 @@ that session appears in the list.
 | `Enter` | Resume the selected session. |
 | `q` or `Esc` | Close the browser. |
 
-When you select a session, Devo clears the current visible state and switches
+When you select a session, devo clears the current visible state and switches
 to the selected session.
 
-## Continue A Paused Turn
+## Stop, recover, or send a new message
 
-When a model request still fails after automatic retries, Devo can save the
-current turn for recovery. Use `/continue` in the TUI or **Continue** on Desktop
-to pick up from the saved context. Send a message while the turn is paused to
-include new instructions in that same turn. Pending agent messages remain in
-queue order.
+Stop interrupts the active turn and pauses delivery. Persistent sessions keep
+waiting messages in order, even if you close devo or it crashes. Reopening a
+session, reconnecting and switching chats do not start work or give up an
+unfinished turn. A turn that was still running on a live server can keep running.
 
-To move on to a new task, use `/discard-recovery` or choose **Start new task**
-on Desktop, then send your message.
+- **Recover** with `/recover` in the TUI or Desktop. Desktop also offers
+  **Recover** for a saved turn. devo tries the previous unfinished turn first
+  and then delivers waiting messages in order. If recovery is unavailable or
+  fails, eligible messages can still proceed when safe.
+  The command takes no arguments or attachments. Invalid submissions leave
+  recovery and the queue unchanged.
+- **Send a new message** to move on. Once accepted, it gives up the previous
+  recovery opportunity and wakes the queue. If twenty messages are waiting,
+  this message runs after those twenty. Failed or duplicate submissions, queue
+  edits and background notifications leave a paused queue paused.
+
+A waiting message keeps its ID through edits, delivery changes and restarts.
+In persistent sessions an ordinary message enters history before it leaves
+the queue for processing. The model may receive it later. Recovery reuses
+that history entry.
+
+Recovery depends on available context. An interrupted tool may already have
+changed files. Inspect uncertain effects before asking for the operation again.
+
+An approval or question remains actionable while its live turn waits, including
+across client reconnection. Stop and server shutdown or crash expire old
+requests. They remain in history as interrupted. Recovery can ask again.
+Ordinary queued messages never grant permissions or answer these questions.
 
 ## What History Contains
 
@@ -69,7 +89,7 @@ as:
 - permission and status events;
 - turn summaries.
 
-The restored transcript is not only a text dump. Devo rebuilds rich history
+The restored transcript is not only a text dump. devo rebuilds rich history
 cells where possible so tool output and edited-file summaries remain readable.
 
 ## Input History
@@ -95,14 +115,11 @@ reusing prompt text.
 
 ## Rollback And Fork
 
-Devo can rebuild session history around a selected user turn. Internally this
-supports rollback and fork operations:
+Rollback changes the history of the current session and keeps its inbox.
+A fork inherits the conversation at the selected point and starts with an
+empty inbox. Queued and in-flight input stays with the original session.
 
-- rollback keeps the current session but truncates work after a selected user
-  turn;
-- fork creates a new session starting from a selected user turn and resumes it.
-
-Use these operations when Devo exposes them from a history action. They are for
+Use these operations when devo exposes them from a history action. They are for
 changing the active session timeline, so read the selected turn carefully before
 confirming.
 
@@ -115,4 +132,4 @@ within the model's context window. Resume reloads a persisted session from disk
 or the runtime's session store.
 
 You can use both in the same long-running project: compact when the active
-context gets large, then resume later when you reopen Devo.
+context gets large, then resume later when you reopen devo.

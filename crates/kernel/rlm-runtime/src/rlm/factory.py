@@ -154,7 +154,7 @@ class FactoryNamespace:
     async def restore(self, run_id: str, *, enabled: bool = False) -> dict[str, Any]:
         """Explicitly claim and reconcile saved work without re-admitting children.
 
-        The CAS claim is before child lookup, so a read-only/Plan denial cannot
+        The CAS claim is before child lookup, so a write denial cannot
         cause lazy child recovery writes. Uncertain admissions remain blocked.
         """
         if enabled is not True:

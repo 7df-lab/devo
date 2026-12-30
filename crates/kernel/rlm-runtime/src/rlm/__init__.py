@@ -149,7 +149,7 @@ async def web_fetch(
 async def update_plan(
     plan: list[dict[str, str]], *, explanation: str | None = None
 ) -> dict[str, Any]:
-    """Publish a visible task plan through the Rust session host."""
+    """Update the visible task progress checklist through the Rust session host."""
     if not isinstance(plan, list):
         raise TypeError("plan must be a list of plan items")
     payload: dict[str, Any] = {"plan": plan}
@@ -332,7 +332,7 @@ async def create_session(
 ) -> RLMCreateSessionHandle:
     """Create and prompt an independent, durable root in the same workspace.
 
-    Requires a durable root in Build mode. Model and safety settings inherit;
+    Requires a durable root session. Model and safety settings inherit;
     an explicit model uses an exact selector from find_models. The result is
     visible in session/list and has its own journal, with no parent lifecycle.
     An explicit cwd must resolve to the current working directory.

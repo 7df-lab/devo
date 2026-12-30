@@ -136,7 +136,7 @@ async fn followup_head_blocks_later_steer_until_next_turn() -> Result<()> {
 }
 
 #[tokio::test]
-async fn failed_turn_start_persistence_keeps_uncertain_claim_out_of_waiting_queue() -> Result<()> {
+async fn rejected_turn_header_never_publishes_waiting_or_active_work() -> Result<()> {
     let home = tempfile::tempdir()?;
     let provider = Arc::new(InboxProvider {
         requests: StdMutex::new(Vec::new()),
@@ -165,7 +165,7 @@ async fn failed_turn_start_persistence_keeps_uncertain_claim_out_of_waiting_queu
         .flatten()
         .context("rollout path")?;
     // Close the temporary journal while keeping the actor alive, injecting a
-    // deterministic append failure after the inbox has been claimed.
+    // deterministic append failure before materialization.
     assert!(runtime.rollout_store.delete_session_journal(
         &session,
         Some(&path),
@@ -191,7 +191,7 @@ async fn failed_turn_start_persistence_keeps_uncertain_claim_out_of_waiting_queu
 }
 
 #[tokio::test]
-async fn failed_steer_history_persistence_holds_unconsumed_prefix() -> Result<()> {
+async fn failed_steer_history_persistence_preserves_the_uncommitted_prefix() -> Result<()> {
     // A storage path containing an HTTP-looking status must not turn a local
     // accounting failure into a retry of an already successful model request.
     let home = tempfile::Builder::new().prefix("inbox-503-").tempdir()?;
@@ -231,7 +231,7 @@ async fn failed_steer_history_persistence_holds_unconsumed_prefix() -> Result<()
     // Invoke the same host boundary while the provider is gated so the
     // injected journal failure targets steering persistence, not response I/O.
     runtime
-        .claim_inbox_steers(session, TurnId::from(turn_id.as_str().unwrap()))
+        .deliver_inbox_steers(session, TurnId::from(turn_id.as_str().unwrap()))
         .await
         .expect_err("steer history append must fail");
     provider.release.add_permits(1);
@@ -267,7 +267,25 @@ async fn failed_steer_history_persistence_holds_unconsumed_prefix() -> Result<()
         )
         .await
         .context("list")?;
-    assert_eq!(listed["result"]["entries"], json!([]));
+    let entries = listed["result"]["entries"]
+        .as_array()
+        .context("retained waiters")?;
+    assert_eq!(
+        entries.iter().map(|e| &e["preview"]).collect::<Vec<_>>(),
+        vec!["STEER_0", "STEER_1"]
+    );
+    let history_ids = handle
+        .transcript_items()
+        .await
+        .context("transcript")?
+        .into_iter()
+        .map(|row| json!(row.item_id))
+        .collect::<Vec<_>>();
+    assert!(
+        entries
+            .iter()
+            .all(|e| !history_ids.contains(&e["queueItemId"]))
+    );
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
     runtime.shutdown().await;
     drain.abort();
@@ -309,10 +327,10 @@ async fn stop_between_host_admission_and_drain_keeps_result_waiting() -> Result<
         chrono::Utc::now(),
     );
     runtime.persist_inbox_item(
-        session,
-        snapshot.ephemeral,
-        &snapshot.pending_turn_queue,
+        &snapshot,
         &item,
+        crate::db::AdmissionEffect::Preserve,
+        crate::runtime::inbox::InboxDestination::Waiting,
     )?;
     // Precisely model the interrupt winning after commit but before the host's
     // drain obtains this same gate; no scheduling sleeps are involved.
@@ -392,10 +410,33 @@ async fn stop_keeps_human_waiters_and_next_unique_send_appends_then_drains() -> 
     let push = |request_id, key, text| {
         runtime.handle_incoming(connection, json!({"id": request_id, "method":"session/queue/push","params":{"sessionId":session,"input":[{"type":"text","text":text}],"idempotencyKey":key}}))
     };
-    for (request_id, key, text) in [(4, "old-a", "OLDER_A"), (5, "old-b", "OLDER_B")] {
-        let response = push(request_id, key, text).await.context("queue input")?;
-        assert_eq!(response["result"]["outcome"], "queued", "{response}");
-    }
+    // Force both callers through the optimistic receipt read before either
+    // can linearize admission. No sleeps or scheduler assumptions.
+    let handle = runtime.session(session).await.context("session")?;
+    let guard = handle.lock_state_change().await;
+    let send = |id| {
+        runtime.handle_session_queue_push(connection,json!(id),json!({"sessionId":session,"input":[{"type":"text","text":"OLDER_A"}],"idempotencyKey":"old-a"}))
+    };
+    let mut left = std::pin::pin!(send(4));
+    let mut right = std::pin::pin!(send(41));
+    assert!(futures::poll!(&mut left).is_pending());
+    assert!(futures::poll!(&mut right).is_pending());
+    drop(guard);
+    let (a, b) = tokio::join!(left, right);
+    let (first, second) = if a["result"]["outcome"] == "queued" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(first["result"]["outcome"], "queued", "{first}");
+    assert_eq!(second["result"]["outcome"], "alreadyAccepted", "{second}");
+    assert_eq!(
+        second["result"]["queueItemId"],
+        first["result"]["entry"]["queueItemId"]
+    );
+    let response = push(5, "old-b", "OLDER_B").await.context("queue input")?;
+    assert_eq!(response["result"]["outcome"], "queued", "{response}");
+
     let stopped = runtime.handle_incoming(connection, json!({"id":6,"method":"session/interrupt","params":{"scope":{"scope":"session","sessionId":session}}})).await.context("stop active turn")?;
     assert_eq!(stopped["result"], json!({"interrupted":true}), "{stopped}");
     let duplicate = push(7, "old-a", "OLDER_A")
@@ -460,3 +501,235 @@ async fn stop_keeps_human_waiters_and_next_unique_send_appends_then_drains() -> 
     drain.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn committed_steer_stopped_before_prompt_take_never_returns_to_the_inbox() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let provider = Arc::new(InboxProvider {
+        requests: StdMutex::new(Vec::new()),
+        started: Semaphore::new(/*permits*/ 0),
+        release: Semaphore::new(/*permits*/ 0),
+    });
+    let runtime = crate::test_support::TestRuntime::new(provider.clone())
+        .with_test_model()
+        .runtime(home.path());
+    let (tx, mut rx) = crate::test_outbound_channel(512);
+    let connection = runtime
+        .register_connection(ClientTransportKind::Stdio, tx)
+        .await;
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    runtime.handle_incoming(connection,json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"_meta":{"devo":{"protocol":"native"}},"clientInfo":{"name":"fifo","title":"test","version":"1"}}})).await;
+    let created = runtime.handle_incoming(connection,json!({"id":2,"method":"session/new","params":{"cwd":home.path(),"idempotencyKey":"fifo-session"}})).await.context("new session")?;
+    let session = SessionId::from(
+        created["result"]["session"]["id"]
+            .as_str()
+            .context("session id")?,
+    );
+    let started = runtime.handle_incoming(connection,json!({"id":3,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"INITIAL"}],"idempotencyKey":"initial"}})).await.context("start")?;
+    assert!(started.get("error").is_none(), "{started}");
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
+        .await??
+        .forget();
+    let turn_id = started["result"]["turn"]["id"].clone();
+
+    let steer = runtime.handle_incoming(connection,json!({"id":5,"method":"turn/steer","params":{"sessionId":session,"expectedTurnId":turn_id,"input":[{"type":"text","text":"PERSISTED_STEER"}],"idempotencyKey":"stable"}})).await.context("steer")?;
+    let id = &steer["result"]["entry"]["queueItemId"];
+    assert!(id.is_string(), "{steer}");
+    let turn: TurnId = serde_json::from_value(turn_id.clone())?;
+    let path = runtime
+        .session(session)
+        .await
+        .context("session")?
+        .rollout_path()
+        .await
+        .flatten()
+        .context("path")?;
+    let handle = runtime.session(session).await.context("actor")?;
+    let writer = handle.transcript_writer.lock().await;
+    let transfer = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.deliver_inbox_steers(session, turn).await }
+    });
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        while handle.inbox_delivery.available_permits() != 0
+            || !handle
+                .turn_reservation_snapshot()
+                .await
+                .unwrap()
+                .pending_turn_queue
+                .lock()
+                .unwrap()
+                .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    // Delay only the journal writer. No concurrent boundary, edit or removal
+    // can take the moving input. A fresh follow-up can still enter behind it.
+    let denied=runtime.handle_incoming(connection,json!({"id":51,"method":"session/queue/remove","params":{"sessionId":session,"queueItemId":id}})).await.unwrap();
+    assert_eq!(denied["error"]["code"], "QueueItemNotFound");
+    let other=runtime.handle_incoming(connection,json!({"id":52,"method":"session/queue/push","params":{"sessionId":session,"input":[{"type":"text","text":"NEXT"}],"idempotencyKey":"next"}})).await.unwrap();
+    assert_eq!(other["result"]["outcome"], "queued", "{other}");
+    runtime.deliver_inbox_steers(session, turn).await?;
+    let waiting = runtime
+        .deps
+        .db
+        .list_pending(&session, crate::db::QueueType::Turn)?;
+    assert_eq!(
+        waiting.iter().map(|i| json!(i.id)).collect::<Vec<_>>(),
+        vec![id.clone(), other["result"]["entry"]["queueItemId"].clone()]
+    );
+    let stop = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move {
+            runtime.handle_incoming(connection,json!({"id":7,"method":"session/interrupt","params":{"scope":{"scope":"session","sessionId":session}}})).await.unwrap()
+        }
+    });
+    let token = runtime
+        .active_turns
+        .cancel_token(session)
+        .await
+        .context("turn token")?;
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 3), token.cancelled()).await?;
+    drop(writer);
+    transfer.await??;
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let stop = stop.await?;
+    assert_eq!(stop["result"]["interrupted"], true, "{stop}");
+    runtime
+        .active_turns
+        .wait_for_turn_release(session, turn)
+        .await;
+    let listed = runtime
+        .handle_incoming(
+            connection,
+            json!({"id":8,"method":"session/queue/list","params":{"sessionId":session}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["result"]["entries"],
+        json!([other["result"]["entry"]])
+    );
+    let edit=runtime.handle_incoming(connection,json!({"id":9,"method":"session/queue/update","params":{"sessionId":session,"queueItemId":id,"input":[{"type":"text","text":"EDITED"}]}})).await.unwrap();
+    assert!(edit["error"].is_object(), "{edit}");
+    let resume=runtime.handle_incoming(connection,json!({"id":10,"method":"session/recover","params":{"sessionId":session,"idempotencyKey":"resume"}})).await.unwrap();
+    assert_eq!(resume["result"]["disposition"], "resumed", "{resume}");
+    tokio::time::timeout(Duration::from_secs(15), provider.started.acquire())
+        .await??
+        .forget();
+    let prompt = serde_json::to_string(&provider.requests.lock().unwrap()[1])?;
+    assert!(!prompt.contains("NEXT"));
+    assert_eq!(prompt.matches("PERSISTED_STEER").count(), 1, "{prompt}");
+    let h = devo_core::read_canonical_history_for_session(&path, &session)?;
+    assert_eq!(h.items.iter().filter(|i| matches!(&i.item,devo_protocol::native::item::Item::UserMessage{client_user_message_id:Some(key),..} if key=="turn/steer:stable")).map(|i|json!(i.id)).collect::<Vec<_>>(),vec![id.clone()]);
+    provider.release.add_permits(10);
+    runtime.shutdown().await;
+    drain.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_batch_keeps_committed_prefix_and_editable_suffix() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let provider = Arc::new(InboxProvider {
+        requests: StdMutex::new(Vec::new()),
+        started: Semaphore::new(/*permits*/ 0),
+        release: Semaphore::new(/*permits*/ 0),
+    });
+    let runtime = crate::test_support::TestRuntime::new(provider.clone())
+        .with_test_model()
+        .runtime(home.path());
+    let (tx, mut rx) = crate::test_outbound_channel(512);
+    let connection = runtime
+        .register_connection(ClientTransportKind::Stdio, tx)
+        .await;
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    runtime.handle_incoming(connection,json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"_meta":{"devo":{"protocol":"native"}},"clientInfo":{"name":"fifo","title":"test","version":"1"}}})).await;
+    let created = runtime.handle_incoming(connection,json!({"id":2,"method":"session/new","params":{"cwd":home.path(),"idempotencyKey":"fifo-session"}})).await.context("new session")?;
+    let session = SessionId::from(
+        created["result"]["session"]["id"]
+            .as_str()
+            .context("session id")?,
+    );
+    let started = runtime.handle_incoming(connection,json!({"id":3,"method":"turn/start","params":{"sessionId":session,"input":[{"type":"text","text":"INITIAL"}],"idempotencyKey":"initial"}})).await.context("start")?;
+    assert!(started.get("error").is_none(), "{started}");
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
+        .await??
+        .forget();
+    let turn_id = started["result"]["turn"]["id"].clone();
+
+    let turn: TurnId = serde_json::from_value(turn_id.clone())?;
+    let mut ids = Vec::new();
+    for tag in ["A", "B", "C", "D"] {
+        let response=runtime.handle_incoming(connection,json!({"id":tag,"method":"turn/steer","params":{"sessionId":session,"expectedTurnId":turn,"input":[{"type":"text","text":tag}],"idempotencyKey":tag}})).await.context("steer")?;
+        ids.push(serde_json::from_value::<devo_protocol::ItemId>(
+            response["result"]["entry"]["queueItemId"].clone(),
+        )?);
+    }
+    let handle = runtime.session(session).await.context("handle")?;
+    let path = handle.rollout_path().await.flatten().context("journal")?;
+    *runtime.rollout_store.fail_delivery_write.lock().unwrap() = Some(ids[2]);
+    let err = runtime
+        .deliver_inbox_steers(session, turn)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected partial"), "{err}");
+    let history = devo_core::read_canonical_history_for_session(&path, &session)?;
+    assert_eq!(
+        history
+            .inbox_deliveries
+            .iter()
+            .skip(1)
+            .map(|(_, e)| e.input.item_id)
+            .collect::<Vec<_>>(),
+        &ids[..2]
+    );
+    assert_eq!(history.leaf_id, Some(ids[1]));
+    assert_eq!(history.tree_edges.get(&ids[1]), Some(&Some(ids[0])));
+    assert_eq!(
+        devo_core::read_rollout_session_leaf_for_session(&path, &session)?,
+        (history.leaf_id, history.leaf_epoch)
+    );
+    let waiting = runtime
+        .deps
+        .db
+        .list_pending(&session, crate::db::QueueType::Turn)?;
+    assert_eq!(waiting.iter().map(|i| i.id).collect::<Vec<_>>(), &ids[2..]);
+    assert_eq!(
+        handle
+            .turn_reservation_snapshot()
+            .await
+            .context("actor")?
+            .pending_turn_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>(),
+        &ids[2..]
+    );
+    let edit=runtime.handle_incoming(connection,json!({"id":9,"method":"session/queue/update","params":{"sessionId":session,"queueItemId":ids[2],"delivery":"followUp"}})).await.unwrap();
+    assert!(edit.get("error").is_none(), "{edit}");
+    let snapshot = runtime
+        .active_stream_state(session)
+        .await
+        .context("stream")?;
+    let stream = snapshot.lock().await;
+    let inline = stream.turn_inline.as_ref().context("inline")?;
+    assert_eq!(inline.transcript_leaf_id, Some(ids[1]));
+    assert_eq!(inline.loaded_item_count, history.items.len() as u64);
+    assert!(
+        !inline
+            .persisted_turn_items
+            .iter()
+            .any(|row| row.item_id == ids[2])
+    );
+    drop(stream);
+    runtime.shutdown().await;
+    drain.abort();
+    Ok(())
+}
+
+mod launch;

@@ -72,7 +72,7 @@ pub(crate) fn sandbox_overlay_for_spawn(
 }
 
 pub use contracts::{
-    RedactionState, SessionMode, ToolAgentScope, ToolCallError, ToolContext, ToolPermissionProfile,
+    RedactionState, ToolAgentScope, ToolCallError, ToolContext, ToolPermissionProfile,
     ToolProgress, ToolProgressSender, ToolResult, ToolResultContent, ToolResultImage,
     ToolTerminalStatus,
 };

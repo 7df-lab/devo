@@ -23,15 +23,11 @@ pub(crate) async fn execute_turn_task(
         session_id,
         turn,
         turn_config,
-        display_input,
-        client_user_message_id,
+        input_item_id,
         input,
         input_messages,
         input_images,
-        input_image_paths,
-        collaboration_mode,
         input_mode,
-        user_message_already_emitted,
     } = request;
 
     let pre_query_started = std::time::Instant::now();
@@ -51,14 +47,7 @@ pub(crate) async fn execute_turn_task(
 
     step_started = std::time::Instant::now();
     runtime
-        .prepare_turn_execution_for_actor(
-            &mut working.state,
-            &turn,
-            &display_input,
-            &input_image_paths,
-            (!user_message_already_emitted).then_some(&input_mode),
-            client_user_message_id.as_deref(),
-        )
+        .prepare_turn_execution_for_actor(&mut working.state, &turn)
         .await;
     let prepare_ms = step_started.elapsed().as_millis() as u64;
 
@@ -95,7 +84,6 @@ pub(crate) async fn execute_turn_task(
         stream,
         session_id,
         turn.clone(),
-        collaboration_mode,
         event_tool_registry,
         usage_parent_session_id,
         usage_context_window,
@@ -107,10 +95,10 @@ pub(crate) async fn execute_turn_task(
             state: &mut working.state,
             turn_id,
             turn_config: &turn_config,
+            input_item_id,
             input: &input,
             input_messages: &input_messages,
             input_images: &input_images,
-            collaboration_mode,
             input_mode,
             usage_parent_session_id: usage_parent_session_id.as_ref().map(|id| *id),
             event_tx,

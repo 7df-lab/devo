@@ -1,3 +1,5 @@
+import { userMessageText } from "./native-item"
+import { promptInputs } from "./skills"
 import { sessionUsageFromProtocol } from "./native-usage"
 import { describe, expect, test } from "bun:test"
 import { buildAutomationPromptParts } from "../../../../src/main/automation/prompt"
@@ -58,8 +60,8 @@ class FakeNativeTransport implements DevoNativeTransport {
 				return { views: [nativeWorkspaceView] }
 			case "turn/start":
 				return { turn: nativeTurnInProgress }
-			case "turn/resume":
-				return { turn: nativeTurnInProgress, attempt: 2 }
+			case "session/recover":
+				return { disposition: "resumed", turn: nativeTurnInProgress }
 			case "turn/recovery/read":
 				return { recovery: this.resumeRecovery ?? null }
 			case "session/interrupt":
@@ -320,23 +322,25 @@ async function nextPayloadOfType(stream: AsyncIterator<any>, type: string): Prom
 }
 
 describe("Native desktop SDK interactions", () => {
-	test("resumes with user direction and discards only the targeted recovery", async () => {
+	test("only argument-free recovery calls session/recover", async () => {
 		const transport = new FakeNativeTransport()
 		const recovery = { turnId: nativeTurnInProgress.id, revision: 4, attempt: 1, reason: "Provider unavailable" }
 		transport.resumeRecovery = recovery
 		const client = createDevoClient({ transport })
 		expect(await client.turnRecovery.read(nativeSession.id)).toEqual({ recovery })
-		await client.turnRecovery.resume(nativeSession.id, recovery, "continue-key", [{ type: "text", text: "Check the child result" }])
-		await client.turnRecovery.discard(nativeSession.id, recovery)
-		expect(transport.requests.filter(({ method }) => method === "turn/resume" || method === "session/interrupt")
+		// JavaScript callers may bypass the typed SDK signature.
+		await expect(Reflect.apply(client.turnRecovery.recover, client.turnRecovery,
+			[nativeSession.id, "recover-key", [{ type: "text", text: "unexpected" }]])).rejects.toThrow("does not accept arguments")
+		await client.turnRecovery.recover(nativeSession.id, "waiting-key")
+		await client.session.promptAsync({ sessionId: nativeSession.id, parts: promptInputs("Fresh request") })
+		expect(transport.requests.filter(({ method }) =>
+			["session/recover", "session/queue/push", "turn/resume", "session/interrupt"].includes(method))
 			.map(({ method, params }) => ({ method, params }))).toEqual([
-			{ method: "turn/resume", params: {
-				sessionId: nativeSession.id, expectedTurnId: recovery.turnId, recoveryRevision: 4,
-				idempotencyKey: "continue-key", input: [{ type: "text", text: "Check the child result" }],
+			{ method: "session/recover", params: { sessionId: nativeSession.id, idempotencyKey: "waiting-key" } },
+			{ method: "session/queue/push", params: {
+				sessionId: nativeSession.id, idempotencyKey: expect.any(String),
+				input: [{ type: "text", text: "Fresh request" }],
 			} },
-			{ method: "session/interrupt", params: { scope: {
-				scope: "recovery", sessionId: nativeSession.id, expectedTurnId: recovery.turnId, recoveryRevision: 4,
-			} } },
 		])
 		client.dispose()
 	})
@@ -610,7 +614,7 @@ describe("Native desktop SDK interactions", () => {
 		expect(transport.responses[0]?.id).toBe("reissued-approval")
 	})
 
-	test("restores a waiting user-input item without a prior reverse RPC", async () => {
+	test("reconnects a live user-input request during subscription creation", async () => {
 		const transport = new FakeNativeTransport()
 		transport.pendingControlRequests = [
 			{ requestId: "input-1", kind: "userInput", item: userInputEnvelope },
@@ -646,7 +650,7 @@ describe("Native desktop SDK interactions", () => {
 		expect(transport.responses[0]?.id).toBe("reissued-input")
 	})
 
-	test("restores a waiting approval item from session history after restart", async () => {
+	test("reconnects a waiting approval only with a live reverse RPC", async () => {
 		const transport = new FakeNativeTransport()
 		transport.sessionItems = [approvalEnvelope]
 		transport.pendingControlRequests = [
@@ -677,36 +681,91 @@ describe("Native desktop SDK interactions", () => {
 		expect(transport.responses[0]?.id).toBe("reissued-approval")
 	})
 
-	test("ignores non-canonical snake_case approval scopes", async () => {
+	test("ignores non-canonical snake_case approval scopes on live requests", async () => {
 		const transport = new FakeNativeTransport()
-		transport.sessionItems = [
-			{
-				...approvalEnvelope,
-				item: {
-					...approvalItem,
-					availableScopes: ["once", "path_prefix", "command_prefix_persist"],
-				},
-			},
-		]
 		const client = createDevoClient({ directory: "/repo", transport })
 		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
-
-		await client.session.messages({ sessionId: "session-1" })
+		transport.emit({ type: "request", id: 12, method: "approval/command/request", params: approvalItem })
+		transport.emit({ type: "notification", method: "item/started", params: { item: {
+			...approvalEnvelope,
+			item: { ...approvalItem, availableScopes: ["once", "path_prefix", "command_prefix_persist"] },
+		} } })
 		const asked = await nextPayloadOfType(stream, "permission.asked")
 		expect(asked.properties.metadata.availableScopes).toEqual(["once"])
 	})
 
-	test("restores a waiting user-input item from session history after restart", async () => {
+	test("historical interactions without live channels never prompt after restart", async () => {
 		const transport = new FakeNativeTransport()
-		transport.sessionItems = [userInputEnvelope]
+		transport.sessionItems = [approvalEnvelope, userInputEnvelope].flatMap(item => [
+			item, { ...item, revision: 2, state: "interrupted" },
+		])
 		const client = createDevoClient({ directory: "/repo", transport })
 		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
-
 		await client.session.messages({ sessionId: "session-1" })
-		const asked = await nextPayloadOfType(stream, "question.asked")
-		expect(asked.properties.id).toBe("input-1")
-		expect(asked.properties.sessionId).toBe("session-1")
+		transport.emit({ type: "notification", method: "session/statusChanged", params: { sessionId: "session-1", status: "idle" } })
+		const seen: string[] = []
+		for (;;) {
+			const { value, done } = await stream.next()
+			if (done || value.payload.type === "session.status") break
+			if (value.payload.type.endsWith(".asked")) seen.push(value.payload.type)
+		}
+		expect(seen).toEqual([])
+		await client.permission.reply({ requestId: "approval-1", reply: "once" })
+		await client.question.reply({ requestId: "input-1", answers: [["Local"]] })
+		expect(transport.responses).toEqual([])
+		client.dispose()
 	})
+
+	test("a question waits for its channel and interrupted controls reject late responses", async () => {
+		const transport = new FakeNativeTransport()
+		const client = createDevoClient({ directory: "/repo", transport })
+		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+		transport.emit({ type: "notification", method: "item/started", params: { item: userInputEnvelope } })
+		transport.emit({ type: "request", id: 1, method: "userInput/request", params: userInputItem })
+		await nextPayloadOfType(stream, "question.asked")
+		transport.emit({ type: "request", id: 2, method: "approval/command/request", params: approvalItem })
+		transport.emit({ type: "notification", method: "item/started", params: { item: approvalEnvelope } })
+		await nextPayloadOfType(stream, "permission.asked")
+		for (const item of [userInputEnvelope, approvalEnvelope]) {
+			transport.emit({ type: "notification", method: "item/completed", params: {
+				item: { ...item, revision: 2, state: "interrupted" },
+			} })
+		}
+		expect((await nextPayloadOfType(stream, "question.replied")).properties.requestId).toBe("input-1")
+		expect((await nextPayloadOfType(stream, "permission.replied")).properties.requestId).toBe("approval-1")
+		await client.permission.reply({ requestId: "approval-1", reply: "once" })
+		await client.question.reply({ requestId: "input-1", answers: [["Local"]] })
+		expect(transport.responses).toEqual([])
+		client.dispose()
+	})
+
+	for (const reason of ["resolved", "disconnect", "terminal"]) {
+		test("live controls disappear on " + reason + " without deciding", async () => {
+			const transport = new FakeNativeTransport()
+			const client = createDevoClient({ directory: "/repo", transport })
+			const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
+			transport.emit({ type: "request", id: 22, method: "approval/command/request", params: approvalItem })
+			transport.emit({ type: "notification", method: "item/started", params: { item: approvalEnvelope } })
+			await nextPayloadOfType(stream, "permission.asked")
+			if (reason === "resolved") {
+				transport.emit({ type: "notification", method: "serverRequest/resolved", params: {
+					sessionId: "session-1", requestId: "approval-1", turnId: "turn-1",
+				} })
+			} else if (reason === "terminal") {
+				transport.emit({ type: "notification", method: "turn/completed", params: { turn: nativeTurnCompleted } })
+			} else {
+				transport.emit({ type: "closed", error: "transport stopped" })
+			}
+			const sent = transport.responses.length
+			await client.permission.reply({ requestId: "approval-1", reply: "once" })
+			expect(transport.responses).toHaveLength(sent)
+			if (reason !== "disconnect") transport.emit({ type: "closed", error: "end test" })
+			expect((await nextPayloadOfType(stream, "permission.replied")).properties).toEqual({
+				sessionId: "session-1", requestId: "approval-1",
+			})
+			client.dispose()
+		})
+	}
 
 	test("disconnect clears stale interactions and creates a fresh event stream", async () => {
 		const transport = new FakeNativeTransport()
@@ -1178,6 +1237,48 @@ describe("Native desktop SDK interactions", () => {
 			hasRealNewline: true,
 			notJsonBlob: true,
 		})
+	})
+
+	test("a planning request retains its selector in history and edits without attaching it to recovery or the next prompt", async () => {
+		const transport = new FakeNativeTransport()
+		const client = createDevoClient({ directory: "/repo", transport })
+		const sessionId = nativeSession.id
+		await client.session.create()
+		const parts = promptInputs("Modify the config", "plan")
+		const text = userMessageText({
+			...editedMessageResult.item,
+			item: { type: "userMessage", content: parts, entry: "turnStart" },
+		})
+		expect(text).toBe("/plan Modify the config")
+		await client.session.promptAsync({ sessionId, parts })
+		await client.session.editMessage({ sessionId, itemId: "item-user-1", text: text + " safely" })
+		await client.turnRecovery.recover(sessionId, "recover")
+		await client.session.promptAsync({ sessionId, parts: promptInputs("Implement it") })
+		const inputs = transport.requests
+			.filter(({ method }) => ["session/queue/push", "session/message/edit", "session/recover", "session/metadata/update"].includes(method))
+			.map(({ method, params }) => {
+				const request = params as { input?: unknown; content?: unknown }
+				return [method, request.input ?? request.content]
+			})
+		const skill = { type: "skill", name: "plan" }
+		expect(inputs).toEqual([
+			["session/queue/push", [{ type: "text", text: "Modify the config" }, skill]],
+			["session/message/edit", [{ type: "text", text: "Modify the config safely" }, skill]],
+			["session/recover", undefined],
+			["session/queue/push", [{ type: "text", text: "Implement it" }]],
+		])
+	})
+
+	test("a disabled skill rejection never retries the task as plain text", async () => {
+		const transport = new FakeNativeTransport()
+		transport.beforePushResponse = () => { throw new Error("Skill disabled") }
+		const client = createDevoClient({ directory: "/repo", transport })
+		await client.session.create()
+		await expect(client.session.promptAsync({
+			sessionId: nativeSession.id,
+			parts: promptInputs("Rewrite the config", "plan"),
+		})).rejects.toThrow("Skill disabled")
+		expect(transport.requests.filter(({ method }) => method === "session/queue/push")).toHaveLength(1)
 	})
 
 	test("delivers automation run guidance and task through the Native queue", async () => {
@@ -1807,7 +1908,7 @@ describe("Native desktop SDK interactions", () => {
 		transport.resumeSession = {
 			...nativeSession,
 			model: { provider: "test", model: "alt-model" },
-			settings: { ...nativeSession.settings, reasoningEffort: "enabled", mode: "plan" },
+			settings: { ...nativeSession.settings, reasoningEffort: "enabled" },
 		}
 		const client = createDevoClient({ directory: "/repo", transport })
 		const stream = (await client.global.event()).stream[Symbol.asyncIterator]()
@@ -1820,7 +1921,6 @@ describe("Native desktop SDK interactions", () => {
 		const update = await nextPayloadOfType(stream, "session.updated")
 		expect(update.properties.session.model?.model).toBe("alt-model")
 		expect(update.properties.session.settings?.reasoningEffort).toBe("enabled")
-		expect(update.properties.session.settings?.mode).toBe("plan")
 	})
 
 	test("session/message/edit sends canonical params", async () => {

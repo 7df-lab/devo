@@ -166,7 +166,7 @@ export function useSessionController(sessionId: string, isActive = true) {
 				agentName?: string
 				variant?: string
 				files?: FileAttachment[]
-				collaborationMode?: string
+				skill?: string
 			},
 		) => {
 			log.debug("handleSendMessage", {
@@ -176,7 +176,7 @@ export function useSessionController(sessionId: string, isActive = true) {
 				model: options?.model,
 				agentName: options?.agentName,
 				variant: options?.variant,
-				collaborationMode: options?.collaborationMode,
+				skill: options?.skill,
 			})
 			try {
 				await sendPrompt(target.directory, target.sessionId, message, {
@@ -184,7 +184,7 @@ export function useSessionController(sessionId: string, isActive = true) {
 					agent: options?.agentName || undefined,
 					variant: options?.variant,
 					files: options?.files,
-					collaborationMode: options?.collaborationMode,
+					skill: options?.skill,
 				})
 				log.debug("handleSendMessage completed", { sessionId: target.sessionId })
 			} catch (err) {

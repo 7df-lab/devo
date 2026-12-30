@@ -1,17 +1,11 @@
-//! Handlers for the `session/queue/*` API (devo-api-design/01 §4.3).
-//!
-//! Queue entries are pre-items: editable, not yet in history, addressed by a
-//! stable `queueItemId`. The in-memory `pending_turn_queue` is the source of
-//! truth (mirrored in SQLite `pending_messages`); ops serialize per session
-//! on the queue mutex, last-write-wins.
+//! Native queue handlers. The live queue is published after durable admission.
+//! A receipt outlives removal and transfer, including for process-local input.
 
 use std::collections::VecDeque;
 
-use devo_core::{CollaborationMode, PendingInputItem, PendingInputKind, TurnExecutionMode};
+use devo_core::{PendingInputItem, PendingInputKind, TurnExecutionMode};
 use devo_protocol::native::event::ServerNotification;
-use devo_protocol::native::ids::{
-    QueueItemId, SessionId as NativeSessionId, TurnId as NativeTurnId,
-};
+use devo_protocol::native::ids::{ItemId, SessionId as NativeSessionId, TurnId as NativeTurnId};
 use devo_protocol::native::item::UserInput;
 use devo_protocol::native::queue::{QueueChange, QueueEntry};
 use devo_protocol::native::rpc_turn::{
@@ -23,6 +17,41 @@ use super::super::inbox_session_command::InboxSessionCommand;
 use super::super::*;
 
 impl ServerRuntime {
+    pub(super) fn queue_push_retry(
+        &self,
+        session: SessionId,
+        key: &str,
+        request_id: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        match self.human_input_receipt(session, key) {
+            Ok(Some((queue_item_id, turn_id))) => Some(
+                serde_json::json!({"id":request_id,"result":SessionQueuePushResult::AlreadyAccepted {queue_item_id,turn_id}}),
+            ),
+            Ok(None) => None,
+            Err(error) => Some(self.error_response(
+                request_id.clone(),
+                ProtocolErrorCode::InternalError,
+                error.to_string(),
+            )),
+        }
+    }
+
+    pub(super) fn human_input_receipt(
+        &self,
+        session: SessionId,
+        key: &str,
+    ) -> anyhow::Result<Option<(ItemId, Option<TurnId>)>> {
+        if let Some(id) = self
+            .ephemeral_inbox_receipts
+            .lock()
+            .expect("ephemeral receipts poisoned")
+            .get(&(session, key.to_owned()))
+        {
+            return Ok(Some((*id, None)));
+        }
+        self.deps.db.inbox_receipt(&session, key)
+    }
+
     pub(crate) async fn handle_session_queue_push(
         self: &Arc<Self>,
         connection_id: u64,
@@ -57,20 +86,9 @@ impl ServerRuntime {
             .client_user_message_id
             .clone()
             .unwrap_or_else(|| format!("queue:{}", params.idempotency_key));
-        let event_key =
-            serde_json::to_string(&("human", &client_identity)).expect("key serializes");
-        match self.deps.db.inbox_receipt(&legacy_session_id, &event_key) {
-            Ok(Some((queue_item_id, turn_id))) => {
-                return serde_json::json!({"id":request_id,"result":SessionQueuePushResult::AlreadyAccepted { queue_item_id, turn_id }});
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return self.error_response(
-                    request_id,
-                    ProtocolErrorCode::InternalError,
-                    error.to_string(),
-                );
-            }
+        let event_key = PendingInputItem::human_admission_key(&client_identity);
+        if let Some(reply) = self.queue_push_retry(legacy_session_id, &event_key, &request_id) {
+            return reply;
         }
 
         if params.session_command == Some(true) {
@@ -90,6 +108,9 @@ impl ServerRuntime {
                 );
             };
             let _gate = handle.lock_state_change().await;
+            if let Some(reply) = self.queue_push_retry(legacy_session_id, &event_key, &request_id) {
+                return reply;
+            }
             let Some(reservation) = self
                 .session_turn_reservation_snapshot(legacy_session_id)
                 .await
@@ -101,7 +122,7 @@ impl ServerRuntime {
                 );
             };
             return match self
-                .enqueue_native_inbox_input(legacy_session_id, &reservation, item)
+                .enqueue_native_inbox_input(&handle, &reservation, item)
                 .await
             {
                 Ok(entry) => serde_json::to_value(SuccessResponse {
@@ -137,7 +158,6 @@ impl ServerRuntime {
                     sandbox: None,
                     approval_policy: None,
                     cwd: None,
-                    collaboration_mode: CollaborationMode::default(),
                     execution_mode: TurnExecutionMode::default(),
                 },
                 TurnStartQueuePolicy::Queue,
@@ -150,7 +170,7 @@ impl ServerRuntime {
                 &mut accepted_turn,
             )
             .await;
-        if response.get("error").is_some() {
+        if response.get("error").is_some() || response["result"]["outcome"] == "alreadyAccepted" {
             return response;
         }
         match response["result"]["disposition"].as_str() {
@@ -172,10 +192,6 @@ impl ServerRuntime {
                 #[cfg(test)]
                 self.pause_turn_admission_response_for_test(legacy_session_id)
                     .await;
-                let queued_id = response["result"]["queued_input_id"]
-                    .as_str()
-                    .expect("queued result carries queued_input_id")
-                    .to_owned();
                 let Some(super::turn::TurnAdmissionSnapshot::Queued(admitted)) = accepted_turn
                 else {
                     return self.error_response(
@@ -189,7 +205,7 @@ impl ServerRuntime {
                 let entry = QueueEntry {
                     delivery: devo_protocol::native::host_message::HostMessageDelivery::FollowUp,
                     origin: None,
-                    queue_item_id: QueueItemId::from_string(queued_id.clone()),
+                    queue_item_id: admitted.queue_item_id,
                     position: admitted.position,
                     input: params.input.clone(),
                     preview: params
@@ -211,13 +227,6 @@ impl ServerRuntime {
                     recovery_required: false,
                     delivery_locked: false,
                 };
-                self.broadcast_queue_updated(
-                    legacy_session_id,
-                    QueueChange::Added,
-                    entry.queue_item_id,
-                    None,
-                )
-                .await;
                 serde_json::to_value(SuccessResponse {
                     id: request_id,
                     result: SessionQueuePushResult::Queued {
@@ -303,8 +312,6 @@ impl ServerRuntime {
                 "session does not exist",
             );
         };
-        let state_change_guard = handle.lock_state_change().await;
-
         let Some(reservation) = self
             .session_turn_reservation_snapshot(legacy_session_id)
             .await
@@ -372,6 +379,17 @@ impl ServerRuntime {
             None => None,
         };
 
+        let state_change_guard = handle.lock_state_change().await;
+        let Some(reservation) = self
+            .session_turn_reservation_snapshot(legacy_session_id)
+            .await
+        else {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::SessionNotFound,
+                "session does not exist",
+            );
+        };
         let entry = {
             let mut queue = reservation
                 .pending_turn_queue
@@ -473,9 +491,9 @@ impl ServerRuntime {
         .expect("serialize session/queue/update response")
     }
 
-    /// Native `turn/steer`: inject raw input into the active turn. If the turn
-    /// ended before admission, degrade into `pending_turn_queue` (never lose
-    /// the message) and return `DegradedToQueue`.
+    /// Admit steering to the destination FIFO after validating its target.
+    /// An eligible boundary can transfer it to the running turn. A legitimate
+    /// late steer keeps its position and can start a later turn.
     pub(crate) async fn handle_turn_steer(
         self: &Arc<Self>,
         connection_id: u64,
@@ -542,7 +560,13 @@ impl ServerRuntime {
                 "session does not exist",
             );
         };
-        let _gate = handle.lock_state_change().await;
+        if let Err(error) = handle.ensure_history().await {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::InternalError,
+                format!("failed to load turn history: {error}"),
+            );
+        }
         let Some(reservation) = self
             .session_turn_reservation_snapshot(legacy_session_id)
             .await
@@ -615,13 +639,37 @@ impl ServerRuntime {
             )
         };
 
-        item.assign_client_identity();
-        item.set_delivery(devo_protocol::native::host_message::HostMessageDelivery::Steer);
-        match self
-            .deps
-            .db
-            .inbox_receipt(&legacy_session_id, &item.admission_key())
+        let _gate = handle.lock_state_change().await;
+        let Some(reservation) = self
+            .session_turn_reservation_snapshot(legacy_session_id)
+            .await
+        else {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::SessionNotFound,
+                "session does not exist",
+            );
+        };
+        use devo_protocol::native::turn::TurnStatus;
+        // A legitimate late steer may arrive after a successor starts. Only the
+        // target session's own active or retained terminal turn can authorize it.
+        if reservation
+            .active_turn
+            .as_ref()
+            .is_none_or(|turn| turn.turn_id() != params.expected_turn_id)
+            && !matches!(
+                handle.local_turn_status(params.expected_turn_id).await,
+                Some(TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted)
+            )
         {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::ExpectedTurnMismatch,
+                "expectedTurnId is not an active or completed turn in this session",
+            );
+        }
+        item.set_delivery(devo_protocol::native::host_message::HostMessageDelivery::Steer);
+        match self.human_input_receipt(legacy_session_id, &item.admission_key()) {
             Ok(Some((queue_item_id, turn_id))) => {
                 return serde_json::json!({"id":request_id,"result":TurnSteerResult::AlreadyAccepted { queue_item_id, turn_id }});
             }
@@ -634,21 +682,8 @@ impl ServerRuntime {
                 );
             }
         }
-        if let Some(active) = &reservation.active_turn
-            && active.turn_id() != params.expected_turn_id
-            && self
-                .recent_terminal_turn_status(params.expected_turn_id)
-                .await
-                .is_none()
-        {
-            return self.error_response(
-                request_id,
-                ProtocolErrorCode::ExpectedTurnMismatch,
-                "active turn did not match expectedTurnId",
-            );
-        }
         match self
-            .enqueue_native_inbox_input(legacy_session_id, &reservation, item)
+            .enqueue_native_inbox_input(&handle, &reservation, item)
             .await
         {
             Ok(entry) => serde_json::to_value(SuccessResponse {
@@ -666,15 +701,16 @@ impl ServerRuntime {
 
     async fn enqueue_native_inbox_input(
         self: &Arc<Self>,
-        legacy_session_id: SessionId,
+        handle: &crate::runtime::session_actor::SessionHandle,
         reservation: &crate::runtime::session_actor::snapshots::TurnReservationSnapshot,
         item: PendingInputItem,
     ) -> anyhow::Result<QueueEntry> {
+        let legacy_session_id = handle.id();
         let admitted = self.persist_human_inbox_item(
-            legacy_session_id,
-            reservation.ephemeral,
-            &reservation.pending_turn_queue,
+            handle,
+            reservation,
             &item,
+            crate::runtime::inbox::InboxDestination::Waiting,
         )?;
         let entries = native_queue_entries(
             &reservation
@@ -686,39 +722,7 @@ impl ServerRuntime {
             .iter()
             .find(|entry| entry.queue_item_id == item.id)
             .cloned()
-            .unwrap_or_else(|| QueueEntry {
-                delivery: item.delivery(),
-                delivery_locked: queue_delivery_locked(&item),
-                origin: item.host_message_origin(),
-                queue_item_id: item.id,
-                position: entries.len().max(1) as u32,
-                input: match &item.kind {
-                    PendingInputKind::UserInput { input, .. } => input.clone(),
-                    PendingInputKind::UserText { text } => {
-                        vec![UserInput::Text { text: text.clone() }]
-                    }
-                    _ => Vec::new(),
-                },
-                preview: match &item.kind {
-                    PendingInputKind::UserInput { display_text, .. } => display_text
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect(),
-                    PendingInputKind::UserText { text } => text
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect(),
-                    _ => String::new(),
-                },
-                enqueued_at: item.created_at,
-                recovery_required: false,
-            });
+            .ok_or_else(|| anyhow::anyhow!("waiting input no longer present"))?;
         if admitted {
             self.broadcast_queue_updated(
                 legacy_session_id,
@@ -741,7 +745,7 @@ impl ServerRuntime {
         &self,
         session_id: SessionId,
         change: QueueChange,
-        queue_item_id: QueueItemId,
+        queue_item_id: ItemId,
         started_turn_id: Option<NativeTurnId>,
     ) {
         let session_id_string = session_id.to_string();

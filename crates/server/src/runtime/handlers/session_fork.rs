@@ -68,7 +68,6 @@ impl ServerRuntime {
         let mut invented = self
             .rollout_store
             .invent_session_persistence(&forked_id.clone());
-        invented.extras.collaboration_mode = Some(forked_runtime.summary.collaboration_mode);
         invented.extras.permission_preset = forked_runtime.summary.permission_preset();
         if let Some(parent) = invented.rollout_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {

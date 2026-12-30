@@ -24,7 +24,7 @@ impl QuestionHandler {
     pub fn new() -> Self {
         let mut spec = ToolSpec::new(
             "request_user_input",
-            "Use this tool when you need to ask the user questions during execution. This allows you to gather user preferences or requirements, clarify ambiguous instructions, get decisions on implementation choices as you work, or offer choices to the user about what direction to take.\n\nUsage notes:\n- Users will always be able to select Other to provide custom text input when the UI supports it.\n- Only provide `options` when there are at least two meaningful, mutually exclusive choices. Do not provide exactly one option; follow the surrounding task instructions if fewer than two meaningful choices exist.\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label.\n- In Plan Mode, use this tool to clarify requirements or choose between approaches BEFORE finalizing your plan.\n- Do NOT use this tool to ask \"Is my plan ready?\" or \"Should I proceed?\".\n- IMPORTANT: Do not reference \"the plan\" in your questions because the user cannot see the plan in the UI until plan approval is requested through the appropriate Plan Mode flow.",
+            "Use this tool when you need to ask the user questions during execution. This allows you to gather user preferences or requirements, clarify ambiguous instructions, get decisions on implementation choices as you work, or offer choices to the user about what direction to take.\n\nUsage notes:\n- Users will always be able to select Other to provide custom text input when the UI supports it.\n- Only provide `options` when there are at least two meaningful, mutually exclusive choices. Do not provide exactly one option; follow the surrounding task instructions if fewer than two meaningful choices exist.\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label.\n- Ask about concrete decisions that affect the work. Avoid routine confirmation requests.",
             JsonSchema::object(
                 std::collections::BTreeMap::from([("questions".to_string(), questions_schema())]),
                 Some(vec!["questions".to_string()]),
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn question_tool_is_available_in_build_mode() {
+    async fn question_tool_requires_a_coordinator() {
         let handler = QuestionHandler::new();
         let ctx = ToolContext {
             output_store: None,
@@ -217,7 +217,6 @@ mod tests {
             },
             cancel_token: tokio_util::sync::CancellationToken::new(),
             agent_scope: crate::contracts::ToolAgentScope::Parent,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
             agent_coordinator: None,
             client_filesystem: None,
             file_read_ledger: None,
@@ -245,12 +244,10 @@ mod tests {
                 None,
             )
             .await
-            .expect_err("missing coordinator should fail after the mode gate");
+            .expect_err("missing coordinator should fail");
 
         assert!(
-            !matches!(error, ToolCallError::BlockedByMode(_)),
-            "request_user_input must not require plan mode: {error}"
+            matches!(error, ToolCallError::ExecutionFailed(message) if message == "request_user_input is unavailable in this runtime")
         );
-        assert!(matches!(error, ToolCallError::ExecutionFailed(_)));
     }
 }

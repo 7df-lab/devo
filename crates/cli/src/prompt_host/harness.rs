@@ -6,7 +6,6 @@ use devo_core::tools::{SandboxPermissionRequest, ToolPermissionRequest, ToolRunt
 use devo_harness::{
     HarnessCommand, HarnessScope, HarnessState, canonical_harness_path, mutate_harness,
 };
-use devo_protocol::CollaborationMode;
 use devo_safety::ResourceKind;
 use serde_json::{Value, json};
 
@@ -29,9 +28,6 @@ pub(super) async fn handle_harness(
         _ => return error_reply(format!("unknown harness action: {action}")),
     };
     let context = runtime.context();
-    if mutation && context.collaboration_mode == CollaborationMode::Plan {
-        return error_reply(format!("denied: {action} blocked in Plan mode"));
-    }
     let scope: HarnessScope = match params.get("scope") {
         Some(value) => match serde_json::from_value(value.clone()) {
             Ok(scope) => scope,
@@ -119,7 +115,7 @@ pub(super) async fn handle_harness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devo_core::tools::{PermissionChecker, ToolRegistry, ToolRuntimeContext};
+    use devo_core::tools::{PermissionChecker, ToolRegistry};
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
 
@@ -189,28 +185,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_plan_denies_global_mutation_but_allows_reads() {
+    async fn cli_global_harness_read_leaves_missing_store_untouched() {
         let home = tempfile::tempdir().unwrap();
-        let runtime = ToolRuntime::new_with_context(
+        let runtime = ToolRuntime::new(
             Arc::new(ToolRegistry::new()),
             super::super::permission_checker(),
-            ToolRuntimeContext {
-                collaboration_mode: CollaborationMode::Plan,
-                ..ToolRuntimeContext::default()
-            },
-        );
-        assert_eq!(
-            handle_harness(
-                &runtime,
-                "delete".into(),
-                "harness.delete",
-                &json!({
-                    "scope":"global", "kind":"memory", "id":"m"
-                }),
-                home.path()
-            )
-            .await,
-            json!({"status":"error", "error":"denied: harness.delete blocked in Plan mode"})
         );
         let reply = handle_harness(
             &runtime,

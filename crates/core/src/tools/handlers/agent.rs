@@ -927,7 +927,6 @@ mod tests {
             },
             cancel_token,
             agent_scope: crate::contracts::ToolAgentScope::Parent,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
             agent_coordinator,
             client_filesystem: None,
             file_read_ledger: None,

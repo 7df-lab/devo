@@ -5,7 +5,6 @@ import {
 
 type LaunchSettings = {
 	sessionId: string
-	mode: "build" | "plan"
 	permissionProfile?: ComposerPermissionProfile
 	goal?: { objective: string; modelID?: string; reasoningEffort?: string }
 }
@@ -22,31 +21,23 @@ type LaunchSettingsClient = {
 /** Apply explicit composer choices without replacing the server's inherited policy. */
 export async function persistNewChatLaunchSettings(
 	client: LaunchSettingsClient | null | undefined,
-	{ sessionId, mode, permissionProfile, goal }: LaunchSettings,
+	{ sessionId, permissionProfile, goal }: LaunchSettings,
 ): Promise<void> {
-	if (!client?.session?.updateSettings) {
-		if (goal) throw new Error("Cannot start the goal without session settings")
-		if (permissionProfile !== undefined) {
-			throw new Error("Cannot apply the selected permission profile: session settings are unavailable")
+	if (permissionProfile !== undefined || goal?.modelID || goal?.reasoningEffort) {
+		if (!client?.session?.updateSettings) {
+			throw new Error("Cannot apply the selected options: session settings are unavailable")
 		}
-		return
-	}
-	try {
+		// Never launch under a potentially more permissive inherited policy.
 		await client.session.updateSettings({
 			sessionId,
-			mode,
 			...(permissionProfile !== undefined ? { permissionProfile } : {}),
 			...(goal?.modelID ? { modelID: goal.modelID } : {}),
 			...(goal?.reasoningEffort ? { reasoningEffort: goal.reasoningEffort } : {}),
 		})
-	} catch (err) {
-		// Never launch under a potentially more permissive inherited policy.
-		if (permissionProfile !== undefined || goal) throw err
-		console.error("Failed to persist launch session settings:", err)
 	}
 	// Native goal creation schedules the continuation. Do not send a duplicate turn.
 	if (goal) {
-		if (!client.goal) throw new Error("The connected runtime does not support goals")
+		if (!client?.goal) throw new Error("The connected runtime does not support goals")
 		await client.goal.set({ sessionId, objective: goal.objective })
 	}
 	if (permissionProfile !== undefined) {

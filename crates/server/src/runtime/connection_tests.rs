@@ -815,7 +815,6 @@ async fn native_and_acp_receive_single_terminal_turn_completed() -> Result<()> {
             variant: None,
             reasoning_effort: None,
         },
-        collaboration_mode: None,
         started_at: Utc::now(),
         completed_at: Some(Utc::now()),
         usage: None,
@@ -1071,7 +1070,6 @@ async fn native_and_acp_projection_preferences() -> Result<()> {
                     variant: None,
                     reasoning_effort: None,
                 },
-                collaboration_mode: None,
                 started_at: Utc::now(),
                 completed_at: Some(Utc::now()),
                 usage: None,
@@ -1836,6 +1834,19 @@ async fn write_abandoned_in_progress_rollout(runtime: &Arc<ServerRuntime>) -> Se
         schema_version: 4,
     };
     store.append_turn(&record, turn).expect("append turn");
+    // A running header alone is an incomplete admission. Recovery needs
+    // actual input or a prompt checkpoint belonging to this turn.
+    let item = crate::persistence::build_item_record(
+        record.id,
+        turn_id,
+        devo_core::ItemId::new(),
+        /*seq*/ 1,
+        devo_core::TurnItem::UserMessage(devo_core::TextItem::text("unfinished work")),
+        Some(TurnStatus::Running),
+        /*worklog*/ None,
+        /*started_at*/ None,
+    );
+    store.append_item(&record, item).expect("append input");
     runtime
         .rollout_store
         .index_rollout_metadata(&runtime.deps.db)
@@ -2232,7 +2243,6 @@ async fn proxy_connection_receives_assistant_deltas_for_other_connections_turns(
                     variant: None,
                     reasoning_effort: None,
                 },
-                collaboration_mode: None,
                 started_at: Utc::now(),
                 completed_at: None,
                 error: None,
@@ -2952,7 +2962,6 @@ async fn state_change_gate_blocks_turn_start_and_compaction() -> Result<()> {
                 variant: None,
                 reasoning_effort: None,
             },
-            collaboration_mode: None,
             started_at: now,
             completed_at: None,
             error: None,
@@ -4070,7 +4079,7 @@ async fn queue_push_idle_starts_turn_and_busy_queues_then_update_remove() -> Res
 }
 
 #[tokio::test]
-async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Result<()> {
+async fn stop_before_materialization_keeps_steer_waiting_and_late_steer_joins_fifo() -> Result<()> {
     use devo_protocol::native::rpc_turn::TurnSteerResult;
 
     let (env, open, started) = NativeEnv::gated().await?;
@@ -4164,10 +4173,11 @@ async fn turn_steer_injects_and_late_unconsumed_degrades_back_to_queue() -> Resu
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let turns = session_turns_json(&env.runtime, env.connection_id, session_id).await;
-            let has_completed_followup = turns
+            let completed_followups = turns
                 .iter()
-                .any(|turn| turn["status"] == serde_json::json!("completed"));
-            if has_completed_followup
+                .filter(|turn| turn["status"] == serde_json::json!("completed"))
+                .count();
+            if completed_followups == 2
                 && queue_list(&env.runtime, env.connection_id, session_id)
                     .await
                     .is_empty()
@@ -4316,8 +4326,13 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     rebuilt.load_persisted_sessions().await?;
     let rebuilt_connection = initialized_connection(&rebuilt).await;
     let entries = queue_list(&rebuilt, rebuilt_connection, session_id).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].preview, "stale steer");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.preview.as_str())
+            .collect::<Vec<_>>(),
+        vec!["queued text", "stale steer"]
+    );
     assert!(
         rebuilt
             .deps
@@ -4326,17 +4341,14 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
             .iter()
             .all(|item| item.id != steer_item.id)
     );
-    // Wait for the recovered legacy input to settle before dropping this
-    // runtime; interrupting an admitted claim must correctly recover as held.
-    wait_turn_idle(&rebuilt, session_id).await;
+    // A second inspection preserves order and identities without consuming.
     drop(rebuilt);
     let restarted = build_runtime(&cwd);
     restarted.load_persisted_sessions().await?;
     let restarted_connection = initialized_connection(&restarted).await;
-    assert!(
-        queue_list(&restarted, restarted_connection, session_id)
-            .await
-            .is_empty()
+    assert_eq!(
+        queue_list(&restarted, restarted_connection, session_id).await,
+        entries
     );
 
     let (env, open, started) = NativeEnv::gated().await?;
@@ -4386,7 +4398,7 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     );
     rebuilt.load_persisted_sessions().await?;
     let rebuilt_connection = initialized_connection(&rebuilt).await;
-    // The claimed input is not a waiter. The ordinary follow-up stays queued
+    // Materialized input belongs to recovery. The ordinary follow-up stays queued
     // while the separate interrupted turn remains recoverable.
     let waiting = queue_list(&rebuilt, rebuilt_connection, session_id).await;
     assert_eq!(waiting.len(), 1);
@@ -4474,20 +4486,21 @@ async fn queue_persistence_restart_and_steer_restore() -> Result<()> {
     let TurnSteerResult::DegradedToQueue { entry } = steered else {
         panic!("expected queued steering until the next model boundary, got {steered:?}");
     };
-    assert!(!entry.queue_item_id.as_str().is_empty());
+    // Simulate a legacy duplicate waiting row with this exact ItemId. A
+    // different ItemId under the same admission key is ambiguous evidence.
+    let admitted = env
+        .runtime
+        .deps
+        .db
+        .list_pending(&session_id, crate::db::QueueType::Turn)?;
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].id, entry.queue_item_id);
     open.store(true, std::sync::atomic::Ordering::SeqCst);
     wait_turn_idle(&env.runtime, session_id).await;
-    env.runtime.deps.db.push_pending(
-        &session_id,
-        crate::db::QueueType::Steer,
-        &devo_core::PendingInputItem::new(
-            devo_core::PendingInputKind::UserText {
-                text: "duplicate steer".into(),
-            },
-            None,
-            chrono::Utc::now(),
-        ),
-    )?;
+    env.runtime
+        .deps
+        .db
+        .push_pending(&session_id, crate::db::QueueType::Steer, &admitted[0])?;
     let cwd = env.cwd().to_path_buf();
     drop(env.runtime);
     let rebuilt = build_runtime(&cwd);
@@ -5710,13 +5723,23 @@ async fn native_user_input_request_resolves_pending_question() -> Result<()> {
     }
 
     let turn_id = TurnId::new();
+    let turn = serde_json::from_value(serde_json::json!({
+        "id": turn_id, "sessionId": session_id, "sequence": 1,
+        "kind": "regular", "status": "inProgress",
+        "model": {"provider": "test", "model": "test-model"},
+        "startedAt": chrono::Utc::now()
+    }))?;
+    runtime.active_turns.register_turn(session_id, turn).await;
+    runtime
+        .active_turns
+        .insert_cancel_token(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     let runtime_for_tool = Arc::clone(&runtime);
     let tool_call = tokio::spawn(async move {
         runtime_for_tool
             .request_user_input_for_tool(
                 session_id,
                 turn_id,
-                "question-call-1".to_string(),
                 devo_protocol::RequestUserInputArgs {
                     questions: vec![
                         serde_json::from_value(serde_json::json!({
@@ -5747,10 +5770,10 @@ async fn native_user_input_request_resolves_pending_question() -> Result<()> {
         request.expect("userInput/request must be fanned out")
     };
     assert_eq!(request["method"].as_str(), Some("userInput/request"));
-    assert_eq!(
-        request["params"]["requestId"].as_str(),
-        Some("question-call-1")
-    );
+    let id = request["params"]["requestId"]
+        .as_str()
+        .context("request id")?;
+    assert!(!id.is_empty());
 
     runtime
         .resolve_client_response(
@@ -5759,7 +5782,7 @@ async fn native_user_input_request_resolves_pending_question() -> Result<()> {
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
                 "result": {
-                    "requestId": "question-call-1",
+                    "requestId": id,
                     "answers": { "q1": { "answers": ["blue"] } },
                 },
             }),
@@ -6858,12 +6881,9 @@ async fn child_agent_message_to_idle_parent_starts_wake_turn() -> Result<()> {
 }
 
 #[tokio::test]
-async fn resume_hydrates_child_sessions_for_approval_recovery() -> Result<()> {
-    // Regression: children load lazily (only when a parent tool awaits them),
-    // so after a server restart a child turn parked on an approval checkpoint
-    // never re-registered its waiting-approval lane and the approval was never
-    // reissued — the parent flow waiting on the child stayed stuck forever.
-    // Resuming the root must restore pending lanes while leaving idle children cold.
+async fn resume_expires_child_approvals_without_reissuing_orphaned_controls() -> Result<()> {
+    // A finished child can remain cold. A legacy waiting revision requires
+    // reconciliation even if the child already reached a terminal turn.
     let (env, open, started) = NativeEnv::gated().await?;
     let parent_session_id = env.session().await?;
 
@@ -6979,7 +6999,7 @@ async fn resume_hydrates_child_sessions_for_approval_recovery() -> Result<()> {
         .await
         .remove(&parent_session_id);
     env.runtime
-        .hydrate_child_sessions_for_approval_recovery(parent_session_id)
+        .reconcile_child_sessions(parent_session_id)
         .await;
     assert!(
         env.runtime.session(child_session_id).await.is_none(),
@@ -7003,8 +7023,7 @@ async fn resume_hydrates_child_sessions_for_approval_recovery() -> Result<()> {
         vec![listed.agents[0].id],
     );
 
-    // A waiting item can outlive its turn. A parent subscription must find the
-    // lane even if the most recent turn record is terminal.
+    // Simulate a crash between a terminal turn and the closing revision.
     let now = Utc::now();
     let approval_id = "restart-approval".to_owned();
     env.runtime.rollout_store.append_approval_checkpoint(
@@ -7056,21 +7075,22 @@ async fn resume_hydrates_child_sessions_for_approval_recovery() -> Result<()> {
         },
     )?;
     env.runtime
-        .hydrate_child_sessions_for_approval_recovery(parent_session_id)
+        .reconcile_child_sessions(parent_session_id)
         .await;
     assert!(env.runtime.session(child_session_id).await.is_some());
-    let pending = env
-        .runtime
-        .session_interactive
-        .pending_snapshot(parent_session_id)
-        .await;
-    assert_eq!(
-        pending
-            .approvals
-            .into_iter()
-            .map(|item| (item.owner_session_id, item.approval_id))
-            .collect::<Vec<_>>(),
-        vec![(child_session_id, approval_id)]
+    assert!(
+        env.runtime
+            .session_interactive
+            .pending_snapshot(parent_session_id)
+            .is_empty()
+    );
+    let history = devo_core::read_canonical_history_for_session(&path, &child_session_id)?;
+    let expired = history.items.last().context("closed child interaction")?;
+    assert_eq!(expired.state, ItemState::Interrupted);
+    assert!(
+        matches!(&expired.item, devo_protocol::native::item::Item::Approval {
+        approval_id: id, decision: None, ..
+    } if *id == approval_id)
     );
     Ok(())
 }
@@ -7162,8 +7182,8 @@ async fn hydrated_child_regains_agent_registry_parent_linkage() -> Result<()> {
         "registry drop must remove the linkage"
     );
 
-    // Lazy re-hydration (the same path resume, Agents View, and approval
-    // recovery all take) must rebuild the linkage with the spawn identity.
+    // Lazy re-hydration during resume, Agents View or child reconciliation
+    // must rebuild the linkage with the original spawn identity.
     env.runtime
         .get_or_load_parent_session(child_session_id)
         .await
@@ -7407,37 +7427,24 @@ async fn schedule_dispatch_retires_job_for_missing_session() -> Result<()> {
 
 #[tokio::test]
 async fn schedule_dispatch_keeps_distinct_occurrence_with_identical_queued_text() -> Result<()> {
-    // Regression: a heartbeat interval shorter than the turn duration piles
-    // identical fires onto the pending queue without bound (each drained
-    // fire is itself a turn). A fire whose prompt is already queued is a
-    // no-op nudge and must be skipped.
-    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let env = NativeEnv::with_provider(Arc::new(GatedProvider {
-        open: Arc::clone(&open),
-        started: Arc::clone(&started),
-    }))
-    .await?;
+    // A human waiter and an unrelated occurrence can have identical text.
+    // Use a real active turn as the dispatch barrier throughout admission.
+    let (env, open, started) = NativeEnv::gated().await?;
     let session_id = env.session().await?;
-
-    // Seed the pending queue with the exact heartbeat text, as an earlier
-    // fire queued behind a busy turn would have left it.
-    let reservation = env
-        .runtime
-        .session_turn_reservation_snapshot(session_id)
-        .await
-        .expect("session actor snapshot");
-    reservation
-        .pending_turn_queue
-        .lock()
-        .expect("pending turn queue mutex should not be poisoned")
-        .push_back(devo_core::PendingInputItem::new(
-            devo_core::PendingInputKind::UserText {
-                text: "dedup probe heartbeat".to_string(),
-            },
-            None,
-            chrono::Utc::now(),
-        ));
+    let turn = start_turn(&env.runtime, env.connection_id, session_id, "hold open").await?;
+    wait_flag(&started, "turn started").await;
+    let queued = env
+        .rpc(
+            3,
+            "session/queue/push",
+            serde_json::json!({
+                "sessionId": session_id,
+                "input": [{"type":"text","text":"dedup probe heartbeat"}],
+                "idempotencyKey": "human-identical-text"
+            }),
+        )
+        .await;
+    assert!(queued.get("error").is_none(), "{queued}");
 
     env.rpc(
         4,
@@ -7454,26 +7461,17 @@ async fn schedule_dispatch_keeps_distinct_occurrence_with_identical_queued_text(
     tokio::time::sleep(Duration::from_millis(10)).await;
     env.runtime.dispatch_due_schedule_jobs().await?;
 
-    let queue_after = env
-        .runtime
-        .session_turn_reservation_snapshot(session_id)
-        .await
-        .expect("session actor snapshot after dispatch");
-    let queue_len = queue_after
-        .pending_turn_queue
-        .lock()
-        .expect("pending turn queue mutex should not be poisoned")
-        .len();
+    let entries = queue_list(&env.runtime, env.connection_id, session_id).await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].origin, None);
     assert_eq!(
-        queue_len, 2,
-        "a distinct scheduled occurrence must not coalesce by human prompt text"
+        entries[1].origin.as_ref().map(|origin| origin.source),
+        Some(devo_protocol::native::host_message::HostMessageSource::Schedule),
     );
-    assert!(
-        env.runtime
-            .runtime_active_turn_id(session_id)
-            .await
-            .is_none(),
-        "held queue head must still prevent a new turn"
+    assert_ne!(entries[0].queue_item_id, entries[1].queue_item_id);
+    assert_eq!(
+        env.runtime.runtime_active_turn_id(session_id).await,
+        Some(turn)
     );
     open.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
@@ -7551,3 +7549,6 @@ async fn final_query_usage_waits_for_full_outbound_queue() -> Result<()> {
 
 #[path = "usage_publication_tests.rs"]
 mod usage_publication_tests;
+
+#[path = "inbox_isolation_tests.rs"]
+mod inbox_isolation_tests;

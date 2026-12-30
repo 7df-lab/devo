@@ -1,15 +1,12 @@
 import type { NativeAgentConnection } from "./native-agent-connection.js";
 
-/** Attach to the CLI target before starting InteractiveMode. */
+/** Attach to an explicitly resumed CLI target before starting InteractiveMode. */
 export async function openCliSession(
-  connection: Pick<NativeAgentConnection, "newSession" | "switchSession">,
+  connection: Pick<NativeAgentConnection, "switchSession">,
   resumeTarget: string | undefined,
 ): Promise<void> {
   const sessionId = resumeTarget?.trim();
-  if (!sessionId) {
-    await connection.newSession();
-    return;
-  }
+  if (!sessionId) return;
   // InteractiveMode consumes this same in-flight history in getInitialSnapshot().
   const resumed = await connection.switchSession(sessionId, { historyLoadMode: "paged" });
   if (resumed.cancelled) throw new Error(`Failed to resume session ${sessionId}`);

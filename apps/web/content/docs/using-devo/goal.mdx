@@ -50,21 +50,19 @@ and `/goal clear`. When paused, it suggests `/goal edit`, `/goal resume`, and
 
 ## How Continuation Works
 
-An active goal is inserted into Build-mode turns as goal context. Devo receives
+Each turn includes the active goal in its context. devo receives
 the objective, current usage, token budget, and remaining tokens, then uses that
 context to keep moving toward the same end state.
 
 After a turn completes, the server may start an internal continuation turn for
-the active goal. This continuation is a normal Build-mode turn, but it is
-started by the runtime instead of a new typed user message.
+the active goal without waiting for another message from you.
 
 Continuation only starts when the session is idle. It does not start while:
 
 - another turn is running;
 - approval is waiting for a response;
 - Devo is waiting for user input;
-- a user turn is queued;
-- the session is currently in Plan Mode.
+- a user turn is queued.
 
 If the previous turn failed after the goal was last updated, Devo pauses the
 goal instead of continuing blindly.
@@ -96,21 +94,17 @@ budget and starts a wrap-up turn. That turn should not begin new substantive
 work. It should summarize progress, identify what remains, and leave a clear
 next step.
 
-## Goal Mode And Plan Mode
+## Planning before setting a goal
 
-Goals apply to Build-mode work. Plan Mode suppresses goal continuation context
-so planning does not accidentally execute a long-running objective.
-
-Use Plan Mode first when the objective itself needs discussion:
+Use the [/plan skill](./plan) to agree on the objective first. If a goal is
+already active, use `/goal pause` to stop automatic continuation while you
+review the proposal. The skill leaves active goals unchanged.
 
 ```text
-Shift+Tab to PLAN
-Plan how to split the docs rebuild into product docs, user guide, contributor
-docs, and provider reference.
+/plan Split the docs into a user guide, contributor docs, and a provider reference.
 ```
 
-Then switch back to Build mode and set the goal once the desired outcome is
-clear:
+Once you agree on the structure, you can set the goal.
 
 ```text
 /goal Rebuild the docs in the agreed structure and verify the rendered site.

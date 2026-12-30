@@ -44,124 +44,94 @@ pub(super) fn approval_decision_from_native(
     (decision_value, scope)
 }
 
+fn decode_approval(
+    response: serde_json::Value,
+    expected: &str,
+) -> Result<(ApprovalDecisionValue, ApprovalScopeValue), String> {
+    let answer =
+        serde_json::from_value::<devo_protocol::native::methods::ApprovalRespondParams>(response)
+            .map_err(|error| format!("invalid native approval response: {error}"))?;
+    if answer.request_id != expected {
+        return Err("approval response targets another request".into());
+    }
+    Ok(approval_decision_from_native(&answer.decision))
+}
+
+fn decode_user_input(
+    response: serde_json::Value,
+    expected: &str,
+) -> Result<RequestUserInputResponse, String> {
+    let answer =
+        serde_json::from_value::<devo_protocol::native::methods::UserInputRespondParams>(response)
+            .map_err(|error| format!("invalid native user-input response: {error}"))?;
+    if answer.request_id != expected {
+        return Err("answer targets another request".into());
+    }
+    let answers = serde_json::from_value(answer.answers)
+        .map_err(|error| format!("invalid native user-input answers: {error}"))?;
+    Ok(RequestUserInputResponse { answers })
+}
+
 impl ServerRuntime {
     pub(super) async fn reissue_pending_control_requests(
         self: &Arc<Self>,
         connection_id: u64,
         requests: Vec<devo_protocol::native::event::PendingControlRequest>,
     ) -> Vec<devo_protocol::native::event::PendingControlRequest> {
+        use super::session_interactive::ControlReply;
         use devo_protocol::native::event::ControlRequestKind;
-        use devo_protocol::native::item::Item;
 
         let mut answerable = Vec::new();
         for request in requests {
-            let session_id = request.item.session_id;
-            let turn_id = request.item.turn_id;
-            let (method, approval_controller) = match (&request.kind, &request.item.item) {
-                (ControlRequestKind::ApprovalCommand, Item::Approval { approval_id, .. }) => (
-                    "approval/command/request",
-                    self.session_interactive
-                        .approval_controller(approval_id)
-                        .await,
-                ),
-                (ControlRequestKind::ApprovalFileChange, Item::Approval { approval_id, .. }) => (
-                    "approval/fileChange/request",
-                    self.session_interactive
-                        .approval_controller(approval_id)
-                        .await,
-                ),
-                (ControlRequestKind::ApprovalPermission, Item::Approval { approval_id, .. }) => (
-                    "approval/permission/request",
-                    self.session_interactive
-                        .approval_controller(approval_id)
-                        .await,
-                ),
-                (ControlRequestKind::UserInput, Item::UserInputRequest { .. }) => {
-                    ("userInput/request", None)
-                }
-                (ControlRequestKind::GoalCompletion, _) => continue,
-                _ => continue,
-            };
-            if !matches!(request.kind, ControlRequestKind::UserInput)
-                && approval_controller.is_none()
-            {
+            let Some((lifetime, reply)) = self.session_interactive.controller(&request) else {
                 continue;
-            }
-
-            let params = serde_json::to_value(&request.item.item)
-                .expect("serialize recovered control request item");
-            let host_session_id = approval_controller
-                .as_ref()
-                .map(|(host_session_id, _)| *host_session_id)
-                .unwrap_or(session_id);
-            let cancel_token = self
-                .active_turns
-                .cancel_token_for_host_or_session(host_session_id, session_id)
-                .await;
+            };
+            let method = match request.kind {
+                ControlRequestKind::ApprovalCommand => "approval/command/request",
+                ControlRequestKind::ApprovalFileChange => "approval/fileChange/request",
+                ControlRequestKind::ApprovalPermission => "approval/permission/request",
+                ControlRequestKind::UserInput => "userInput/request",
+                ControlRequestKind::GoalCompletion => continue,
+            };
+            let params =
+                serde_json::to_value(&request.item.item).expect("serialize waiting control");
             let (enqueued_tx, mut enqueued_rx) = tokio::sync::mpsc::unbounded_channel();
             let runtime = Arc::clone(self);
             let request_id = request.request_id.clone();
-            let spawn_session_id = session_id;
-            let spawn_turn_id = turn_id;
-            let spawn_request_id = request_id.clone();
-            let method = method.to_string();
             tokio::spawn(async move {
-                let response = runtime
+                let Ok(response) = runtime
                     .send_request_to_connection_cancellable_with_enqueue_signal(
                         connection_id,
-                        &method,
+                        method,
                         params,
-                        cancel_token,
+                        lifetime.clone(),
                         enqueued_tx,
                     )
-                    .await;
-                let Ok(response) = response else {
+                    .await
+                else {
                     return;
                 };
-                if method == "userInput/request" {
-                    let Ok(answer) = serde_json::from_value::<
-                        devo_protocol::native::methods::UserInputRespondParams,
-                    >(response) else {
-                        return;
-                    };
-                    let Ok(answers) = serde_json::from_value::<
-                        std::collections::HashMap<String, devo_protocol::RequestUserInputAnswer>,
-                    >(answer.answers) else {
-                        return;
-                    };
-                    runtime
-                        .resolve_user_input_from_native(
-                            spawn_session_id,
-                            spawn_turn_id,
-                            spawn_request_id,
-                            devo_protocol::RequestUserInputResponse { answers },
-                        )
-                        .await;
-                } else if let Some((host_session_id, controller)) = approval_controller
-                    && let Ok(answer) = serde_json::from_value::<
-                        devo_protocol::native::methods::ApprovalRespondParams,
-                    >(response)
-                {
-                    let (decision, scope) = approval_decision_from_native(&answer.decision);
-                    let interrupt_generation = runtime.input_interrupt_generation(spawn_session_id);
-                    if runtime.active_turns.has_session(spawn_session_id).await {
-                        let _ = controller.send((decision, scope));
-                    } else {
-                        runtime
-                            .resolve_approval_from_control_response(
-                                host_session_id,
-                                spawn_session_id,
-                                spawn_turn_id,
-                                &spawn_request_id,
-                                decision,
-                                scope,
-                                interrupt_generation,
-                            )
-                            .await;
-                    }
+                if lifetime.is_cancelled() {
+                    return;
                 }
+                let answer = if method == "userInput/request" {
+                    let Ok(answer) = decode_user_input(response, &request_id) else {
+                        return;
+                    };
+                    ControlReply::UserInput(answer)
+                } else {
+                    let Ok((decision, scope)) = decode_approval(response, &request_id) else {
+                        return;
+                    };
+                    ControlReply::Approval(decision, scope)
+                };
+                // This sender belongs to exactly one live tool invocation.
+                // A controller may never grant permission or start a turn.
+                let _ = reply.try_send(answer);
             });
-            if enqueued_rx.recv().await.is_some() {
+            if enqueued_rx.recv().await.is_some()
+                && self.session_interactive.controller(&request).is_some()
+            {
                 answerable.push(request);
             }
         }
@@ -320,12 +290,12 @@ impl ServerRuntime {
                 }
             };
             let decision = if native {
-                match serde_json::from_value::<devo_protocol::native::methods::ApprovalRespondParams>(
+                decode_approval(
                     response,
-                ) {
-                    Ok(answer) => Ok(approval_decision_from_native(&answer.decision)),
-                    Err(error) => Err(format!("invalid native approval response: {error}")),
-                }
+                    request.native_params["approvalId"]
+                        .as_str()
+                        .unwrap_or_default(),
+                )
             } else {
                 match serde_json::from_value::<devo_protocol::AcpRequestPermissionResponse>(
                     response,
@@ -429,33 +399,18 @@ impl ServerRuntime {
             let Ok(response) = response else {
                 continue;
             };
-            let answer = match serde_json::from_value::<
-                devo_protocol::native::methods::UserInputRespondParams,
-            >(response)
-            {
-                Ok(answer) => answer,
-                Err(error) => {
-                    last_error = Some(format!("invalid native user-input response: {error}"));
-                    continue;
-                }
-            };
-            match serde_json::from_value::<
-                std::collections::HashMap<String, devo_protocol::RequestUserInputAnswer>,
-            >(answer.answers)
-            {
-                Ok(answers) => {
-                    return Ok(devo_protocol::RequestUserInputResponse { answers });
-                }
-                Err(error) => {
-                    last_error = Some(format!("invalid native user-input answers: {error}"));
-                }
+            match decode_user_input(
+                response,
+                request.params["requestId"].as_str().unwrap_or_default(),
+            ) {
+                Ok(answer) => return Ok(answer),
+                Err(error) => last_error = Some(error),
             }
         }
         Err(last_error.unwrap_or_else(|| "no Native user-input controller answered".to_string()))
     }
 
-    /// After `session/resume` hydrates waiters, reissue only when this
-    /// connection already subscribed (so `subscription/create` will not).
+    /// Reconnect only to a live tool when the client subscribed before opening.
     pub(super) async fn reissue_pending_controls_if_subscribed(
         self: &Arc<Self>,
         connection_id: u64,
@@ -481,12 +436,33 @@ impl ServerRuntime {
         if !subscribed {
             return;
         }
-        let pending = self
-            .pending_control_requests(&[StreamSelector::Session {
-                session_id: *session_id,
-            }])
-            .await;
+        let pending = self.pending_control_requests(&[StreamSelector::Session {
+            session_id: *session_id,
+        }]);
         self.reissue_pending_control_requests(connection_id, pending)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn approval_and_user_input_reject_stale_answers_even_under_a_new_transport_id() {
+        // The transport has already selected the current JSON-RPC request.
+        // A payload copied from a previous execution must still fail.
+        let approval = json!({
+            "requestId":"expired",
+            "decision":{"decision":"approved","scope":"session","decidedAt":chrono::Utc::now()}
+        });
+        let question = json!({
+            "requestId":"expired", "answers":{"choice":{"answers":["A"]}}
+        });
+        assert!(decode_approval(approval.clone(), "expired").is_ok());
+        assert!(decode_user_input(question.clone(), "expired").is_ok());
+        assert!(decode_approval(approval, "current").is_err());
+        assert!(decode_user_input(question, "current").is_err());
     }
 }

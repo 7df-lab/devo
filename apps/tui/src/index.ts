@@ -46,7 +46,7 @@ export async function main(): Promise<void> {
   };
 
   // Create connection and attach stdout BEFORE any RPC awaits so initialize /
-  // session/new / subscription/create responses are not lost.
+  // session/resume / subscription/create responses are not lost.
   const conn = NativeAgentConnection.create({
     writeLine,
     cwd,

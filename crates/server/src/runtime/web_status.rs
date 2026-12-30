@@ -364,6 +364,8 @@ impl HostedWebChecks {
                 }],
             }];
             request.hosted_tools = vec![capability.definition()];
+            // Hosted-web capability probes belong to the provider route, not a
+            // session or turn, so they are outside session usage totals.
             let result = match tokio::time::timeout(
                 PROBE_TIMEOUT,
                 router.complete(probe.route.clone(), request),

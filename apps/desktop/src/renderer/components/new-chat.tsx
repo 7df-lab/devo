@@ -17,6 +17,7 @@ import {
 import { SlashCommandPopover, type SlashCommandPopoverHandle } from "./chat/slash-command-popover"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@devo/ui/components/tooltip"
 import { useNavigate, useParams } from "@tanstack/react-router"
+import { toast } from "sonner"
 import { useAtom, useAtomValue } from "jotai"
 import {
 	GitForkIcon,
@@ -54,7 +55,7 @@ import type { FileAttachment } from "../lib/types"
 import { getProjectClient } from "../services/connection-manager"
 import { createWorktree, randomWorktreeName } from "../services/worktree-service"
 import { BranchPicker } from "./branch-picker"
-import { ComposerModeChip } from "./chat/composer-mode-chip"
+import { ComposerGoalChip } from "./chat/composer-goal-chip"
 import { ComposerPermissionPicker } from "./chat/composer-permission-picker"
 import {
 	DEFAULT_COMPOSER_PERMISSION_PROFILE,
@@ -227,7 +228,7 @@ function AttachButton({ disabled }: { disabled?: boolean }) {
 
 type LaunchMessage = {
 	text: string
-	mode: "build" | "plan"
+	skill?: string
 	goal?: { objective: string; modelID?: string; reasoningEffort?: string }
 	files?: FileAttachment[]
 }
@@ -258,7 +259,6 @@ export function NewChat() {
 	const [selectedModel, setSelectedModel] = useState<ModelRef | null>(null)
 	const [selectedAgent, setSelectedAgent] = useState<string | null>(null)
 	const [selectedVariant, setSelectedVariant] = useState<string | undefined>(undefined)
-	const [collaborationMode, setCollaborationMode] = useState<"build" | "plan">("build")
 	const [activeTrigger, setActiveTrigger] = useState<"goal" | null>(null)
 	// An unset picker inherits the server/project policy, rather than overwriting it.
 	const [permissionProfile, setPermissionProfile] =
@@ -385,10 +385,6 @@ export function NewChat() {
 		const parsed = parseComposerSlash(text)
 		if (!parsed) return false
 		switch (parsed.name) {
-			case "plan":
-				setCollaborationMode("plan")
-				controllerRef.current?.setText("")
-				return true
 			case "goal":
 				setActiveTrigger("goal")
 				controllerRef.current?.setText("")
@@ -401,10 +397,13 @@ export function NewChat() {
 				setSkillPickerOpen(true)
 				controllerRef.current?.setText("")
 				return true
+			case "recover":
+				toast.info("Nothing to recover")
+				return true
 			case "compact":
 			case "fork":
 			case "side":
-				return false
+			case "plan":
 			case "research":
 				return false
 		}
@@ -413,7 +412,7 @@ export function NewChat() {
 	const handleSlashSelect = useCallback(
 		(command: string) => {
 			handleSlashClose()
-			if (applyComposerSlash(command)) return
+			if (command !== "/recover" && applyComposerSlash(command)) return
 			const ctrl = controllerRef.current
 			if (!ctrl) return
 			ctrl.setText(command)
@@ -458,17 +457,10 @@ export function NewChat() {
 	// Delegate keyboard events to open popovers before the composer handles Enter.
 	const handleTextareaKeyDown = useCallback(
 		(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-			if (e.key === "Tab" && e.shiftKey) {
-				e.preventDefault()
-				handleSlashClose()
-				handleMentionClose()
-				setCollaborationMode((mode) => (mode === "plan" ? "build" : "plan"))
-				return
-			}
 			if (slashPopoverRef.current?.handleKeyDown(e)) return
 			if (mentionPopoverRef.current?.handleKeyDown(e)) return
 		},
-		[handleMentionClose, handleSlashClose],
+		[],
 	)
 
 	// Resolve active agent for model resolution
@@ -576,7 +568,7 @@ export function NewChat() {
 
 	/** Launch a session in local mode (no worktree). */
 	const launchLocal = useCallback(
-		async ({ text: promptText, mode: collaborationMode, goal, files }: LaunchMessage) => {
+		async ({ text: promptText, skill, goal, files }: LaunchMessage) => {
 			const session = await createSession(selectedDirectory)
 			if (!session) throw new Error("Failed to create session")
 
@@ -588,7 +580,6 @@ export function NewChat() {
 			persistProjectModel()
 			await persistNewChatLaunchSettings(getProjectClient(selectedDirectory), {
 				sessionId: session.id,
-				mode: collaborationMode,
 				permissionProfile,
 				goal,
 			})
@@ -599,7 +590,7 @@ export function NewChat() {
 				agent: selectedAgent ?? undefined,
 				variant: selectedVariant,
 				files,
-				collaborationMode,
+				skill,
 			})
 			clearDraft()
 		},
@@ -627,7 +618,7 @@ export function NewChat() {
 	 * creation, and prompt sending happen in the background.
 	 */
 	const launchWorktree = useCallback(
-		({ text: promptText, mode: collaborationMode, goal, files }: LaunchMessage) => {
+		({ text: promptText, skill, goal, files }: LaunchMessage) => {
 			const sessionSlug = randomWorktreeName()
 
 			// Create a stub session so the chat view can render immediately.
@@ -690,7 +681,6 @@ export function NewChat() {
 
 					await persistNewChatLaunchSettings(getProjectClient(sdkDirectory), {
 						sessionId: session.id,
-						mode: collaborationMode,
 						permissionProfile,
 						goal,
 					})
@@ -705,7 +695,7 @@ export function NewChat() {
 						agent: selectedAgent ?? undefined,
 						variant: selectedVariant,
 						files,
-						collaborationMode,
+						skill,
 					})
 				} catch (err) {
 					console.error("Worktree launch failed:", err)
@@ -750,7 +740,7 @@ export function NewChat() {
 				if (submission.kind === "command" && applyComposerSlash(submission.text)) return
 				const message: LaunchMessage = {
 					text: submission.text,
-					mode: submission.kind === "plan" ? "plan" : collaborationMode,
+					skill: submission.kind === "skill" ? submission.name : undefined,
 					goal: submission.kind === "goal"
 						? { objective: submission.text, modelID: selectedModel?.modelID, reasoningEffort: selectedVariant }
 						: undefined,
@@ -773,7 +763,6 @@ export function NewChat() {
 			launchWorktree,
 			applyComposerSlash,
 			activeTrigger,
-			collaborationMode,
 			selectedModel,
 			selectedVariant,
 		],
@@ -810,6 +799,7 @@ export function NewChat() {
 						<div className="relative">
 							<SlashCommandPopover
 								session="new"
+								directory={selectedDirectory || null}
 								ref={slashPopoverRef}
 								query={slashQuery}
 								open={slashOpen}
@@ -859,16 +849,8 @@ export function NewChat() {
 												disabled={launching || !selectedDirectory}
 											/>
 										)}
-										{collaborationMode === "plan" && (
-											<ComposerModeChip
-												variant="plan"
-												disabled={launching}
-												onRemove={() => setCollaborationMode("build")}
-											/>
-										)}
 										{activeTrigger === "goal" && (
-											<ComposerModeChip
-												variant="goal"
+											<ComposerGoalChip
 												disabled={launching}
 												onRemove={() => setActiveTrigger(null)}
 											/>

@@ -21,6 +21,46 @@ use devo_protocol::native::turn::Turn;
 
 use super::rollout::{InternalRecord, RolloutLine, RolloutLineReadError, parse_rollout_line};
 
+/// The old rollout format persisted a UserMessage without its admission
+/// receipt. Keep just the identity evidence, including rolled-back inputs.
+/// A fork can rewrite both envelope ownership and creation timestamps, so
+/// use the source marker and original turn header to establish provenance.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LegacyInboxHistory {
+    inputs: Vec<LegacyInput>,
+    inherited: HashSet<(SessionId, TurnId)>,
+    local_fork_turns: HashSet<(SessionId, TurnId)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LegacyInput {
+    session: SessionId,
+    turn: TurnId,
+    item: ItemId,
+    key: Option<String>,
+}
+
+impl CanonicalHistory {
+    /// Physical-order, session-local materializations for migration only.
+    /// An unkeyed input still prevents treating its turn as a bare header.
+    pub fn legacy_inbox_inputs(
+        &self,
+        session: SessionId,
+    ) -> impl Iterator<Item = (TurnId, ItemId, Option<&str>)> {
+        let fork = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.id == session && s.fork_from_id.is_some());
+        self.legacy_inbox.inputs.iter().filter_map(move |input| {
+            let owner = (session, input.turn);
+            (input.session == session
+                && !self.legacy_inbox.inherited.contains(&owner)
+                && (!fork || self.legacy_inbox.local_fork_turns.contains(&owner)))
+            .then_some((input.turn, input.item, input.key.as_deref()))
+        })
+    }
+}
+
 /// A session's effective canonical history, in file order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CanonicalHistory {
@@ -32,6 +72,11 @@ pub struct CanonicalHistory {
     /// Turns with an acknowledged prompt checkpoint, including rolled-back turns.
     /// Used to prevent redispatching an inbox claim even if its user item was lost.
     pub checkpointed_turn_ids: HashSet<TurnId>,
+    /// Ordered delivery facts from the physical journal, independent of
+    /// visible branches, compaction and rollback. Projections may omit these.
+    pub inbox_deliveries: Vec<(TurnId, crate::InboxDelivery)>,
+    /// Legacy delivery evidence is independent of the visible timeline.
+    pub legacy_inbox: LegacyInboxHistory,
     /// Latest durable recovery disposition for each turn, before history projection.
     pub turn_recovery_dispositions: HashMap<TurnId, crate::durable_execution::RecoveryDisposition>,
     /// Item envelopes in ascending `seq` order, approval folds applied.
@@ -289,14 +334,14 @@ pub fn read_rollout_session_meta_for_session(
 
 /// Reads only the effective transcript-tree tip, avoiding the full typed
 /// history parse on actor construction. Callers that need items, turns, or
-/// tree edges must use [`read_canonical_history`]. The `sessionLeaf` tag is
+/// tree edges must use [`read_canonical_history`]. A leaf or delivery tag is
 /// only a prefilter: matching lines are decoded and folded by
 /// the internal `apply_rollout_line` helper, which preserves the stale-epoch and same-epoch
 /// last-write semantics shared with the canonical reader.
 pub fn read_rollout_session_leaf(path: &Path) -> Result<(Option<ItemId>, u64), HistoryReadError> {
     let mut history = CanonicalHistory::default();
     visit_rollout_file_lines(path, |index, raw, is_last| {
-        if !raw.contains("\"sessionLeaf\"") {
+        if !raw.contains("\"sessionLeaf\"") && !raw.contains("\"delivery\"") {
             return Ok(());
         }
         let Some(line) = parse_history_rollout_line(index, raw, is_last)? else {
@@ -318,7 +363,7 @@ pub fn read_rollout_session_leaf_for_session(
     visit_rollout_file_lines_for_session(
         path,
         session_id,
-        |raw| raw.contains("\"sessionLeaf\""),
+        |raw| raw.contains("\"sessionLeaf\"") || raw.contains("\"delivery\""),
         |_, line| {
             apply_rollout_line(&mut history, line);
             Ok(())
@@ -333,6 +378,20 @@ pub fn apply_rollout_line(history: &mut CanonicalHistory, line: RolloutLine) {
     match line {
         RolloutLine::SessionMeta { session, .. } => history.session = Some(session),
         RolloutLine::Turn { turn, extras, .. } => {
+            let owner = (turn.session_id, turn.id);
+            if extras
+                .as_ref()
+                .is_some_and(|extras| extras.inherited_from_session_id.is_some())
+            {
+                history.legacy_inbox.inherited.insert(owner);
+            } else if history.session.as_ref().is_some_and(|session| {
+                session.id == turn.session_id
+                    && session.fork_from_id.is_some()
+                    && session.at_turn_id != Some(turn.id)
+                    && turn.started_at >= session.created_at
+            }) {
+                history.legacy_inbox.local_fork_turns.insert(owner);
+            }
             // A turn is journaled twice: a running line at start and a
             // terminal line at completion. The canonical projection is one
             // record per turn (terminal state wins, first position kept) —
@@ -353,7 +412,37 @@ pub fn apply_rollout_line(history: &mut CanonicalHistory, line: RolloutLine) {
                 history.latest_context_occupancy = Some(extras);
             }
         }
-        RolloutLine::Item { item, .. } => history.items.push(item),
+        RolloutLine::Item { item, delivery, .. } => {
+            if let Some(delivery) = delivery {
+                history.tree_edges.insert(item.id, item.parent_id);
+                if delivery.leaf_epoch >= history.leaf_epoch {
+                    history.leaf_epoch = delivery.leaf_epoch;
+                    history.leaf_id = Some(item.id);
+                }
+                history.inbox_deliveries.push((item.turn_id, *delivery));
+            } else if let devo_protocol::native::item::Item::UserMessage {
+                origin,
+                client_user_message_id,
+                ..
+            } = &item.item
+            {
+                let key = origin
+                    .as_ref()
+                    .map(|origin| origin.admission_key())
+                    .or_else(|| {
+                        client_user_message_id
+                            .as_deref()
+                            .map(devo_protocol::PendingInputItem::human_admission_key)
+                    });
+                history.legacy_inbox.inputs.push(LegacyInput {
+                    session: item.session_id,
+                    turn: item.turn_id,
+                    item: item.id,
+                    key,
+                });
+            }
+            history.items.push(item);
+        }
         RolloutLine::Internal {
             turn_id: Some(turn_id),
             entry:
@@ -396,7 +485,7 @@ pub fn apply_rollout_line(history: &mut CanonicalHistory, line: RolloutLine) {
                 },
             ..
         } => {
-            // Field-level settings lines (L2-DES-CONV-002 DD-4) fold into the
+            // Field-level settings lines ( DD-4) fold into the
             // canonical session snapshot: the last line per field wins, and
             // the settings epoch raises the session version so canonical
             // readers observe the mutation.
@@ -516,11 +605,7 @@ fn apply_settings_to_canonical_session(
                 }
             }
         }
-        SessionSettingsField::CollaborationMode => {
-            if let Ok(raw) = serde_json::from_value::<String>(value) {
-                session.settings.mode = Some(raw);
-            }
-        }
+        SessionSettingsField::RetiredMode => {}
         SessionSettingsField::Model => {
             // Model lives on `Session::model`, not `SessionSettings`; fold the
             // slug so canonical readers observe the switch.
@@ -643,7 +728,6 @@ mod tests {
                 variant: None,
                 reasoning_effort: None,
             },
-            collaboration_mode: None,
             started_at: Utc.with_ymd_and_hms(2026, 7, 1, 12, 0, 0).unwrap(),
             completed_at: None,
             error: None,
@@ -733,11 +817,13 @@ mod tests {
             &dir.path().join("rollout.jsonl"),
             &[
                 RolloutLine::Item {
+                    delivery: None,
                     v: ROLLOUT_FORMAT_VERSION,
                     timestamp: kept_item.updated_at,
                     item: kept_item,
                 },
                 RolloutLine::Item {
+                    delivery: None,
                     v: ROLLOUT_FORMAT_VERSION,
                     timestamp: dropped_item.updated_at,
                     item: dropped_item,
@@ -770,6 +856,7 @@ mod tests {
         let mut text = String::new();
         text.push_str(
             &serde_json::to_string(&RolloutLine::Item {
+                delivery: None,
                 v: ROLLOUT_FORMAT_VERSION,
                 timestamp: item.updated_at,
                 item,
@@ -788,6 +875,7 @@ mod tests {
     fn append_after_read_snapshot_does_not_turn_truncated_tail_into_middle_damage() {
         let item = assistant_item_envelope(SessionId::new(), TurnId::new(), 1, "ok");
         let valid_line = serde_json::to_string(&RolloutLine::Item {
+            delivery: None,
             v: ROLLOUT_FORMAT_VERSION,
             timestamp: item.updated_at,
             item,
@@ -842,6 +930,7 @@ mod tests {
                 extras: None,
             },
             RolloutLine::Item {
+                delivery: None,
                 v: ROLLOUT_FORMAT_VERSION,
                 timestamp: now,
                 item: item.clone(),
@@ -885,6 +974,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let item = assistant_item_envelope(SessionId::new(), TurnId::new(), 1, "ok");
         let valid_line = serde_json::to_string(&RolloutLine::Item {
+            delivery: None,
             v: ROLLOUT_FORMAT_VERSION,
             timestamp: item.updated_at,
             item,
@@ -914,6 +1004,7 @@ mod tests {
         let mut text = String::new();
         text.push_str(
             &serde_json::to_string(&RolloutLine::Item {
+                delivery: None,
                 v: ROLLOUT_FORMAT_VERSION,
                 timestamp: item.updated_at,
                 item,
@@ -969,7 +1060,6 @@ mod tests {
             fork_at_turn_id: None,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         };
@@ -1020,6 +1110,53 @@ mod tests {
         // Three settings epochs (1, 2, 3) raise the SessionMeta version (1)
         // to 4.
         assert_eq!(session.version, 4);
+    }
+
+    #[test]
+    fn older_settings_and_turns_replay_without_restoring_a_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let id = SessionId::new();
+        let now = fixture_now();
+        let record = session_record_for(id, /*parent*/ None, dir.path(), now);
+        let mut meta = serde_json::to_value(session_meta_line(&record, now)).unwrap();
+        meta["session"]["settings"]["mode"] = serde_json::json!("plan");
+        meta["extras"] = serde_json::json!({
+            "cli_version": "test", "source": "cli", "collaboration_mode": "plan"
+        });
+        let mut settings = serde_json::to_value(settings_line(
+            now,
+            id,
+            SessionSettingsField::Model,
+            serde_json::json!("plan"),
+            /*epoch*/ 1,
+        ))
+        .unwrap();
+        settings["entry"]["field"] = serde_json::json!("collaborationMode");
+        let turn = native_turn_for(
+            id,
+            devo_protocol::native::turn::TurnStatus::Completed,
+            TurnId::new(),
+            /*sequence*/ 1,
+        );
+        let mut line = serde_json::to_value(RolloutLine::Turn {
+            v: ROLLOUT_FORMAT_VERSION,
+            timestamp: now,
+            turn: Box::new(turn.clone()),
+            extras: None,
+        })
+        .unwrap();
+        line["turn"]["collaborationMode"] = serde_json::json!("plan");
+        std::fs::write(
+            &record.rollout_path,
+            format!("{meta}\n{settings}\n{line}\n"),
+        )
+        .unwrap();
+
+        let history = read_canonical_history(&record.rollout_path).expect("replay old journal");
+        let mut expected = native_session_from_record(&record).unwrap();
+        expected.version += 1;
+        assert_eq!(history.session, Some(Box::new(expected)));
+        assert_eq!(history.turns, vec![turn]);
     }
 
     #[test]
@@ -1135,7 +1272,6 @@ mod tests {
                 fork_at_turn_id: None,
                 session_context: None,
                 latest_turn_context: None,
-                collaboration_mode: None,
                 permission_preset: None,
                 schema_version: 2,
             };
@@ -1211,7 +1347,6 @@ mod tests {
             fork_at_turn_id: None,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         };
@@ -1239,6 +1374,7 @@ mod tests {
                 // the line passes the pre-filter and must be discarded by
                 // the typed match, not projected as a header.
                 RolloutLine::Item {
+                    delivery: None,
                     v: ROLLOUT_FORMAT_VERSION,
                     timestamp: now,
                     item: assistant_item_envelope(session_id, turn_id, 1, "sessionMeta"),
@@ -1314,6 +1450,7 @@ mod tests {
                 // A non-leaf payload can contain the tag text; it must not
                 // affect the folded tip after typed dispatch.
                 RolloutLine::Item {
+                    delivery: None,
                     v: ROLLOUT_FORMAT_VERSION,
                     timestamp: now,
                     item: assistant_item_envelope(session_id, turn_id, 1, "sessionLeaf"),
@@ -1379,7 +1516,6 @@ mod tests {
             fork_at_turn_id: None,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         }
@@ -1472,11 +1608,13 @@ mod tests {
                     extras: None,
                 },
                 RolloutLine::Item {
+                    delivery: None,
                     v: ROLLOUT_FORMAT_VERSION,
                     timestamp: now,
                     item: root_item.clone(),
                 },
                 RolloutLine::Item {
+                    delivery: None,
                     v: ROLLOUT_FORMAT_VERSION,
                     timestamp: now,
                     item: child_item.clone(),

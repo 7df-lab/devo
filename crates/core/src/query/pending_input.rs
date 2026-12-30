@@ -7,6 +7,37 @@ use crate::Message;
 use crate::Role;
 use crate::SessionState;
 
+/// Render previously resolved text and media identically for initial input,
+/// steering and recovery. Resolution and any file reads belong to admission.
+pub fn resolved_user_input(
+    input: &str,
+    input_messages: &[String],
+    input_images: &[devo_protocol::PromptImagePart],
+) -> Vec<Message> {
+    let text = if input_messages.is_empty() {
+        vec![input.to_owned()]
+    } else {
+        input_messages.to_vec()
+    };
+    if input_images.is_empty() {
+        return text.into_iter().map(Message::user).collect();
+    }
+
+    let mut content: Vec<_> = text
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| ContentBlock::Text { text })
+        .collect();
+    content.extend(input_images.iter().map(|image| ContentBlock::Image {
+        mime_type: image.mime_type.clone(),
+        data_base64: image.data_base64.clone(),
+    }));
+    vec![Message {
+        role: Role::User,
+        content,
+    }]
+}
+
 pub(super) fn push_pending_input(
     session: &mut SessionState,
     pending: &[PendingInputItem],
@@ -33,35 +64,8 @@ pub(super) fn push_pending_input(
                 prompt_images,
                 ..
             } => {
-                if prompt_images.is_empty() {
-                    if prompt_messages.is_empty() {
-                        session.push_message(Message::user(prompt_text.clone()));
-                    } else {
-                        for prompt_message in prompt_messages {
-                            session.push_message(Message::user(prompt_message.clone()));
-                        }
-                    }
-                } else {
-                    // Match initial-turn input: ordered text parts, then images,
-                    // in one user message. Image-only input needs no empty text.
-                    let text_parts = if prompt_messages.is_empty() {
-                        std::slice::from_ref(prompt_text)
-                    } else {
-                        prompt_messages.as_slice()
-                    };
-                    let mut content: Vec<ContentBlock> = text_parts
-                        .iter()
-                        .filter(|text| !text.trim().is_empty())
-                        .map(|text| ContentBlock::Text { text: text.clone() })
-                        .collect();
-                    content.extend(prompt_images.iter().map(|image| ContentBlock::Image {
-                        mime_type: image.mime_type.clone(),
-                        data_base64: image.data_base64.clone(),
-                    }));
-                    session.push_message(Message {
-                        role: Role::User,
-                        content,
-                    });
+                for message in resolved_user_input(prompt_text, prompt_messages, prompt_images) {
+                    session.push_message(message);
                 }
             }
             devo_protocol::PendingInputKind::ToolCallBlockedByHook {

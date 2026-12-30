@@ -5,10 +5,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{
-    HostBridge, check_or_error, deny_plan_mutation, error_reply, permission_request,
-    plan_mode_denies_mutation, synthetic_tool_call_id,
-};
+use super::{HostBridge, check_or_error, error_reply, permission_request, synthetic_tool_call_id};
 use devo_safety::ResourceKind;
 
 mod effects;
@@ -42,11 +39,6 @@ enum Operation {
 }
 
 pub(crate) async fn handle_factory(bridge: &HostBridge, action: &str, params: &Value) -> Value {
-    if matches!(action, "factory.save" | "factory.spawn" | "factory.cancel")
-        && plan_mode_denies_mutation(bridge)
-    {
-        return deny_plan_mutation(action);
-    }
     let parsed = match action {
         "factory.save" => serde_json::from_value(params.clone()).map(Operation::Save),
         "factory.load" => serde_json::from_value(params.clone()).map(Operation::Load),

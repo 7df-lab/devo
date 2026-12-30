@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use devo_protocol::CollaborationMode;
 use devo_protocol::SessionId;
 use devo_protocol::TurnId;
 use serde::Deserialize;
@@ -69,7 +68,6 @@ pub struct ToolContext {
     pub budgets: ToolBudgets,
     pub cancel_token: CancellationToken,
     pub agent_scope: ToolAgentScope,
-    pub collaboration_mode: CollaborationMode,
     pub agent_coordinator: Option<Arc<dyn AgentToolCoordinator>>,
     pub client_filesystem: Option<Arc<dyn ClientFilesystem>>,
     /// Session-scoped ledger of files read/written by tools (used by `edit`).
@@ -106,7 +104,6 @@ impl std::fmt::Debug for ToolContext {
             .field("budgets", &self.budgets)
             .field("cancel_token", &self.cancel_token)
             .field("agent_scope", &self.agent_scope)
-            .field("collaboration_mode", &self.collaboration_mode)
             .field(
                 "agent_coordinator",
                 &self.agent_coordinator.as_ref().map(|_| "<configured>"),
@@ -232,7 +229,6 @@ pub enum ToolResultContent {
 pub enum ToolTerminalStatus {
     Completed,
     Denied { reason: String },
-    BlockedByMode { reason: String },
     NeedsConfiguration { message: String },
     InvalidInput { details: String },
     Failed(ToolCallError),
@@ -257,8 +253,6 @@ pub enum RedactionState {
 pub enum ToolCallError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
-    #[error("blocked by mode: {0}")]
-    BlockedByMode(String),
     #[error("needs configuration: {0}")]
     NeedsConfiguration(String),
     #[error("denied: {0}")]
@@ -317,12 +311,8 @@ pub trait ToolRegistry: Send + Sync {
     /// Get a tool spec by name.
     fn spec(&self, name: &str) -> Option<&ToolSpec>;
 
-    /// List tools available in the given session mode and permission profile.
-    fn list_available(
-        &self,
-        mode: &SessionMode,
-        permission: &ToolPermissionProfile,
-    ) -> Vec<&ToolSpec>;
+    /// List tools available with the given permission profile.
+    fn list_available(&self, permission: &ToolPermissionProfile) -> Vec<&ToolSpec>;
 
     /// List all registered tool specs regardless of availability.
     fn list_all_specs(&self) -> Vec<&ToolSpec>;
@@ -340,25 +330,13 @@ impl ToolRegistry for NoopToolRegistry {
         None
     }
 
-    fn list_available(
-        &self,
-        _mode: &SessionMode,
-        _permission: &ToolPermissionProfile,
-    ) -> Vec<&ToolSpec> {
+    fn list_available(&self, _permission: &ToolPermissionProfile) -> Vec<&ToolSpec> {
         Vec::new()
     }
 
     fn list_all_specs(&self) -> Vec<&ToolSpec> {
         Vec::new()
     }
-}
-
-/// Session mode for tool availability gating.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionMode {
-    Normal,
-    Plan,
-    Review,
 }
 
 // ToolHandler is defined in tool_handler.rs to avoid duplication.
@@ -370,6 +348,7 @@ pub use crate::tool_handler::ToolHandler;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
 
     #[test]
     fn tool_result_success() {
@@ -412,7 +391,6 @@ mod tests {
     fn tool_call_error_serde_roundtrip() {
         let errors = vec![
             ToolCallError::InvalidInput("missing field".into()),
-            ToolCallError::BlockedByMode("plan mode".into()),
             ToolCallError::NeedsConfiguration("no API key".into()),
             ToolCallError::Denied("user said no".into()),
             ToolCallError::ApprovalRequired,
@@ -462,9 +440,6 @@ mod tests {
             ToolTerminalStatus::Denied {
                 reason: "nope".into(),
             },
-            ToolTerminalStatus::BlockedByMode {
-                reason: "plan".into(),
-            },
             ToolTerminalStatus::NeedsConfiguration {
                 message: "key missing".into(),
             },
@@ -475,6 +450,6 @@ mod tests {
             ToolTerminalStatus::Canceled,
             ToolTerminalStatus::Interrupted,
         ];
-        assert_eq!(statuses.len(), 8);
+        assert_eq!(statuses.len(), 7);
     }
 }

@@ -1,9 +1,6 @@
-//! Session input queue: pre-item entries that have not materialized into a
-//! user message and do not belong to any turn. Because they are pre-items they
-//! are freely editable; the "persisted messages are immutable" rule does not
-//! apply.
-//!
-//! Truth source: `devo-api-design/01-native-api.md` §4.3.
+//! Waiting input is ordered by admission. Human input and its delivery
+//! attribute can be updated while waiting, subject to origin and command
+//! restrictions. Events describe changes to the queue view, never execution.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -12,13 +9,14 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-use super::ids::QueueItemId;
+use super::ids::ItemId;
 use super::item::UserInput;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueEntry {
-    pub queue_item_id: QueueItemId,
+    /// Stable admission-time identity shared with the eventual UserMessage.
+    pub queue_item_id: ItemId,
     /// Host-owned provenance for queued notifications; not editable user input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -34,8 +32,8 @@ pub struct QueueEntry {
     /// Short single-line preview for list rendering.
     pub preview: String,
     pub enqueued_at: DateTime<Utc>,
-    /// Admission happened before a crash, but consumption is uncertain.
-    /// Never auto-drain; explicit retry or discard requires user review.
+    /// Reserved for compatibility with older snapshots. Uncertain legacy
+    /// transfers are archived separately from the waiting queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovery_required: bool,
 }
@@ -44,10 +42,11 @@ pub struct QueueEntry {
 #[serde(rename_all = "camelCase")]
 pub enum QueueChange {
     Added,
+    /// Includes in-place changes between follow-up and steering.
     Updated,
+    /// Withdrawn or rejected without dispatch.
     Removed,
-    /// Promoted out of the queue into the running turn as a steer.
-    Promoted,
-    /// Dequeued to start its own new turn.
-    Drained,
+    /// Ownership transferred. For persistent ordinary input, the user item,
+    /// parent and leaf are committed. Prompt inclusion and execution are separate.
+    Dequeued,
 }

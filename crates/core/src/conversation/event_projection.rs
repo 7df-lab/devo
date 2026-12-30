@@ -242,6 +242,7 @@ mod tests {
             (ItemState::Lost, 2, "item/completed"),
         ] {
             let line = RolloutLine::Item {
+                delivery: None,
                 v: 2,
                 timestamp: Utc::now(),
                 item: item_envelope(state, revision),

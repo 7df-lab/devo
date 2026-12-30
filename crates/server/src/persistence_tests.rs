@@ -1601,7 +1601,6 @@ fn replay_restores_context_snapshots_from_turn_records() {
         prompt_python_skills: Vec::new(),
         prompt_extensions: None,
         prompt_checkpoint_anchor: None,
-        collaboration_mode: devo_core::CollaborationMode::Build,
     };
     let mut replay = ReplayState::default();
 
@@ -1659,7 +1658,6 @@ fn sample_replay_session(session_id: SessionId, now: chrono::DateTime<Utc>) -> S
         fork_at_turn_id: None,
         session_context: None,
         latest_turn_context: None,
-        collaboration_mode: None,
         permission_preset: None,
         schema_version: 2,
     }
@@ -1728,7 +1726,6 @@ fn replay_restores_context_from_session_context_updated_line() {
         prompt_python_skills: Vec::new(),
         prompt_extensions: None,
         prompt_checkpoint_anchor: None,
-        collaboration_mode: devo_core::CollaborationMode::Build,
     };
     let mut replay = ReplayState::default();
 
@@ -1785,7 +1782,6 @@ fn replay_preserves_session_context_updated_across_rollback() {
         prompt_python_skills: Vec::new(),
         prompt_extensions: None,
         prompt_checkpoint_anchor: None,
-        collaboration_mode: devo_core::CollaborationMode::Build,
     };
     let mut replay = ReplayState::default();
 
@@ -2556,7 +2552,7 @@ fn event_log_insert_is_idempotent_by_source_fact() {
     assert_eq!(db.event_log_len().expect("count"), 4);
 }
 
-// ── Field-level session settings log (L2-DES-CONV-002 Phase 1) ──
+// ── Field-level session settings log ( Phase 1) ──
 
 fn settings_test_record() -> (tempfile::TempDir, super::RolloutStore, SessionRecord) {
     let dir = tempfile::TempDir::new().expect("temp dir");

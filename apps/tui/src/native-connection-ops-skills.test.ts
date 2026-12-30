@@ -25,6 +25,19 @@ test("skill edits round-trip Native input and disable editing for mixed attachme
   }]);
 });
 
+test("desktop and terminal planning requests have the same editable text and transcript", () => {
+  const terminal = skillPromptInput("/plan Review the change");
+  const desktop = [...terminal].reverse();
+  const [entry] = parseQueueWireEntries([{ queueItemId: "plan", input: desktop }]);
+  const text = queueEditableText(entry!);
+  assert.equal(text, "/skill:plan Review the change");
+  assert.deepEqual(skillPromptInput(text!), terminal);
+  const message = (content: typeof terminal) => nativeItemToAgentMessages({
+    createdAt: 100, item: { type: "userMessage", content },
+  });
+  assert.deepEqual(message(desktop), message(terminal));
+});
+
 test("system skills map to builtin autocomplete tag", () => {
   const info = mapSkillSourceInfo({
     name: "goal",

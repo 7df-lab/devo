@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use anyhow::Context;
 use chrono::Utc;
 use devo_core::SessionTitleFinalSource;
 use devo_core::SessionTitleState;
@@ -94,11 +93,24 @@ pub(super) async fn run_session_actor(
             SessionCommand::GetApprovalCacheSnapshot { reply } => {
                 let _ = reply.send(state.approval_cache_snapshot());
             }
-            SessionCommand::GetCollaborationMode { reply } => {
-                let _ = reply.send(state.core.collaboration_mode);
-            }
             SessionCommand::GetParentSessionId { reply } => {
                 let _ = reply.send(state.parent_session_id());
+            }
+            SessionCommand::GetLocalTurnStatus { turn_id, reply } => {
+                let status = state
+                    .turns_by_id
+                    .get(&turn_id)
+                    .filter(|turn| {
+                        turn.native.session_id == state.session_id()
+                            && turn.extras.inherited_from_session_id.is_none()
+                            // Older journals rewrote the session ID while copying
+                            // history. Use the same creation boundary as usage replay.
+                            && (state.summary.fork_from_id.is_none()
+                                || (state.summary.at_turn_id != Some(turn_id)
+                                    && turn.native.started_at >= state.summary.native.created_at))
+                    })
+                    .map(|turn| turn.native.status);
+                let _ = reply.send(status);
             }
             SessionCommand::GetTurnReservationSnapshot { reply } => {
                 let _ = reply.send(TurnReservationSnapshot {
@@ -222,7 +234,6 @@ pub(super) async fn run_session_actor(
                     turn_config.map(|turn_config| ApprovalCheckpointSnapshot {
                         messages: state.core.messages.clone(),
                         turn_config,
-                        collaboration_mode: state.core.collaboration_mode,
                     })
                 } else {
                     None
@@ -276,6 +287,43 @@ pub(super) async fn run_session_actor(
                     active_turn_id: state.active_turn.as_ref().map(|turn| turn.turn_id()),
                     rollout_path: state.rollout_path.clone(),
                 });
+            }
+            SessionCommand::PrepareInboxDelivery { turn_id, reply } => {
+                let owner = state
+                    .active_turn
+                    .as_ref()
+                    .filter(|turn| turn.turn_id() == turn_id);
+                let prep = owner.map(|turn| {
+                    let seq = state.next_item_seq;
+                    state.next_item_seq = state.next_item_seq.saturating_add(1);
+                    (
+                        seq,
+                        super::snapshots::PersistItemPrep {
+                            turn_kind: turn.native.kind,
+                            rollout_path: state.rollout_path.clone(),
+                            transcript_leaf_id: state.transcript_leaf_id,
+                            leaf_epoch: state.leaf_epoch,
+                        },
+                    )
+                });
+                let _ = reply.send(prep);
+            }
+            SessionCommand::PublishInboxDelivery {
+                item,
+                history,
+                epoch,
+            } => {
+                if state
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.turn_id() == item.turn_id)
+                {
+                    state.loaded_item_count = state.loaded_item_count.saturating_add(1);
+                    state.transcript_leaf_id = Some(item.item_id);
+                    state.leaf_epoch = epoch;
+                    state.persisted_turn_items.push(item);
+                    state.history_items.extend(history);
+                }
             }
             SessionCommand::AllocateItemSeq { reply } => {
                 let item_seq = state.next_item_seq;
@@ -510,26 +558,13 @@ pub(super) async fn run_session_actor(
                 model,
                 model_binding_id,
                 reasoning_effort_selection,
-                collaboration_mode,
                 reply,
             } => {
                 let updated_at = Utc::now();
-                // Mode-only updates omit model fields as null; do not wipe them.
-                let mode_only_update = model.is_none()
-                    && model_binding_id.is_none()
-                    && reasoning_effort_selection.is_none()
-                    && collaboration_mode.is_some();
-                if !mode_only_update {
-                    state.summary.model.model = model.clone().unwrap_or_default();
-                    state.summary.model.provider =
-                        model_binding_id.clone().unwrap_or_else(|| "unknown".into());
-                    state.summary.settings.reasoning_effort = reasoning_effort_selection.clone();
-                }
+                state.summary.model.model = model.unwrap_or_default();
+                state.summary.model.provider = model_binding_id.unwrap_or_else(|| "unknown".into());
+                state.summary.settings.reasoning_effort = reasoning_effort_selection;
                 state.summary.updated_at = updated_at;
-                if let Some(mode) = collaboration_mode {
-                    state.core.collaboration_mode = mode;
-                    state.summary.collaboration_mode = mode;
-                }
                 state.summary.version = state.summary.version.saturating_add(1);
                 let _ = reply.send(state.summary.clone());
             }
@@ -667,7 +702,6 @@ pub(super) async fn run_session_actor(
                 });
             }
             SessionCommand::TryBeginActiveTurn {
-                resume_existing,
                 turn,
                 turn_config,
                 reply,
@@ -677,20 +711,7 @@ pub(super) async fn run_session_actor(
                     .lock()
                     .expect("pending turn queue mutex should not be poisoned")
                     .is_empty();
-                let resumable = resume_existing
-                    && state.latest_turn.as_ref().is_some_and(|latest| {
-                        latest.turn_id() == turn.turn_id()
-                            && !matches!(
-                                latest.native.status,
-                                devo_protocol::native::turn::TurnStatus::Completed
-                                    | devo_protocol::native::turn::TurnStatus::Failed
-                                    | devo_protocol::native::turn::TurnStatus::Interrupted
-                            )
-                    });
-                if state.active_turn.is_some()
-                    || (resume_existing && !resumable)
-                    || (!resume_existing && !queue_empty)
-                {
+                if state.active_turn.is_some() || !queue_empty {
                     let _ = reply.send(false);
                     continue;
                 }
@@ -716,32 +737,42 @@ pub(super) async fn run_session_actor(
                 state = *new_state;
                 let _ = reply.send(());
             }
+            SessionCommand::SessionContextRecorded => state.session_context_recorded = true,
             SessionCommand::PersistTurnLine {
                 runtime,
                 turn,
                 reply,
             } => {
-                let result = (|| {
-                    let rollout_path = state
-                        .rollout_path
-                        .as_ref()
-                        .context("missing rollout path for turn persistence")?;
-                    runtime.rollout_store.append_turn_deduped_at(
-                        rollout_path,
-                        state.session_id(),
-                        &mut state.session_context_recorded,
+                let path = state.rollout_path.clone();
+                let session_id = state.session_id();
+                let mut recorded = state.session_context_recorded;
+                let context = state.core.session_context.clone();
+                let extras = crate::persistence::turn_persistence_extras_from_runtime(
+                    &turn,
+                    /*session_context*/ None,
+                    state.core.latest_turn_context.clone(),
+                    /*latest_query_usage*/ None,
+                    /*context_occupancy*/ None,
+                );
+                // The caller orders writers. Disk waits must never monopolize
+                // this mailbox, which also serves stop and admission snapshots.
+                tokio::task::spawn_blocking(move || {
+                    let Some(path) = path else {
+                        let _ = reply.send(Err(anyhow::anyhow!(
+                            "missing rollout path for turn persistence"
+                        )));
+                        return;
+                    };
+                    let result = runtime.rollout_store.append_turn_deduped_at(
+                        &path,
+                        session_id,
+                        &mut recorded,
                         &turn.native,
-                        Some(crate::persistence::turn_persistence_extras_from_runtime(
-                            &turn,
-                            /*session_context*/ None,
-                            state.core.latest_turn_context.clone(),
-                            /*latest_query_usage*/ None,
-                            /*context_occupancy*/ None,
-                        )),
-                        state.core.session_context.clone(),
-                    )
-                })();
-                let _ = reply.send(result);
+                        Some(extras),
+                        context,
+                    );
+                    let _ = reply.send(result.map(|()| recorded));
+                });
             }
             SessionCommand::Shutdown { reply } => {
                 let kernel = state.kernel.take();
@@ -799,19 +830,17 @@ fn pop_queued_turn_input_data(
     item: devo_protocol::PendingInputItem,
 ) -> Option<QueuedTurnInputData> {
     let host_origin = item.host_message_origin();
+    let client_user_message_id = item.client_user_message_id().map(str::to_owned);
     match item.kind {
         devo_core::PendingInputKind::UserText { text } => Some(QueuedTurnInputData {
             host_origin,
             queued_input_id: item.id,
-            client_user_message_id: client_user_message_id_from_pending_metadata(
-                item.metadata.as_ref(),
-            ),
+            client_user_message_id,
             display_input: text.clone(),
-            input_text: text,
+            input_text: text.clone(),
+            content: vec![devo_protocol::native::item::UserInput::Text { text }],
             input_messages: Vec::new(),
             input_images: Vec::new(),
-            input_image_paths: Vec::new(),
-            collaboration_mode: collaboration_mode_from_pending_metadata(item.metadata.as_ref()),
             model_selection: model_selection_from_pending_metadata(item.metadata.as_ref()),
             subagent_usage_owner: subagent_usage_owner_from_pending_metadata(
                 item.metadata.as_ref(),
@@ -824,61 +853,22 @@ fn pop_queued_turn_input_data(
             prompt_images,
             input,
             ..
-        } => {
-            let input_image_paths = input
-                .iter()
-                .filter_map(|item| match item {
-                    devo_protocol::native::item::UserInput::LocalImage { path, .. } => {
-                        Some(path.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            Some(QueuedTurnInputData {
-                host_origin,
-                queued_input_id: item.id,
-                client_user_message_id: client_user_message_id_from_pending_metadata(
-                    item.metadata.as_ref(),
-                ),
-                display_input: display_text,
-                input_text: prompt_text,
-                input_messages: prompt_messages,
-                input_images: prompt_images,
-                input_image_paths,
-                collaboration_mode: collaboration_mode_from_pending_metadata(
-                    item.metadata.as_ref(),
-                ),
-                model_selection: model_selection_from_pending_metadata(item.metadata.as_ref()),
-                subagent_usage_owner: subagent_usage_owner_from_pending_metadata(
-                    item.metadata.as_ref(),
-                ),
-            })
-        }
+        } => Some(QueuedTurnInputData {
+            host_origin,
+            queued_input_id: item.id,
+            client_user_message_id,
+            display_input: display_text,
+            input_text: prompt_text,
+            input_messages: prompt_messages,
+            input_images: prompt_images,
+            content: input,
+            model_selection: model_selection_from_pending_metadata(item.metadata.as_ref()),
+            subagent_usage_owner: subagent_usage_owner_from_pending_metadata(
+                item.metadata.as_ref(),
+            ),
+        }),
         _ => None,
     }
-}
-
-fn client_user_message_id_from_pending_metadata(
-    metadata: Option<&serde_json::Value>,
-) -> Option<String> {
-    metadata
-        .and_then(|metadata| metadata.get("clientUserMessageId"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-}
-
-fn collaboration_mode_from_pending_metadata(
-    metadata: Option<&serde_json::Value>,
-) -> devo_protocol::CollaborationMode {
-    metadata
-        .and_then(|metadata| {
-            metadata
-                .get("collaboration_mode")
-                .or_else(|| metadata.get("interaction_mode"))
-        })
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default()
 }
 
 fn string_field_from_pending_metadata(
@@ -946,8 +936,9 @@ mod tests {
                 input_text: "queued prompt".to_string(),
                 input_messages: Vec::new(),
                 input_images: Vec::new(),
-                input_image_paths: Vec::new(),
-                collaboration_mode: devo_protocol::CollaborationMode::default(),
+                content: vec![devo_protocol::native::item::UserInput::Text {
+                    text: "queued prompt".to_string(),
+                }],
                 model_selection: None,
                 subagent_usage_owner: None,
             }

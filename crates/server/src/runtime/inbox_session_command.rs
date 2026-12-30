@@ -2,7 +2,7 @@
 use devo_protocol::native::item::UserInput;
 use devo_protocol::native::queue::QueueChange;
 use devo_protocol::native::rpc_session::SessionRefineRunParams;
-use devo_protocol::{CollaborationMode, PendingInputItem, PendingInputKind};
+use devo_protocol::{PendingInputItem, PendingInputKind};
 
 use super::handlers::compaction::CompactionRunOptions;
 use super::handlers::queue_steer::{hold_for_review, inbox_head_index, requires_queue_review};
@@ -43,7 +43,7 @@ impl<'a> InboxSessionCommand<'a> {
         let [UserInput::Text { text }] = input.as_slice() else {
             return None;
         };
-        let mut item = PendingInputItem::new(
+        let item = PendingInputItem::new(
             PendingInputKind::UserInput {
                 display_text: text.clone(),
                 input,
@@ -54,7 +54,6 @@ impl<'a> InboxSessionCommand<'a> {
             Some(serde_json::json!({"clientUserMessageId": client_id, (OPT_IN): true})),
             Utc::now(),
         );
-        item.assign_client_identity();
         Some(item)
     }
 
@@ -145,15 +144,18 @@ impl ServerRuntime {
                     .as_ref()
                     .map_or_else(TurnId::new, crate::turn::RuntimeTurn::turn_id),
             };
-            // Keep the live head in place during refinement planning so other drains
-            // and turn admission stop here. The durable claim doubles as a once-only
-            // planning latch and leaves an explicit review barrier on restart.
+            // The live head gates concurrent plans. A single durable execution
+            // receipt owns the command before the planner can produce effects.
             if !reservation.ephemeral {
-                match self.deps.db.claim_queue_steer(&session_id, &item, &turn_id) {
+                match self
+                    .deps
+                    .db
+                    .begin_inbox_execution(&session_id, &item, &turn_id)
+                {
                     Ok(true) => {}
                     Ok(false) => return true,
                     Err(error) => {
-                        tracing::error!(%session_id, %error, "inbox command claim failed");
+                        tracing::error!(%session_id, %error, "inbox command execution receipt failed");
                         return true;
                     }
                 }
@@ -202,7 +204,7 @@ impl ServerRuntime {
                     )
                     .await;
                     if !started {
-                        self.kick_command_successor(session_id);
+                        self.spawn_inbox_drain(session_id);
                     }
                 }
                 InboxSessionCommand::Refine(args) => {
@@ -250,7 +252,7 @@ impl ServerRuntime {
                                 None,
                             )
                             .await;
-                            self.kick_command_successor(session_id);
+                            self.spawn_inbox_drain(session_id);
                         }
                     }
                 }
@@ -259,17 +261,12 @@ impl ServerRuntime {
         })
     }
 
-    fn kick_command_successor(self: &Arc<Self>, session_id: SessionId) {
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move { runtime.drain_queue_if_idle(session_id).await });
-    }
-
     fn spawn_queued_refinement(
         self: &Arc<Self>,
         session_id: SessionId,
         handle: SessionHandle,
         reservation: super::session_actor::snapshots::TurnReservationSnapshot,
-        item_id: devo_protocol::QueueItemId,
+        item_id: devo_protocol::ItemId,
         dir: PathBuf,
         params: SessionRefineRunParams,
     ) {
@@ -278,11 +275,7 @@ impl ServerRuntime {
             let pending = PendingRefine::from_request(
                 &params, /*autonomous*/ false, /*trajectory_evidence*/ None,
             );
-            let prepared = if handle.collaboration_mode().await == Some(CollaborationMode::Plan) {
-                Err("Exit Plan Mode before running queued refinement".into())
-            } else {
-                runtime.prepare_refine(session_id, &dir, &pending).await
-            };
+            let prepared = runtime.prepare_refine(session_id, &dir, &pending).await;
             let gate = handle.lock_state_change().await;
             let outcome = if runtime.runtime_active_turn_id(session_id).await.is_some()
                 || handle
@@ -299,12 +292,6 @@ impl ServerRuntime {
                     .await;
                 false
             } else {
-                let prepared = if handle.collaboration_mode().await == Some(CollaborationMode::Plan)
-                {
-                    Err("Exit Plan Mode before running queued refinement".into())
-                } else {
-                    prepared
-                };
                 runtime
                     .commit_prepared_refine(session_id, &dir, pending, prepared)
                     .await;
@@ -323,26 +310,15 @@ impl ServerRuntime {
         &self,
         session_id: SessionId,
         reservation: &super::session_actor::snapshots::TurnReservationSnapshot,
-        item_id: devo_protocol::QueueItemId,
+        item_id: devo_protocol::ItemId,
         turn_id: Option<TurnId>,
     ) -> bool {
-        if !reservation.ephemeral
-            && let Err(error) =
-                self.deps
-                    .db
-                    .remove_pending_by_id(&session_id, QueueType::Steer, &item_id)
-        {
-            tracing::error!(%session_id, %error, "inbox command settlement failed");
-            self.hold_inbox_session_command_locked(session_id, reservation, item_id)
-                .await;
-            return false;
-        }
         reservation
             .pending_turn_queue
             .lock()
             .expect("pending queue mutex poisoned")
             .retain(|item| item.id != item_id);
-        self.broadcast_queue_updated(session_id, QueueChange::Drained, item_id, turn_id)
+        self.broadcast_queue_updated(session_id, QueueChange::Dequeued, item_id, turn_id)
             .await;
         true
     }
@@ -351,7 +327,7 @@ impl ServerRuntime {
         &self,
         session_id: SessionId,
         reservation: &super::session_actor::snapshots::TurnReservationSnapshot,
-        item_id: devo_protocol::QueueItemId,
+        item_id: devo_protocol::ItemId,
     ) {
         if let Some(item) = reservation
             .pending_turn_queue

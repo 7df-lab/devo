@@ -41,10 +41,9 @@ class Transport {
 			case "subscription/create": return { subscriptionId: "sub-1", cursors: [], replay: [], pendingControlRequests: [], recoverySnapshots: [], snapshots: this.snapshot ? [{ streamId: "session:origin-session", barrierSeq: 0, data: { kind: "session", session, queue: [this.entry] } }] : [] }
 			case "subscription/ack": return { serverTimeMs: 0 }
 			case "session/queue/list": return { entries: [this.entry] }
-			case "session/queue/update": return { entry: { ...this.entry, position: params.position ?? 0 } }
+			case "session/queue/update": return { entry: { ...this.entry, delivery: params.delivery, input: params.input ?? this.entry.input } }
 			case "session/queue/remove": return {}
 			case "session/queue/push": return { outcome: "queued", entry: this.entry }
-			case "session/queue/steer": return { outcome: "accepted", queueItemId: params.queueItemId, turnId: params.expectedTurnId }
 			default: throw Error(`Unexpected method: ${method}`)
 		}
 	}
@@ -76,7 +75,7 @@ afterEach(async () => {
 })
 
 for (const [source, label] of Object.entries({ agent: "Agent message", backgroundTask: "Background notification", schedule: "Scheduled notification" })) {
-	test(`real SDK ${source} queue keeps source through list/live/snapshot/update/push and guards human actions`, async () => {
+	test(`real SDK ${source} queue keeps source through list/live/snapshot/push and guards human actions`, async () => {
 		const origin: HostMessageOrigin = { eventId: "event-1", source: source as HostMessageOrigin["source"], sender: "worker-1", delivery: "followUp" }
 		const transport = new Transport()
 		transport.entry = wireEntry(origin)
@@ -99,23 +98,16 @@ for (const [source, label] of Object.entries({ agent: "Agent message", backgroun
 		expect(document.body.textContent).not.toContain("Steer")
 		const before = transport.requests.length
 		await act(async () => {
-			expect(await queue.editQueueItem(queue.queueItems[0])).toBeNull()
+			expect(await queue.editQueueItem(queue.queueItems[0], "changed")).toBe(false)
 			await queue.steerQueueItem(queue.queueItems[0])
 		})
 		expect(transport.requests.slice(before)).toEqual([])
-		await act(async () => {
-            transport.emit("queue/updated", { sessionId: session.id, queue: [transport.entry, { ...transport.entry, queueItemId: "queue-2", position: 1 }], change: "added" })
-            await Bun.sleep(5)
-        })
-        await act(async () => { await queue.reorderQueueItem("queue-1", "queue-2") })
-		expect(transport.requests.at(-1)).toEqual({ method: "session/queue/update", params: { sessionId: session.id, queueItemId: "queue-1", position: 2 } })
-		expect(queue.queueItems[0].origin).toEqual(origin)
 		await act(async () => { await queue.removeQueueItem(queue.queueItems.find(item => item.id === "queue-1")!) })
 		expect(transport.requests.at(-1)).toEqual({ method: "session/queue/remove", params: { sessionId: session.id, queueItemId: "queue-1" } })
 		await act(async () => { await client.session.queue.push({ sessionId: session.id, parts: [{ type: "text", text: "request" }] }); await Bun.sleep(5) })
 		expect(queue.queueItems[0].origin).toEqual(origin)
 		const updates = events.filter(event => event.type === "session.queue.updated" && event.properties.entries.length)
-		// Includes subscription snapshot, list, live event, reorder response, and push response.
+		// Includes subscription snapshot, list, live event and push response.
 		expect(updates.length).toBeGreaterThanOrEqual(5)
 		for (const update of updates) expect(update.properties.entries[0].origin).toEqual(origin)
 	})
@@ -127,8 +119,8 @@ test("human queue entries still expose and execute edit/steer", async () => {
 	expect(queue.queueItems[0].origin).toBeUndefined()
 	expect(document.body.innerHTML).toContain("Edit queued message")
 	expect(document.body.textContent).toContain("Steer")
-	await act(async () => { expect(await queue.editQueueItem(queue.queueItems[0])).toBe("Result ready") })
-	expect(transport.requests.at(-1)?.method).toBe("session/queue/remove")
+	await act(async () => { expect(await queue.editQueueItem(queue.queueItems[0], "corrected")).toBe(true) })
+	expect(transport.requests.at(-1)).toEqual({ method: "session/queue/update", params: { sessionId: session.id, queueItemId: "queue-1", input: [{ type: "text", text: "corrected" }] } })
 	await act(async () => {
 		transport.emit("queue/updated", { sessionId: session.id, queue: [transport.entry], change: "added" })
 		transport.emit("turn/started", { sessionId: session.id, turn: { id: "turn-1", sessionId: session.id, status: "inProgress", startedAt: at } })
@@ -136,5 +128,9 @@ test("human queue entries still expose and execute edit/steer", async () => {
 	})
 	const beforeSteer = transport.requests.length
 	await act(async () => { await queue.steerQueueItem(queue.queueItems[0]) })
-	expect(transport.requests.slice(beforeSteer).filter(request => request.method !== "session/queue/list")).toEqual([{ method: "session/queue/steer", params: { sessionId: session.id, queueItemId: "queue-1", expectedTurnId: "turn-1" } }])
+	expect(transport.requests.slice(beforeSteer).filter(request => request.method !== "session/queue/list")).toEqual([{ method: "session/queue/update", params: { sessionId: session.id, queueItemId: "queue-1", delivery: "steer" } }])
+	expect(queue.queueItems[0].delivery).toBe("steer")
+	expect(document.body.textContent).toContain("Follow up")
+	await act(async () => { await queue.steerQueueItem(queue.queueItems[0]) })
+	expect(transport.requests.at(-1)).toEqual({ method: "session/queue/update", params: { sessionId: session.id, queueItemId: "queue-1", delivery: "followUp" } })
 })

@@ -305,10 +305,7 @@ mod tests {
     fn host_scope_stores_host_in_session_cache() {
         let mut session_cache = crate::execution::ApprovalGrantCache::default();
         let mut turn_cache = crate::execution::ApprovalGrantCache::default();
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         let pending = crate::execution::PendingApproval {
-            owner_session_id: devo_protocol::SessionId::new(),
-            turn_id: devo_core::TurnId::new(),
             tool_name: "fetch".to_string(),
             resource: Some(devo_safety::ResourceKind::Network),
             path: None,
@@ -319,9 +316,6 @@ mod tests {
             command: None,
             cwd: PathBuf::from("/workspace"),
             sandbox_permissions: String::new(),
-            persisted: None,
-            checkpoint: None,
-            tx,
         };
 
         apply_approval_scope_to_state(
@@ -348,10 +342,7 @@ mod tests {
         requests_escalation: bool,
         command: Option<String>,
     ) -> crate::execution::PendingApproval {
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         crate::execution::PendingApproval {
-            owner_session_id: devo_protocol::SessionId::new(),
-            turn_id: devo_core::TurnId::new(),
             tool_name: "shell_command".to_string(),
             resource: Some(devo_safety::ResourceKind::ShellExec),
             path: None,
@@ -366,9 +357,6 @@ mod tests {
             } else {
                 String::new()
             },
-            persisted: None,
-            checkpoint: None,
-            tx,
         }
     }
 
@@ -376,11 +364,8 @@ mod tests {
     fn path_prefix_scope_stores_parent_directory_for_files() {
         let mut session_cache = crate::execution::ApprovalGrantCache::default();
         let mut turn_cache = crate::execution::ApprovalGrantCache::default();
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         let file_path = PathBuf::from("/workspace/src/main.rs");
         let pending = crate::execution::PendingApproval {
-            owner_session_id: devo_protocol::SessionId::new(),
-            turn_id: devo_core::TurnId::new(),
             tool_name: "write".to_string(),
             resource: Some(devo_safety::ResourceKind::FileWrite),
             path: Some(file_path.clone()),
@@ -391,9 +376,6 @@ mod tests {
             command: None,
             cwd: PathBuf::from("/workspace"),
             sandbox_permissions: String::new(),
-            persisted: None,
-            checkpoint: None,
-            tx,
         };
 
         apply_approval_scope_to_state(
@@ -415,11 +397,8 @@ mod tests {
     fn path_prefix_scope_stores_read_grants_separately() {
         let mut session_cache = crate::execution::ApprovalGrantCache::default();
         let mut turn_cache = crate::execution::ApprovalGrantCache::default();
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         let file_path = PathBuf::from("/workspace/src/main.rs");
         let pending = crate::execution::PendingApproval {
-            owner_session_id: devo_protocol::SessionId::new(),
-            turn_id: devo_core::TurnId::new(),
             tool_name: "read".to_string(),
             resource: Some(devo_safety::ResourceKind::FileRead),
             path: Some(file_path),
@@ -430,9 +409,6 @@ mod tests {
             command: None,
             cwd: PathBuf::from("/workspace"),
             sandbox_permissions: String::new(),
-            persisted: None,
-            checkpoint: None,
-            tx,
         };
 
         apply_approval_scope_to_state(
@@ -567,10 +543,7 @@ mod tests {
             PermissionPreset::Default,
             temp.path().to_path_buf(),
         );
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         let pending = crate::execution::PendingApproval {
-            owner_session_id: devo_protocol::SessionId::new(),
-            turn_id: devo_core::TurnId::new(),
             tool_name: "read".to_string(),
             resource: Some(devo_safety::ResourceKind::FileRead),
             path: Some(dir.clone()),
@@ -581,9 +554,6 @@ mod tests {
             command: None,
             cwd: temp.path().to_path_buf(),
             sandbox_permissions: String::new(),
-            persisted: None,
-            checkpoint: None,
-            tx,
         };
 
         apply_approval_scope_to_state(
@@ -633,10 +603,7 @@ mod tests {
         resource: ResourceKind,
         path: PathBuf,
     ) -> crate::execution::PendingApproval {
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         crate::execution::PendingApproval {
-            owner_session_id: devo_protocol::SessionId::new(),
-            turn_id: devo_core::TurnId::new(),
             tool_name: tool_name.to_string(),
             resource: Some(resource),
             path: Some(path),
@@ -647,9 +614,6 @@ mod tests {
             command: None,
             cwd: abs_path(&["workspace"]),
             sandbox_permissions: String::new(),
-            persisted: None,
-            checkpoint: None,
-            tx,
         }
     }
 

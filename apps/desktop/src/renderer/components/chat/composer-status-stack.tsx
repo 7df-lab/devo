@@ -5,13 +5,12 @@ import {
 	CirclePlayIcon,
 	CornerDownRightIcon,
 	GoalIcon,
-	GripVerticalIcon,
 	Loader2Icon,
 	PencilIcon,
 	Trash2Icon,
 	XIcon,
 } from "lucide-react"
-import { useEffect, useState, type DragEvent, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { formatWorkDuration } from "../../lib/session-metrics"
 import { queueRenderPreview } from "../../lib/queue-helpers"
 import type { GoalTransition } from "./composer-slash"
@@ -29,6 +28,8 @@ export interface ComposerGoal {
 
 export interface ComposerQueueItem {
 	origin?: HostMessageOrigin
+	delivery?: "followUp" | "steer"
+	deliveryLocked?: boolean
 	id: string
 	text: string
 	status: ComposerQueueItemStatus
@@ -45,18 +46,13 @@ interface ComposerStatusStackProps {
 	goal?: ComposerGoal | null
 	goalAction?: "edit" | GoalTransition | null
 	queueItems?: ComposerQueueItem[]
-	draggingQueueItemId?: string | null
 	onEditGoal?: () => void
 	onPauseGoal?: () => void
 	onResumeGoal?: () => void
 	onClearGoal?: () => void
-	onRetryQueueItem?: (item: ComposerQueueItem) => void
 	onSteerQueueItem?: (item: ComposerQueueItem) => void
-	onEditQueueItem?: (item: ComposerQueueItem) => void
+	onEditQueueItem?: (item: ComposerQueueItem, text: string) => Promise<boolean>
 	onRemoveQueueItem?: (item: ComposerQueueItem) => void
-	onReorderQueueItem?: (fromId: string, toId: string) => void
-	onQueueDragStart?: (itemId: string) => void
-	onQueueDragEnd?: () => void
 }
 
 function protocolNumber(value: number | string | bigint | null | undefined): number {
@@ -141,83 +137,44 @@ function queueItemBusy(status: ComposerQueueItemStatus): boolean {
 }
 
 interface QueueItemRowProps {
-	reorderDisabled?: boolean
 	item: ComposerQueueItem
-	dragging?: boolean
-	dragOver?: boolean
-	onRetry?: (item: ComposerQueueItem) => void
-	onSteer?: (item: ComposerQueueItem) => void
-	onEdit?: (item: ComposerQueueItem) => void
-	onRemove?: (item: ComposerQueueItem) => void
-	onDragStart?: (itemId: string) => void
-	onDragEnter?: (itemId: string) => void
-	onDragEnd?: () => void
-	onDrop?: (itemId: string) => void
+	onSteer?: ComposerStatusStackProps["onSteerQueueItem"]
+	onEdit?: ComposerStatusStackProps["onEditQueueItem"]
+	onRemove?: ComposerStatusStackProps["onRemoveQueueItem"]
 }
 
-function QueueItemRow({
-	reorderDisabled,
-	item,
-	dragging,
-	dragOver,
-	onRetry,
-	onSteer,
-	onEdit,
-	onRemove,
-	onDragStart,
-	onDragEnter,
-	onDragEnd,
-	onDrop,
-}: QueueItemRowProps) {
+function QueueItemRow({ item, onSteer, onEdit, onRemove }: QueueItemRowProps) {
+	const [draft, setDraft] = useState<string | null>(null)
 	const busy = queueItemBusy(item.status)
 	const canAct = item.status === "queued" && !item.recoveryRequired
-	const canDrag = canAct && !reorderDisabled
-	const canEdit = !busy && !item.recoveryRequired && item.canEdit !== false && (item.fileCount ?? 0) === 0
+	const canEdit = !item.origin && !item.recoveryRequired && item.canEdit !== false && !item.fileCount
 	const preview = queueRenderPreview(item.text)
 
-	const handleDragStart = (event: DragEvent<HTMLDivElement>) => {
-		if (!canDrag) {
-			event.preventDefault()
-			return
-		}
-		event.dataTransfer.effectAllowed = "move"
-		event.dataTransfer.setData("text/plain", item.id)
-		onDragStart?.(item.id)
-	}
-
-	const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-		if (!canDrag) return
-		event.preventDefault()
-		event.dataTransfer.dropEffect = "move"
-		onDragEnter?.(item.id)
-	}
-
-	const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-		event.preventDefault()
-		if (!canDrag) return
-		onDrop?.(item.id)
+	if (draft !== null && canEdit && onEdit) {
+		return (
+			<div className="flex flex-wrap items-center gap-2 px-3 py-1 text-sm">
+				<textarea
+					aria-label="Queued message text"
+					className="min-w-0 flex-1 rounded-md bg-muted px-2 py-1"
+					value={draft}
+					disabled={busy}
+					onChange={(event) => setDraft(event.target.value)}
+					onKeyDown={(event) => {
+						event.stopPropagation()
+						if (event.key === "Escape") setDraft(null)
+					}}
+				/>
+				<button type="button" disabled={!canAct || !draft.trim()} onClick={async () => {
+					if (await onEdit(item, draft)) setDraft(null)
+				}}>Save</button>
+				<button type="button" disabled={busy} onClick={() => setDraft(null)}>Cancel</button>
+				{item.error && <span role="alert" className="w-full text-xs text-destructive">{item.error}</span>}
+			</div>
+		)
 	}
 
 	return (
-		<div
-			draggable={canDrag}
-			onDragStart={handleDragStart}
-			onDragOver={handleDragOver}
-			onDragEnter={handleDragOver}
-			onDragEnd={() => onDragEnd?.()}
-			onDrop={handleDrop}
-			className={cn(
-				"group/queue-row flex min-h-9 items-center gap-2 px-3 text-sm text-muted-foreground transition-colors hover:bg-muted/30",
-				dragging && "scale-[1.01] bg-muted/50 shadow-sm",
-				dragOver && !dragging && "bg-muted/20",
-			)}
-		>
-			<GripVerticalIcon
-				className={cn(
-					"size-3.5 shrink-0 cursor-grab stroke-[1.5] text-muted-foreground/40 active:cursor-grabbing",
-					!canDrag && "opacity-30",
-				)}
-			/>
+		<div className="flex min-h-9 items-center gap-2 px-3 text-sm text-muted-foreground hover:bg-muted/30">
 			<div className="min-w-0 flex flex-1 items-center gap-1.5">
 				<span className="truncate">{item.origin && <span className="font-medium">{hostMessageLabel(item.origin)}: </span>}{preview || "(empty)"}</span>
 				{item.fileCount ? (
@@ -226,38 +183,42 @@ function QueueItemRow({
 					</span>
 				) : null}
 				{item.recoveryRequired ? (
-					<span role="alert" className="text-[11px] text-destructive">Recovery required. Prior effects may have occurred; retrying may repeat them.</span>
+					<span role="alert" className="text-[11px] text-destructive">Prior effects may have occurred. Review the interrupted turn.</span>
 				) : null}
 				{item.error ? (
 					<span role="alert" title={item.error} className="min-w-0 truncate text-[11px] text-destructive">{item.error}</span>
 				) : null}
 			</div>
 			<div className="flex shrink-0 items-center gap-0.5">
-				{!item.origin && <>
-				<button
-					type="button"
-					disabled={item.recoveryRequired ? busy || !onRetry : !canAct || !onSteer}
-					onClick={() => item.recoveryRequired ? onRetry?.(item) : onSteer?.(item)}
-					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
-				>
-					{item.status === "steering" ? (
-						<Loader2Icon className="size-3.5 animate-spin stroke-[1.5]" />
-					) : (
-						<CornerDownRightIcon className="size-3.5 stroke-[1.5]" />
-					)}
-					{item.recoveryRequired ? "Retry" : "Steer"}
-				</button>
-				<RowIconButton
-					label="Edit queued message"
-					disabled={!canEdit || !onEdit}
-					onClick={() => onEdit?.(item)}
-				>
-					<PencilIcon className="size-3.5 stroke-[1.5]" />
-				</RowIconButton>
-				</>}
+				{!item.origin && (
+					<>
+						{!item.deliveryLocked && !item.recoveryRequired && (
+							<button
+								type="button"
+								disabled={!canAct || !onSteer}
+								onClick={() => onSteer?.(item)}
+								className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+							>
+								{item.status === "steering" ? (
+									<Loader2Icon className="size-3.5 animate-spin stroke-[1.5]" />
+								) : (
+									<CornerDownRightIcon className="size-3.5 stroke-[1.5]" />
+								)}
+								{item.delivery === "steer" ? "Follow up" : "Steer"}
+							</button>
+						)}
+						<RowIconButton
+							label="Edit queued message"
+							disabled={!canAct || !canEdit || !onEdit}
+							onClick={() => setDraft(item.text)}
+						>
+							<PencilIcon className="size-3.5 stroke-[1.5]" />
+						</RowIconButton>
+					</>
+				)}
 				<RowIconButton
 					label="Remove queued message"
-					disabled={busy || !onRemove}
+					disabled={!canAct || !onRemove}
 					active={item.status === "removing"}
 					destructive
 					onClick={() => onRemove?.(item)}
@@ -270,69 +231,6 @@ function QueueItemRow({
 				</RowIconButton>
 			</div>
 		</div>
-	)
-}
-
-interface ComposerQueueListProps {
-	items: ComposerQueueItem[]
-	draggingQueueItemId?: string | null
-	onRetry?: (item: ComposerQueueItem) => void
-	onSteer?: (item: ComposerQueueItem) => void
-	onEdit?: (item: ComposerQueueItem) => void
-	onRemove?: (item: ComposerQueueItem) => void
-	onReorder?: (fromId: string, toId: string) => void
-	onDragStart?: (itemId: string) => void
-	onDragEnd?: () => void
-}
-
-function ComposerQueueList({
-	items,
-	draggingQueueItemId,
-	onRetry,
-	onSteer,
-	onEdit,
-	onRemove,
-	onReorder,
-	onDragStart,
-	onDragEnd,
-}: ComposerQueueListProps) {
-	const [dragItemId, setDragItemId] = useState<string | null>(null)
-	const [hoverItemId, setHoverItemId] = useState<string | null>(null)
-
-	if (items.length === 0) return null
-
-	return (
-		<>
-			{items.map((item) => (
-				<QueueItemRow
-					key={item.id}
-					item={item}
-					reorderDisabled={items.some((entry) => entry.recoveryRequired)}
-					dragging={draggingQueueItemId === item.id}
-					dragOver={hoverItemId === item.id && dragItemId !== null && dragItemId !== item.id}
-					onRetry={onRetry}
-					onSteer={onSteer}
-					onEdit={onEdit}
-					onRemove={onRemove}
-					onDragStart={(itemId) => {
-						setDragItemId(itemId)
-						onDragStart?.(item.id)
-					}}
-					onDragEnter={setHoverItemId}
-					onDragEnd={() => {
-						setDragItemId(null)
-						setHoverItemId(null)
-						onDragEnd?.()
-					}}
-					onDrop={(targetId) => {
-						if (dragItemId !== null) onReorder?.(dragItemId, targetId)
-						setDragItemId(null)
-						setHoverItemId(null)
-						onDragEnd?.()
-					}}
-				/>
-			))}
-		</>
 	)
 }
 
@@ -414,18 +312,13 @@ export function ComposerStatusStack({
 	goal,
 	goalAction = null,
 	queueItems = [],
-	draggingQueueItemId = null,
 	onEditGoal,
 	onPauseGoal,
 	onResumeGoal,
 	onClearGoal,
-	onRetryQueueItem,
 	onSteerQueueItem,
 	onEditQueueItem,
 	onRemoveQueueItem,
-	onReorderQueueItem,
-	onQueueDragStart,
-	onQueueDragEnd,
 }: ComposerStatusStackProps) {
 	if (!goal && queueItems.length === 0) return null
 
@@ -444,17 +337,15 @@ export function ComposerStatusStack({
 						onClearGoal={onClearGoal}
 					/>
 				)}
-				<ComposerQueueList
-					items={queueItems}
-					draggingQueueItemId={draggingQueueItemId}
-					onRetry={onRetryQueueItem}
-					onSteer={onSteerQueueItem}
-					onEdit={onEditQueueItem}
-					onRemove={onRemoveQueueItem}
-					onReorder={onReorderQueueItem}
-					onDragStart={onQueueDragStart}
-					onDragEnd={onQueueDragEnd}
-				/>
+				{queueItems.map((item) => (
+					<QueueItemRow
+						key={item.id}
+						item={item}
+						onSteer={onSteerQueueItem}
+						onEdit={onEditQueueItem}
+						onRemove={onRemoveQueueItem}
+					/>
+				))}
 			</div>
 		</div>
 	)

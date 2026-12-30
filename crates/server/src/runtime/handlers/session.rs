@@ -252,7 +252,6 @@ impl ServerRuntime {
                 // persistence or publication.
                 permission_profile: devo_protocol::native::model::PermissionProfile::FullAccess,
                 reasoning_effort: initial_effort,
-                mode: Some("build".to_string()),
                 sandbox_profile: None,
                 effective_context_window: None,
                 auto_refine_enabled: None,
@@ -276,18 +275,12 @@ impl ServerRuntime {
         };
         if let Some(seed) = &seed {
             native_session.settings = seed.settings.clone();
-            if let Some(invented) = invented_persistence.as_mut() {
-                invented.extras.collaboration_mode = Some(seed.collaboration_mode);
-            }
         }
         let applied_compaction_limit = crate::runtime::context_occupancy::resolved_compaction_limit(
             &initial_turn_config.model,
         );
-        let mut summary = crate::runtime_session_summary::RuntimeSessionSummary::new(
-            native_session,
-            now,
-            Default::default(),
-        );
+        let mut summary =
+            crate::runtime_session_summary::RuntimeSessionSummary::new(native_session, now);
         summary.settings.effective_context_window = Some(applied_compaction_limit);
         summary.session_dir = invented_persistence
             .as_ref()
@@ -310,8 +303,6 @@ impl ServerRuntime {
             core_session.config.permission_mode = seed.config.permission_mode;
             core_session.config.permission_profile = seed.config.permission_profile;
             core_session.config.sandbox_profile = seed.config.sandbox_profile;
-            core_session.collaboration_mode = seed.collaboration_mode;
-            summary.collaboration_mode = seed.collaboration_mode;
         }
         let permission_preset =
             protocol_preset_from_safety(core_session.config.permission_profile.preset);
@@ -554,7 +545,7 @@ impl ServerRuntime {
     }
 
     /// Native `session/metadata/update` (L2-DES-APP-008 DD-4/DD-5,
-    /// L2-DES-CONV-002 Phase 2): persist-first — settings field lines are
+    ///  Phase 2): persist-first — settings field lines are
     /// written synchronously and the response is built from the rollout,
     /// never waiting on the session actor; the actor is notified best-effort
     /// (mailbox FIFO guarantees application before the next turn). Ephemeral
@@ -566,6 +557,17 @@ impl ServerRuntime {
         request_id: serde_json::Value,
         params: serde_json::Value,
     ) -> serde_json::Value {
+        // Older clients would otherwise report a read-only session after a no-op write.
+        if params
+            .pointer("/settings/mode")
+            .is_some_and(|value| !value.is_null())
+        {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::InvalidParams,
+                "Session modes have been removed. Use /plan <task> to request a proposal.",
+            );
+        }
         let params: devo_protocol::native::rpc_session::SessionMetadataUpdateParams =
             match self.parse_rpc_params(request_id.clone(), params, "session/metadata/update") {
                 Ok(params) => params,
@@ -851,7 +853,6 @@ impl ServerRuntime {
             let summary = crate::runtime_session_summary::RuntimeSessionSummary::new(
                 session.clone(),
                 Utc::now(),
-                devo_protocol::CollaborationMode::default(),
             );
             let model = params.model_binding_id.clone().or_else(|| {
                 params.model.as_ref().map(|binding| {
@@ -894,7 +895,6 @@ impl ServerRuntime {
         let mut overlay_effort: Option<String> = None;
         let mut overlay_model: Option<String> = None;
         let mut overlay_compact_limit: Option<usize> = None;
-        let mut overlay_mode: Option<devo_protocol::CollaborationMode> = None;
         let mut overlay_python_cell_first_wait_ms: Option<u64> = None;
         let mut overlay_auto_refine_enabled: Option<bool> = None;
         let mut overlay_auto_refine_turn_interval: Option<u32> = None;
@@ -1011,29 +1011,6 @@ impl ServerRuntime {
                     }
                     overlay_effort = Some(normalized);
                 }
-            }
-            if settings.mode != current.mode
-                && let Some(mode_id) = &settings.mode
-            {
-                let mode = match serde_json::from_value::<devo_protocol::CollaborationMode>(
-                    serde_json::Value::String(mode_id.clone()),
-                ) {
-                    Ok(mode) => mode,
-                    Err(_) => {
-                        return self.error_response(
-                            request_id,
-                            ProtocolErrorCode::InvalidParams,
-                            format!("invalid collaboration mode '{mode_id}'"),
-                        );
-                    }
-                };
-                if rollout_path.is_some() {
-                    settings_changes.push((
-                        SessionSettingsField::CollaborationMode,
-                        serde_json::to_value(mode).expect("serialize collaboration mode setting"),
-                    ));
-                }
-                overlay_mode = Some(mode);
             }
             if settings.effective_context_window != current.effective_context_window
                 && settings.effective_context_window.is_some()
@@ -1238,13 +1215,8 @@ impl ServerRuntime {
                 overlay_web_search.clone(),
             );
         }
-        // One consolidated metadata notification carrying every field's new
-        // or current value: the actor overwrites absent fields on non-
-        // mode-only updates, so partial notifications would wipe them.
-        if (overlay_model.is_some()
-            || overlay_effort.is_some()
-            || overlay_mode.is_some()
-            || model_binding_update.is_some())
+        // Send a complete selection so an effort-only change preserves the model.
+        if (overlay_model.is_some() || overlay_effort.is_some() || model_binding_update.is_some())
             && let Some(handle) = session_handle.as_ref()
         {
             handle.notify_session_model_settings(
@@ -1258,7 +1230,6 @@ impl ServerRuntime {
                     .clone()
                     .unwrap_or_else(|| current_binding_id.clone()),
                 overlay_effort.clone().or(current_effort),
-                overlay_mode,
             );
         }
 
@@ -1390,12 +1361,6 @@ impl ServerRuntime {
                 };
                 touched = true;
             }
-            if let Some(mode) = overlay_mode {
-                index_session.settings.mode = serde_json::to_value(mode)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_string));
-                touched = true;
-            }
             if touched {
                 index_session.usage.updated_at = Utc::now();
                 if let Err(error) = self.deps.db.upsert_session(&*index_session, None) {
@@ -1419,7 +1384,7 @@ impl ServerRuntime {
             && let Some(persisted) = history.session
         {
             // Post-write re-read so `version` includes the settings-epoch bump
-            // (L2-DES-CONV-002). Returning the pre-write snapshot leaves clients
+            // (). Returning the pre-write snapshot leaves clients
             // on a stale expectedVersion and the next metadata/update fails.
             *persisted
         } else if let Some(mut session) = durable_rollout_session {
@@ -1444,11 +1409,6 @@ impl ServerRuntime {
                     devo_protocol::native::session::WebSearchChoice::Inherit => None,
                     choice => Some(choice.clone()),
                 };
-            }
-            if let Some(mode) = overlay_mode {
-                session.settings.mode = serde_json::to_value(mode)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_string));
             }
             *session
         } else {
@@ -1753,7 +1713,7 @@ impl ServerRuntime {
         let prompt = {
             let core = runtime.core_session.lock().await;
             if let Some(context) = core.session_context.as_ref() {
-                context.build_system_prompt_for_agent(core.collaboration_mode, &agent_identity)
+                context.build_system_prompt_for_agent(&agent_identity)
             } else {
                 let summary = session_handle.summary().await;
                 let cwd = summary
@@ -1798,7 +1758,7 @@ impl ServerRuntime {
                     core.config.available_skills_instructions.clone(),
                     core.config.available_skill_entries.clone(),
                 );
-                context.build_system_prompt_for_agent(core.collaboration_mode, &agent_identity)
+                context.build_system_prompt_for_agent(&agent_identity)
             }
         };
         serde_json::to_value(SuccessResponse {
@@ -2010,11 +1970,10 @@ impl ServerRuntime {
         if response.get("error").is_some() {
             return response;
         }
-        // Children hydrate before the reissue so a child approval parked at
-        // a checkpoint when the process died re-registers its lane and gets
-        // re-delivered to this client (lazy hydration would leave it stuck).
+        // Expire controls in cold child sessions. Reconnect only to waits
+        // that still have an executing tool in this process.
         self.runtime_arc()
-            .hydrate_child_sessions_for_approval_recovery(params.session_id)
+            .reconcile_child_sessions(params.session_id)
             .await;
         self.runtime_arc()
             .reissue_pending_controls_if_subscribed(connection_id, &params.session_id)
@@ -2178,8 +2137,7 @@ impl ServerRuntime {
         } else {
             None
         };
-        // Queue recovery below acquires this same gate. Release it after the
-        // snapshot/tool-registry mutation, before hooks or queue admission.
+        // Opening a session only observes its inbox and recovery state.
         drop(state_change_guard);
         self.subscribe_connection_to_session(connection_id, params.session_id, None)
             .await;
@@ -2194,16 +2152,6 @@ impl ServerRuntime {
             session_id = %params.session_id,
             "resumed session"
         );
-        let runtime = self.runtime_arc();
-        if let Err(error) = runtime
-            .advance_queue_past_crashed_turn(params.session_id)
-            .await
-        {
-            tracing::warn!(session_id = %params.session_id, %error, "cannot advance queue past crashed turn");
-        }
-        runtime
-            .resume_pending_queue_if_idle(params.session_id)
-            .await;
         let Some(snapshot) = snapshot else {
             return serde_json::json!({"id": request_id,"result":{}});
         };
@@ -2469,7 +2417,6 @@ impl ServerRuntime {
         );
         core_session.config = source_core_session.config.clone();
         core_session.session_context = source_core_session.session_context.clone();
-        core_session.collaboration_mode = source_core_session.collaboration_mode;
         core_session.latest_turn_context = None;
         // Fork/rollback starts a new cumulative ledger at the cut point.
         core_session.total_input_tokens = 0;
@@ -2537,7 +2484,9 @@ impl ServerRuntime {
                 .as_ref()
                 .filter(|turn| turn.native.id == last_turn_id)
             {
-                Some(turn.clone())
+                let mut latest = turn.clone();
+                latest.native.session_id = session_id;
+                Some(latest)
             } else if let Some(turn) = cut_turn.cloned() {
                 let mut runtime = turn.into_runtime_turn();
                 runtime.native.session_id = session_id;
@@ -2578,7 +2527,6 @@ impl ServerRuntime {
                             variant: None,
                             reasoning_effort: source.summary.model.reasoning_effort,
                         },
-                        collaboration_mode: Some(source.summary.collaboration_mode),
                         started_at: source.summary.created_at,
                         completed_at: Some(source.summary.updated_at),
                         error: None,
@@ -2602,8 +2550,12 @@ impl ServerRuntime {
         native_session.cwd = cwd.clone();
         native_session.additional_directories = additional_directories;
         native_session.parent = None;
-        native_session.fork_from_id = None;
-        native_session.at_turn_id = None;
+        // A rollback of a user fork retains its lineage, including the
+        // distinction between inherited history and local execution.
+        if session_id != source_session_id {
+            native_session.fork_from_id = None;
+            native_session.at_turn_id = None;
+        }
         native_session.created_at = created_at;
         native_session.status = devo_protocol::native::session::SessionStatus::Idle;
         native_session.flags.clear();
@@ -2621,11 +2573,8 @@ impl ServerRuntime {
             legacy: None,
             updated_at,
         };
-        let mut summary = crate::runtime_session_summary::RuntimeSessionSummary::new(
-            native_session,
-            updated_at,
-            core_session.collaboration_mode,
-        );
+        let mut summary =
+            crate::runtime_session_summary::RuntimeSessionSummary::new(native_session, updated_at);
         summary.prompt_token_estimate = prompt_token_estimate;
         summary.last_query_usage = latest_query_usage.clone();
         summary.last_query_total_tokens = cut_occupancy
@@ -2646,16 +2595,24 @@ impl ServerRuntime {
             .filter(|(turn_id, _)| kept_turn_ids.contains(turn_id))
             .map(|(turn_id, turn)| {
                 let mut turn = turn.clone();
+                if session_id != source_session_id {
+                    turn.extras.inherited_from_session_id = Some(source_session_id);
+                }
                 turn.native.session_id = session_id;
                 (*turn_id, turn)
             })
             .collect();
 
-        core_session.pending_turn_queue = Arc::clone(&source.pending_turn_queue);
-        core_session.steer_input_queue = Arc::clone(&source.steer_input_queue);
+        // Rollback rebuilds the same actor's history. Only that operation retains
+        // live inbox ownership. A user fork keeps the new core's empty queues.
+        let same_session = session_id == source_session_id;
+        if same_session {
+            core_session.pending_turn_queue = Arc::clone(&source.pending_turn_queue);
+            core_session.steer_input_queue = Arc::clone(&source.steer_input_queue);
+        }
         let config = core_session.config.clone();
-        let pending_turn_queue = Arc::clone(&source.pending_turn_queue);
-        let steer_input_queue = Arc::clone(&source.steer_input_queue);
+        let pending_turn_queue = Arc::clone(&core_session.pending_turn_queue);
+        let steer_input_queue = Arc::clone(&core_session.steer_input_queue);
         Ok(RuntimeSession {
             deferred_history: false,
             restored_leaf: None,
@@ -2681,9 +2638,21 @@ impl ServerRuntime {
                 .unwrap_or(u64::MAX),
             first_user_input: source.first_user_input.clone(),
             tool_registry: source.tool_registry.clone(),
-            file_read_ledger: Arc::clone(&source.file_read_ledger),
-            session_approval_cache: source.session_approval_cache.clone(),
-            turn_approval_cache: source.turn_approval_cache.clone(),
+            file_read_ledger: if same_session {
+                Arc::clone(&source.file_read_ledger)
+            } else {
+                Arc::new(devo_core::tools::FileReadLedger::new())
+            },
+            session_approval_cache: if same_session {
+                source.session_approval_cache.clone()
+            } else {
+                Default::default()
+            },
+            turn_approval_cache: if same_session {
+                source.turn_approval_cache.clone()
+            } else {
+                Default::default()
+            },
             session_context_recorded: source.session_context_recorded,
         })
     }
@@ -3316,13 +3285,13 @@ mod tests {
                             variant: None,
                             reasoning_effort: None,
                         },
-                        collaboration_mode: None,
                         started_at: Utc::now(),
                         completed_at: Some(Utc::now()),
                         error: None,
                         usage: None,
                     },
                     Some(devo_core::TurnPersistenceExtras {
+                        inherited_from_session_id: None,
                         session_context: None,
                         turn_context: None,
                         request_thinking: None,

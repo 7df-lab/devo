@@ -135,7 +135,10 @@ pub(super) fn ingest(
         if occupancy.is_some()
             || matches!(
                 line,
-                RolloutLine::SessionMeta { .. }
+                RolloutLine::Item {
+                    delivery: Some(_),
+                    ..
+                } | RolloutLine::SessionMeta { .. }
                     | RolloutLine::SessionTitleUpdated { .. }
                     | RolloutLine::Internal {
                         entry: InternalRecord::SessionSettings { .. }
@@ -152,6 +155,16 @@ pub(super) fn ingest(
             };
             if let Some(occupancy) = occupancy {
                 header.latest_context_occupancy = Some(occupancy.clone());
+            } else if let RolloutLine::Item {
+                item,
+                delivery: Some(delivery),
+                ..
+            } = &line
+            {
+                if delivery.leaf_epoch >= header.leaf_epoch {
+                    header.leaf_id = Some(item.id);
+                    header.leaf_epoch = delivery.leaf_epoch;
+                }
             } else {
                 devo_core::apply_rollout_line(header, line);
             }

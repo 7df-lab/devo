@@ -28,7 +28,7 @@ async fn restart_replays_usage_and_archives_uncertain_host_input_without_new_cal
         chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap(),
     );
     f.db.push_pending(&f.session, QueueType::Turn, &item)?;
-    assert!(f.db.claim_queue_steer(&f.session, &item, &f.turn)?);
+    legacy_steer(f.temp.path(), f.session, &item, f.turn)?;
     let calls = f.provider.requests.lock().unwrap().len();
     f.runtime.unregister_connection(f.connection).await;
     drop(f.runtime);
@@ -68,10 +68,7 @@ async fn restart_replays_usage_and_archives_uncertain_host_input_without_new_cal
             item.created_at.timestamp()
         ])]
     );
-    assert_eq!(
-        f.db.queue_steer_receipt(&f.session, &item.id)?,
-        Some(f.turn)
-    );
+    assert_eq!(f.db.delivery_turn(&f.session, &item.id)?, None);
     assert!(f.db.list_pending(&f.session, QueueType::Turn)?.is_empty());
     assert!(f.db.list_pending(&f.session, QueueType::Steer)?.is_empty());
     assert_eq!(f.provider.requests.lock().unwrap().len(), calls);

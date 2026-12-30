@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use devo_protocol::CollaborationMode;
 use serde_json::json;
 
 use crate::contracts::{
@@ -78,14 +77,10 @@ impl ToolHandler for PlanHandler {
 
     async fn handle(
         &self,
-        ctx: ToolContext,
+        _ctx: ToolContext,
         input: serde_json::Value,
         _progress: Option<ToolProgressSender>,
     ) -> Result<ToolResult, ToolCallError> {
-        if ctx.collaboration_mode == CollaborationMode::Plan {
-            return Err(ToolCallError::BlockedByMode("plan mode".to_string()));
-        }
-
         let explanation = input
             .get("explanation")
             .and_then(|v| v.as_str())
@@ -171,6 +166,7 @@ impl ToolHandler for PlanHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
 
     async fn run_handler(plan: serde_json::Value) -> Result<ToolResult, ToolCallError> {
         let handler = PlanHandler::new();
@@ -188,7 +184,6 @@ mod tests {
                     },
                     cancel_token: tokio_util::sync::CancellationToken::new(),
                     agent_scope: crate::contracts::ToolAgentScope::Parent,
-                    collaboration_mode: devo_protocol::CollaborationMode::Build,
                     agent_coordinator: None,
                     client_filesystem: None,
                     file_read_ledger: None,

@@ -158,7 +158,7 @@ class DurableFactoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_restore_claim_denial_occurs_before_child_materialization(self):
         run_id = await self.start()
         restored = FactoryNamespace(self.backend, self.store)
-        with patch.object(self.store, "save", AsyncMock(side_effect=PermissionError("Plan Mode"))):
+        with patch.object(self.store, "save", AsyncMock(side_effect=PermissionError("write denied"))):
             with patch.object(self.backend, "resolve", AsyncMock()) as resolve:
                 with self.assertRaises(PermissionError):
                     await restored.restore(run_id, enabled=True)

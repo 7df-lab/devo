@@ -16,11 +16,9 @@ async fn busy_list_reads_committed_calls_while_publication_is_blocked() -> Resul
     assert!(started.get("error").is_none(), "{started}");
     // Admit a completed auxiliary call while the actual query remains busy.
     // The publication worker and actor refresh cannot run through the held gate.
-    let provider = env.runtime.usage_ledger.instrumented_provider(
+    let provider = env.runtime.usage_ledger.metered_provider(
         Arc::new(NoopProvider::text()),
-        session_id,
-        None,
-        devo_protocol::native::usage::UsagePurpose::TitleGeneration,
+        crate::usage_ledger::MeteredCall::TitleGeneration { session_id },
     );
     provider
         .completion(ModelRequest {

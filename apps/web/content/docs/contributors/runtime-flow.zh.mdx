@@ -35,7 +35,7 @@ sequenceDiagram
 
 Bottom pane 将键盘输入转成 input result。普通 prompt 会转换到 chat-widget command path；shell mode 和 reference search 使用不同路径。
 
-Chat widget 附加当前 UI state，例如 collaboration mode 和 approval policy，然后将 `AppCommand` 发送到 host loop。
+输入 `/plan <任务>` 时，composer 会将名为 `plan` 的 Native skill 选择与任务文本、附件一起发送。此选择仅对当前请求生效，保留原有会话设置。
 
 ## 2. Worker Command
 

@@ -44,21 +44,24 @@ impl ServerRuntime {
             .session_turn_reservation_snapshot(session_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("session reservation unavailable"))?;
-        let (id, key) = host_messages::HostMessage::managed_completion(
+        let key = host_messages::HostMessage::managed_completion(
             session_id,
             work_id.clone(),
             String::new(),
         )
-        .inbox_identity(session_id);
+        .origin
+        .admission_key();
         let (disposition, removed) = {
             let mut queue = reservation
                 .pending_turn_queue
                 .lock()
                 .expect("pending queue poisoned");
-            let position = queue.iter().position(|item| item.id == id);
+            let position = queue.iter().position(|item| item.admission_key() == key);
+            // A missing live row with an existing receipt is already being
+            // transferred or terminal. Never withdraw a delivery in progress.
             let disposition = if reservation.ephemeral {
                 let identity = (session_id, key);
-                let mut receipts = self
+                let receipts = self
                     .ephemeral_inbox_receipts
                     .lock()
                     .expect("inbox receipts poisoned");
@@ -68,34 +71,32 @@ impl ServerRuntime {
                     .expect("inbox consumption poisoned");
                 if consumed.contains(&identity) {
                     InboxConsumption::AlreadyConsumed
-                } else if receipts.contains(&identity)
-                    && (position.is_none()
-                        || self
-                            .ephemeral_inbox_claimed
-                            .lock()
-                            .expect("ephemeral inbox claims poisoned")
-                            .contains(&(session_id, id)))
+                } else if receipts.contains_key(&identity)
+                    && position.is_none_or(|at| {
+                        super::handlers::queue_steer::requires_queue_review(&queue[at])
+                    })
                 {
                     InboxConsumption::AlreadyDelivered
                 } else {
-                    receipts.insert(identity.clone());
                     consumed.insert(identity);
                     InboxConsumption::Consumed
                 }
             } else {
+                let live_waiter = position.map(|index| queue[index].id);
                 self.deps
                     .db
-                    .consume_inbox_completion(&session_id, &key, &id)?
+                    .consume_inbox_completion(&session_id, &key, live_waiter)?
             };
-            let removed = if disposition != InboxConsumption::AlreadyDelivered {
-                position.and_then(|index| queue.remove(index)).is_some()
-            } else {
-                false
-            };
+            let removed = position
+                .filter(|_| disposition != InboxConsumption::AlreadyDelivered)
+                .and_then(|index| queue.remove(index))
+                .map(|item| item.id);
             (disposition, removed)
         };
         self.complete_background_work(session_id, work_id, String::new());
-        if removed && let Some(parent) = reservation.summary.parent_session_id() {
+        if let Some(id) = removed
+            && let Some(parent) = reservation.summary.parent_session_id()
+        {
             self.complete_background_work(
                 parent,
                 format!("agent:{session_id}:queued:{id}"),
@@ -103,7 +104,7 @@ impl ServerRuntime {
             );
         }
         drop(guard);
-        if removed {
+        if let Some(id) = removed {
             self.broadcast_queue_updated(
                 session_id,
                 devo_protocol::native::queue::QueueChange::Removed,

@@ -93,7 +93,7 @@ impl ServerRuntime {
         // Serialize cancellation of an idle wait with Goal turn admission. If
         // admission won, its runtime handle is visible before we choose what to
         // interrupt; if cancellation won, the barrier stays suspended.
-        let (interrupted_wait, active_turn_id) = {
+        let (interrupted_wait, active_turn_id, pause_result) = {
             let handle = self.session(session_id).await.ok_or_else(|| {
                 (
                     ProtocolErrorCode::SessionNotFound,
@@ -101,25 +101,31 @@ impl ServerRuntime {
                 )
             })?;
             let _guard = handle.lock_state_change().await;
+            let snapshot = handle.turn_reservation_snapshot().await.ok_or_else(|| {
+                (
+                    ProtocolErrorCode::SessionNotFound,
+                    "session unavailable".to_string(),
+                )
+            })?;
             self.suspend_background_input(session_id);
             let active_turn_id = self.runtime_active_turn_id(session_id).await;
             if let Some(turn_id) = active_turn_id {
                 handle.close_queue_steer(turn_id);
+                self.signal_active_turn_interrupt(session_id).await;
             }
-            (self.cancel_background_goal_wait(session_id), active_turn_id)
+            let pause = if snapshot.ephemeral {
+                Ok(())
+            } else {
+                self.deps.db.pause_inbox(session_id, active_turn_id)
+            };
+            (
+                self.cancel_background_goal_wait(session_id),
+                active_turn_id,
+                pause,
+            )
         };
         let interrupted_turn = if let Some(turn_id) = active_turn_id {
-            let response = self
-                .interrupt_turn(
-                    request_id,
-                    serde_json::to_value(TurnInterruptParams {
-                        session_id,
-                        turn_id,
-                        reason: Some("interrupted by session/interrupt".to_string()),
-                    })
-                    .expect("serialize internal turn interruption"),
-                )
-                .await;
+            let response = self.stop_live_turn(request_id, session_id, turn_id).await;
             if response.get("error").is_some() {
                 return Err((
                     ProtocolErrorCode::InternalError,
@@ -128,11 +134,7 @@ impl ServerRuntime {
             }
             true
         } else {
-            self.cancel_saved_turn(
-                session_id, /*expected_turn_id*/ None, /*expected_revision*/ None,
-            )
-            .await
-            .map_err(|error| (ProtocolErrorCode::InternalError, error.to_string()))?
+            false
         };
         let task_count = self
             .command_exec_manager
@@ -141,6 +143,12 @@ impl ServerRuntime {
                 crate::runtime::command_exec::SessionCommandOwner::Connection(connection_id),
             )
             .await;
+        pause_result.map_err(|error| {
+            (
+                ProtocolErrorCode::InternalError,
+                format!("Stopped locally, but could not persist the inbox pause: {error}"),
+            )
+        })?;
         Ok(interrupted_wait || interrupted_turn || task_count > 0)
     }
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::contracts::ToolBudgets;
 use crate::invocation::ToolCallId;
 use base64::Engine;
-use devo_protocol::{CollaborationMode, SessionId};
+use devo_protocol::SessionId;
 use devo_tools::ToolAgentScope;
 use pretty_assertions::assert_eq;
 
@@ -19,7 +19,6 @@ fn context(session: &str, cancel: CancellationToken) -> ToolContext {
         },
         cancel_token: cancel,
         agent_scope: ToolAgentScope::Parent,
-        collaboration_mode: CollaborationMode::Build,
         agent_coordinator: None,
         client_filesystem: None,
         file_read_ledger: None,

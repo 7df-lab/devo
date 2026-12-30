@@ -153,6 +153,7 @@ mod tests {
         };
         let now = chrono::Utc::now();
         let history = RolloutLine::Item {
+            delivery: None,
             v: 2,
             timestamp: now,
             item: ItemEnvelope {

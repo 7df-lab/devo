@@ -8,14 +8,12 @@ export interface TurnRecoveryInfo {
     reason: string
 }
 
-type RecoveryParts = Parameters<NonNullable<ReturnType<typeof getProjectClient>>["turnRecovery"]["resume"]>[3]
-
-/** Recovery is server-owned; a historical running label never authorizes replay. */
+/** The server decides what can run for each explicit recovery request. */
 export function useTurnRecovery(sessionId: string, directory: string, status: string) {
     const [recovery, setRecovery] = useState<TurnRecoveryInfo | null>(null)
     const [pending, setPending] = useState(false)
     const [error, setError] = useState<string | null>(null)
-    const submission = useRef<{ signature: string; key: string } | null>(null)
+    const requestKey = useRef<string | null>(null)
     const generation = useRef(0)
     const scope = useRef(0)
     const inFlight = useRef(false)
@@ -37,7 +35,7 @@ export function useTurnRecovery(sessionId: string, directory: string, status: st
         setPending(false)
         setRecovery(null)
         setError(null)
-        submission.current = null
+        requestKey.current = null
         void refresh()
         let retry: ReturnType<typeof setTimeout> | undefined
         const update = () => {
@@ -58,27 +56,24 @@ export function useTurnRecovery(sessionId: string, directory: string, status: st
 
     useEffect(() => { void refresh() }, [status, refresh])
 
-    const resolve = useCallback(async (action: "continue" | "discard", parts?: RecoveryParts) => {
-        if (!client || !recovery || inFlight.current) {
-            throw new Error("The saved turn is unavailable or already being resolved.")
-        }
+    useEffect(() => {
+        requestKey.current = null
+    }, [recovery?.turnId, recovery?.revision])
+
+    const recover = useCallback(async () => {
+        if (!client || inFlight.current) throw new Error("Recovery unavailable or already in progress.")
         const requestScope = scope.current
         inFlight.current = true
         setPending(true)
         setError(null)
         try {
-            if (action === "continue") {
-                const signature = JSON.stringify([recovery.turnId, recovery.revision, parts])
-                if (submission.current?.signature !== signature) {
-                    submission.current = { signature, key: crypto.randomUUID() }
-                }
-                await client.turnRecovery.resume(sessionId, recovery, submission.current.key, parts)
-            } else {
-                await client.turnRecovery.discard(sessionId, recovery)
-            }
+            // Keep the same key for retries after an ambiguous transport failure.
+            requestKey.current ??= crypto.randomUUID()
+            const result = await client.turnRecovery.recover(sessionId, requestKey.current)
             if (requestScope === scope.current) {
-                setRecovery(current => current?.turnId === recovery.turnId && current.revision === recovery.revision ? null : current)
-                submission.current = null
+                setRecovery(current => current?.turnId === recovery?.turnId && current?.revision === recovery?.revision ? null : current)
+                requestKey.current = null
+                return result.disposition
             }
         } catch (cause) {
             if (requestScope === scope.current) setError(String(cause))
@@ -92,5 +87,5 @@ export function useTurnRecovery(sessionId: string, directory: string, status: st
         }
     }, [client, sessionId, recovery, refresh])
 
-    return { recovery, pending, error, resolve }
+    return { recovery, pending, error, recover }
 }

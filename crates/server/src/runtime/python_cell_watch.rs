@@ -11,10 +11,12 @@ use devo_protocol::native::ids::{SessionId, TurnId};
 use devo_protocol::{
     ModelRequest, RequestContent, RequestMessage, ResponseContent, SamplingControls,
 };
+use devo_provider::ModelProviderSDK;
 
 use crate::json_extract::extract_json_object;
 use crate::runtime::ServerRuntime;
 use crate::runtime::kernel_host::push_bash_notice;
+use crate::usage_ledger::MeteredCall;
 
 const WATCH_MAX_TOKENS: usize = 256;
 const WATCH_JSON_SHAPE: &str = concat!(
@@ -101,16 +103,31 @@ impl PythonCellWatch for ServerPythonCellWatch {
             None => build_watch_request(fallback_model, &input),
         };
 
-        let provider = self.runtime.usage_ledger.instrumented_provider(
-            Arc::clone(&runtime_context.provider),
-            self.session_id,
-            Some(self.turn_id),
-            devo_protocol::native::usage::UsagePurpose::PythonCellWatch,
+        let provider = runtime_context.metered_default_provider(
+            &self.runtime.usage_ledger,
+            MeteredCall::PythonCellWatch {
+                session_id: self.session_id,
+                turn_id: self.turn_id,
+            },
         );
 
         let response = match provider.completion(model_request.clone()).await {
             Ok(response) => response,
             Err(first_error) => {
+                if devo_core::durable_execution::is_model_call_persistence_error(&first_error) {
+                    tracing::error!(
+                        session_id = %self.session_id,
+                        cell_id = %input.cell_id,
+                        error = %first_error,
+                        "python cell watch usage persistence failed; not retrying model call"
+                    );
+                    return PythonCellWatchDecision {
+                        action: PythonCellWatchAction::Background,
+                        rationale: Some(
+                            "watch usage persistence failed; defaulting to background".into(),
+                        ),
+                    };
+                }
                 tracing::warn!(
                     session_id = %self.session_id,
                     cell_id = %input.cell_id,

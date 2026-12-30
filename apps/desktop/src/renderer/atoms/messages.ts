@@ -11,6 +11,13 @@ const MAX_ITEMS_PER_SESSION = 200
 
 export type SessionItem = NativeItemEnvelope
 
+// The started receipt identifies a turn. Only its initiating human message
+// can replace a temporary bubble. Steering has a separate durable item ID.
+function isCanonicalPrompt(item: SessionItem): boolean {
+	return !!item.turnId && !item.id.startsWith("optimistic-") && isUserMessageItem(item) &&
+		item.item.origin == null && item.item.entry !== "steer"
+}
+
 /** Ordered Native ItemEnvelope list for a session (source of truth for transcript). */
 export const itemsFamily = atomFamily((_sessionId: string) => atom<SessionItem[]>([]))
 
@@ -30,7 +37,9 @@ export const setItemsAtom = atom(
 			return
 		}
 		const byId = new Map(args.items.map((item) => [item.id, item]))
+		const promptTurns = new Set(args.items.filter(isCanonicalPrompt).map(item => item.turnId))
 		for (const item of existing) {
+			if (item.id.startsWith("optimistic-") && promptTurns.has(item.turnId)) continue
 			byId.set(item.id, item)
 		}
 		set(itemsFamily(args.sessionId), sortedNativeItems(byId.values()))
@@ -47,19 +56,17 @@ export const upsertItemAtom = atom(null, (get, set, item: SessionItem) => {
 		isUserMessageItem(item) &&
 		item.id.startsWith("optimistic-") &&
 		item.turnId &&
-		existing.some(
-			(m) => isUserMessageItem(m) && !m.id.startsWith("optimistic-") && m.item.origin == null && m.turnId === item.turnId,
-		)
+		existing.some((m) => m.turnId === item.turnId && isCanonicalPrompt(m))
 	) {
 		return
 	}
 
-	if (isUserMessageItem(item) && item.item.origin == null && !item.id.startsWith("optimistic-")) {
+	if (isCanonicalPrompt(item)) {
 		const optimisticIndex = existing.findIndex(
 			(m) =>
 				m.id.startsWith("optimistic-") &&
 				isUserMessageItem(m) &&
-				(!m.turnId || m.turnId === item.turnId),
+				m.turnId === item.turnId,
 		)
 		if (optimisticIndex !== -1) {
 			existing = existing.filter((_, index) => index !== optimisticIndex)

@@ -288,17 +288,6 @@ export function processEvent(event: Event): void {
 			break
 		}
 
-		case "session.mode.updated": {
-			const sessionId = event.properties.sessionId
-			if (!sessionId) break
-			const current = appStore.get(sessionNativeFamily(sessionId))
-			set(sessionNativeFamily(sessionId), {
-				...current,
-				modeID: event.properties.modeID,
-			})
-			break
-		}
-
 		case "session.usage.updated": {
 			const { sessionId, usage } = event.properties
 			if (!sessionId || !usage) break

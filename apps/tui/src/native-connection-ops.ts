@@ -3,6 +3,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { ItemId } from "./generated/protocol/native.js";
+import { skillSelectorFirst } from "./native-skills.js";
 import type { OrderedQueuedMessage } from "../lib/coding-agent/src/core/session-action-store.js";
 import { nativeGoalToAgentGoal, emptyGoalState } from "./native-to-pi/messages.js";
 import { childCompletionBody, childCompletionStatus } from "./native-to-pi/agent-display.js";
@@ -15,7 +17,7 @@ export type QueueWireEntry = {
   /** Legacy daemon flag. Retain it only to avoid mutating uncertain input. */
   recoveryRequired?: boolean;
   deliveryLocked?: boolean;
-  queueItemId: string;
+  queueItemId: ItemId;
   position: number;
   preview: string;
   enqueuedAt?: string;
@@ -113,7 +115,7 @@ export function queuePreviewText(entry: QueueWireEntry): string {
 /** Full text is editable only when every payload part can be represented losslessly. */
 export function queueEditableText(entry: QueueWireEntry): string | undefined {
   if (entry.origin || !Array.isArray(entry.input) || entry.input.length === 0) return undefined;
-  const [first, task] = entry.input;
+  const [first, task] = skillSelectorFirst(entry.input);
   if (first?.type === "skill" && first.name && !/\s/u.test(first.name)) {
     if (entry.input.length === 1) return `/skill:${first.name}`;
     if (entry.input.length === 2 && task?.type === "text" && typeof task.text === "string" && /^\S/u.test(task.text)) {

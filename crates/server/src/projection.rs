@@ -1,6 +1,5 @@
 use devo_core::TurnItem;
 use devo_core::native_item_from_turn_item;
-use devo_protocol::CollaborationMode;
 use devo_protocol::SessionHistoryEntry;
 
 /// Projects one packed legacy turn item into a history entry when visible.
@@ -19,7 +18,6 @@ pub(crate) fn history_entry_from_turn_item(item: &TurnItem) -> Option<SessionHis
                 title,
                 body: String::new(),
                 duration_ms,
-                collaboration_mode: CollaborationMode::default(),
             })
         }
         other => native_item_from_turn_item(other).map(SessionHistoryEntry::item),

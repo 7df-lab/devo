@@ -112,7 +112,6 @@ impl ServerRuntime {
                         Some(value.clone()),
                         None,
                         turn_config.reasoning_effort_selection.clone(),
-                        None,
                     )
                     .await
                     .ok_or_else(|| {
@@ -188,7 +187,6 @@ impl ServerRuntime {
                         Some(canonical_model_selection(&turn_config)),
                         None,
                         turn_config.reasoning_effort_selection.clone(),
-                        None,
                     )
                     .await
                     .ok_or_else(|| {

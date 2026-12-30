@@ -5,10 +5,7 @@ use devo_core::PythonSkill;
 use devo_core::tools::{
     PythonCellWatch, PythonCellWatchAction, PythonCellWatchDecision, PythonCellWatchInput,
 };
-use devo_kernel::{
-    CellWaitOutcome, HostRequestHandler, InFlightCell, KernelSession, WorkspaceAccess,
-};
-use devo_protocol::CollaborationMode;
+use devo_kernel::{CellWaitOutcome, HostRequestHandler, InFlightCell, KernelSession};
 
 /// A one-shot prompt cannot receive a later background completion.
 pub(super) struct InterruptOverdueCell {
@@ -68,15 +65,10 @@ impl PythonCellWatch for InterruptOverdueCell {
                     .into(),
             );
         };
-        let mode = match kernel.workspace_access() {
-            WorkspaceAccess::ReadOnly => CollaborationMode::Plan,
-            WorkspaceAccess::ReadWrite => CollaborationMode::Build,
-        };
         let startup = devo_core::tools::handlers::ensure_kernel_with_skills(
             &None,
             kernel.workspace_root(),
             /*session_dir*/ None,
-            mode,
             &self.skills,
         );
         let fresh = match tokio::time::timeout(Duration::from_secs(30), startup).await {
@@ -115,7 +107,6 @@ mod tests {
             &None,
             workspace.path(),
             /*session_dir*/ None,
-            CollaborationMode::Build,
             &[],
         )
         .await

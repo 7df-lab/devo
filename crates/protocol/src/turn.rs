@@ -8,20 +8,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
 use crate::native::item::UserInput;
-use crate::{ItemId, QueueItemId, SessionId, TurnId, TurnStatus};
+use crate::{ItemId, SessionId, TurnId, TurnStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnFailureReason {
     MaxTurnRequests,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CollaborationMode {
-    #[default]
-    Build,
-    Plan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, Default)]
@@ -52,8 +44,6 @@ pub struct TurnStartParams {
     pub sandbox: Option<String>,
     pub approval_policy: Option<String>,
     pub cwd: Option<PathBuf>,
-    #[serde(default, alias = "interaction_mode")]
-    pub collaboration_mode: CollaborationMode,
     #[serde(default, skip_serializing_if = "is_default_turn_execution_mode")]
     pub execution_mode: TurnExecutionMode,
 }
@@ -77,7 +67,7 @@ pub enum TurnStartResult {
     },
     Queued {
         active_turn_id: TurnId,
-        queued_input_id: QueueItemId,
+        queued_input_id: ItemId,
         status: TurnStatus,
         accepted_at: DateTime<Utc>,
     },
@@ -193,7 +183,7 @@ pub struct ActiveTurnSteeringState {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PendingInputItem {
     #[serde(default)]
-    pub id: QueueItemId,
+    pub id: ItemId,
     pub kind: PendingInputKind,
     pub metadata: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
@@ -222,36 +212,27 @@ impl PendingInputItem {
         }
     }
 
-    pub fn assign_client_identity(&mut self) {
-        if let Some(id) = self
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("clientUserMessageId"))
+    pub fn human_admission_key(client_user_message_id: &str) -> String {
+        serde_json::to_string(&("human", client_user_message_id))
+            .expect("input identity serializes")
+    }
+
+    /// May also be present on a host event for compatibility. In that case
+    /// the host origin, never the client ID, determines its identity.
+    pub fn client_user_message_id(&self) -> Option<&str> {
+        let metadata = self.metadata.as_ref()?;
+        metadata
+            .get("clientUserMessageId")
+            .or_else(|| metadata.get("client_user_message_id"))
             .and_then(serde_json::Value::as_str)
-        {
-            self.id = QueueItemId::from_string(
-                serde_json::to_string(&("human", id)).expect("input identity serializes"),
-            );
-        }
     }
 
     pub fn admission_key(&self) -> String {
-        self.host_message_origin().map_or_else(
-            || {
-                self.metadata
-                    .as_ref()
-                    .and_then(|m| m.get("clientUserMessageId"))
-                    .and_then(serde_json::Value::as_str)
-                    .map_or_else(
-                        || format!("input:{}", self.id),
-                        |id| serde_json::to_string(&("human", id)).expect("key serializes"),
-                    )
-            },
-            |origin| {
-                serde_json::to_string(&("host", origin.sender, origin.event_id))
-                    .expect("key serializes")
-            },
-        )
+        if let Some(origin) = self.host_message_origin() {
+            return origin.admission_key();
+        }
+        self.client_user_message_id()
+            .map_or_else(|| format!("input:{}", self.id), Self::human_admission_key)
     }
 
     /// Read host-owned provenance from a durable pending entry. Native input RPCs
@@ -270,7 +251,7 @@ impl PendingInputItem {
         created_at: DateTime<Utc>,
     ) -> Self {
         Self {
-            id: QueueItemId::new(),
+            id: ItemId::new(),
             kind,
             metadata,
             created_at,
@@ -314,24 +295,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn turn_start_params_default_to_build_collaboration_mode() {
-        let json = serde_json::json!({
-            "session_id": SessionId::new(),
-            "input": [{ "type": "text", "text": "hello" }],
-            "model": null,
-            "thinking": null,
-            "sandbox": null,
-            "approval_policy": null,
-            "cwd": null
-        });
-
-        let restored: TurnStartParams = serde_json::from_value(json).expect("deserialize");
-
-        assert_eq!(restored.collaboration_mode, CollaborationMode::Build);
-        assert_eq!(restored.execution_mode, TurnExecutionMode::Regular);
-    }
-
-    #[test]
     fn turn_start_params_serialize_binding_without_legacy_model() {
         let session_id = SessionId::new();
         let params = TurnStartParams {
@@ -345,7 +308,6 @@ mod tests {
             sandbox: None,
             approval_policy: None,
             cwd: None,
-            collaboration_mode: CollaborationMode::Build,
             execution_mode: TurnExecutionMode::Regular,
         };
 
@@ -357,8 +319,7 @@ mod tests {
                 "model_binding_id": "glm-zai",
                 "sandbox": null,
                 "approval_policy": null,
-                "cwd": null,
-                "collaboration_mode": "build"
+                "cwd": null
             })
         );
     }
@@ -372,8 +333,7 @@ mod tests {
             "model": "glm-4.5",
             "sandbox": null,
             "approval_policy": null,
-            "cwd": null,
-            "collaboration_mode": "build"
+            "cwd": null
         }))
         .expect("deserialize legacy turn request");
 
@@ -390,7 +350,6 @@ mod tests {
                 sandbox: None,
                 approval_policy: None,
                 cwd: None,
-                collaboration_mode: CollaborationMode::Build,
                 execution_mode: TurnExecutionMode::Regular,
             }
         );
@@ -410,7 +369,6 @@ mod tests {
             sandbox: None,
             approval_policy: None,
             cwd: None,
-            collaboration_mode: CollaborationMode::Build,
             execution_mode: TurnExecutionMode::Regular,
         };
 
@@ -436,24 +394,6 @@ mod tests {
             .expect_err("removed research mode must be rejected");
 
         assert!(error.to_string().contains("unknown variant `research`"));
-    }
-
-    #[test]
-    fn turn_start_params_accept_legacy_interaction_mode_alias() {
-        let json = serde_json::json!({
-            "session_id": SessionId::new(),
-            "input": [{ "type": "text", "text": "hello" }],
-            "model": null,
-            "thinking": null,
-            "sandbox": null,
-            "approval_policy": null,
-            "cwd": null,
-            "interaction_mode": "plan"
-        });
-
-        let restored: TurnStartParams = serde_json::from_value(json).expect("deserialize");
-
-        assert_eq!(restored.collaboration_mode, CollaborationMode::Plan);
     }
 
     #[test]

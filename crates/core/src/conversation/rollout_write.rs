@@ -129,13 +129,6 @@ pub fn canonical_turn_from_record(record: &TurnRecord) -> Result<Turn, RecordCon
                 .as_deref()
                 .and_then(|selection| selection.parse().ok()),
         },
-        collaboration_mode: Some(
-            record
-                .turn_context
-                .as_ref()
-                .map(|context| context.collaboration_mode)
-                .unwrap_or_default(),
-        ),
         started_at: record.started_at,
         completed_at: record.completed_at,
         error,
@@ -166,7 +159,6 @@ pub fn session_persistence_extras_from_record(record: &SessionRecord) -> Session
         session_context: record.session_context.clone(),
         cli_version: record.cli_version.clone(),
         source: record.source.clone(),
-        collaboration_mode: record.collaboration_mode,
         permission_preset: record.permission_preset,
         agent_path: record.agent_path.clone(),
         agent_nickname: record.agent_nickname.clone(),
@@ -248,7 +240,6 @@ pub fn native_session_from_record(
         settings: SessionSettings {
             permission_profile,
             reasoning_effort: record.reasoning_effort_selection.clone(),
-            mode: None,
             sandbox_profile: (!record.sandbox_policy.is_empty())
                 .then(|| record.sandbox_policy.clone()),
             effective_context_window: record.effective_context_window,
@@ -306,6 +297,7 @@ pub fn turn_line(
 /// Native runtime state directly.
 pub fn turn_persistence_extras_from_record(record: &TurnRecord) -> TurnPersistenceExtras {
     TurnPersistenceExtras {
+        inherited_from_session_id: None,
         session_context: record.session_context.clone(),
         turn_context: record.turn_context.clone(),
         request_thinking: record.request_thinking.clone(),

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
-use devo_protocol::CollaborationMode;
 use devo_protocol::Message;
 use devo_protocol::Model;
 use devo_protocol::ReasoningEffort;
@@ -157,20 +156,14 @@ impl SessionContext {
         }
     }
 
-    pub fn build_system_prompt(&self, collaboration_mode: CollaborationMode) -> String {
-        self.build_system_prompt_for_agent(collaboration_mode, &crate::AgentPromptIdentity::Root)
+    pub fn build_system_prompt(&self) -> String {
+        self.build_system_prompt_for_agent(&crate::AgentPromptIdentity::Root)
     }
 
     /// Build the shared system contract for the host's current agent identity.
-    pub fn build_system_prompt_for_agent(
-        &self,
-        collaboration_mode: CollaborationMode,
-        identity: &crate::AgentPromptIdentity,
-    ) -> String {
-        // Product / RLM path: REPL doctrine (cwd + skills already in
-        // the RLM base). Append only the active collaboration-mode instructions
-        // to limit prompt tokens. Environment, workspace instructions, and
-        // available_skills stay on the user-prefix path via `prefix_user_inputs`.
+    pub fn build_system_prompt_for_agent(&self, identity: &crate::AgentPromptIdentity) -> String {
+        // Environment, workspace instructions and the skill catalog are supplied
+        // through the user prefix in `prefix_user_inputs`.
         let cwd = self
             .environment
             .cwd
@@ -202,12 +195,8 @@ impl SessionContext {
             base.push_str("\n\n# Additional Guidance\n\n");
             base.push_str(catalog);
         }
-        let mode_prompt =
-            crate::collaboration_mode_prompts::mode_introductions_prompt(collaboration_mode);
-        if !mode_prompt.trim().is_empty() {
-            base.push_str("\n\n");
-            base.push_str(mode_prompt.trim());
-        }
+        base.push_str("\n\n");
+        base.push_str(include_str!("../../prompts/working_guidelines.md").trim());
         base
     }
 
@@ -262,8 +251,6 @@ pub struct TurnContext {
     /// Associates a durable prompt checkpoint with its transcript path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_checkpoint_anchor: Option<PromptCheckpointAnchor>,
-    #[serde(default)]
-    pub collaboration_mode: CollaborationMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +269,6 @@ impl TurnContext {
         let model = &turn_config.model;
         let reasoning_effort_selection = turn_config.reasoning_effort_selection.as_deref();
         let cwd = &session.cwd;
-        let collaboration_mode = session.collaboration_mode;
         let normalized_reasoning_effort_selection =
             model.normalize_reasoning_effort_selection(reasoning_effort_selection);
         let resolved = model
@@ -301,31 +287,16 @@ impl TurnContext {
                 .unwrap_or_default(),
             prompt_extensions: session.prompt_extensions.clone(),
             prompt_checkpoint_anchor: None,
-            collaboration_mode,
         }
     }
 
-    /// Returns a context-changes fragment when there is something to communicate.
-    ///
-    /// The first turn (no previous context) always emits a fragment with the current
-    /// collaboration mode. Later turns emit a fragment only when collaboration mode
-    /// or other turn metadata actually changed.
+    /// The initial user prefix supplies the environment. Only report changes on later turns.
     pub fn context_changes_since(
         &self,
         previous: Option<&TurnContext>,
     ) -> Option<ContextChangesFragment> {
+        let previous = previous?;
         let mut metadata = Vec::new();
-        let mut previous_collaboration_mode = None;
-        let mut collaboration_mode_note = None;
-
-        let Some(previous) = previous else {
-            return Some(ContextChangesFragment::new(
-                self.collaboration_mode,
-                previous_collaboration_mode,
-                collaboration_mode_note,
-                metadata,
-            ));
-        };
 
         if self.environment.cwd != previous.environment.cwd {
             metadata.push(MetadataContextChange::new(
@@ -383,20 +354,7 @@ impl TurnContext {
                 format!("{:?}", self.reasoning_effort),
             ));
         }
-        if self.collaboration_mode != previous.collaboration_mode {
-            previous_collaboration_mode = Some(previous.collaboration_mode);
-            collaboration_mode_note = Some(
-                "any previous instructions for other modes (e.g. Plan mode) are no longer active."
-                    .to_string(),
-            );
-        }
-        let fragment = ContextChangesFragment::new(
-            self.collaboration_mode,
-            previous_collaboration_mode,
-            collaboration_mode_note,
-            metadata,
-        );
-        fragment.has_changes().then_some(fragment)
+        (!metadata.is_empty()).then(|| ContextChangesFragment::new(metadata))
     }
 }
 
@@ -660,7 +618,6 @@ mod tests {
             prompt_python_skills: Vec::new(),
             prompt_extensions: None,
             prompt_checkpoint_anchor: None,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
         };
         let current = TurnContext {
             environment: EnvironmentContext {
@@ -681,7 +638,6 @@ mod tests {
             prompt_python_skills: Vec::new(),
             prompt_extensions: None,
             prompt_checkpoint_anchor: None,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
         };
 
         let diff = current
@@ -699,36 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn context_changes_fragment_roundtrips_to_message() {
-        let context = TurnContext {
-            environment: EnvironmentContext {
-                cwd: PathBuf::from("/tmp/a"),
-                shell: "bash".into(),
-                current_date: "2026-04-27".into(),
-                timezone: "UTC".into(),
-            },
-            persona: super::Persona::Default,
-            model: Model::default(),
-            reasoning_effort_selection: None,
-            reasoning_effort: None,
-            observed_agents_snapshot: None,
-            prompt_python_skills: Vec::new(),
-            prompt_extensions: None,
-            prompt_checkpoint_anchor: None,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
-        };
-        let fragment = context
-            .context_changes_since(None)
-            .expect("first turn should emit context changes");
-
-        let message = fragment.to_message();
-        assert_eq!(message.role, devo_protocol::Role::User);
-        assert_eq!(message.content.len(), 1);
-    }
-
-    /// Verifies: Turn context diffs include collaboration-mode changes without full mode prompts.
-    #[test]
-    fn turn_context_diff_reports_collaboration_mode_changes_without_prompt() {
+    fn turn_context_diff_skips_initial_and_unchanged_turns() {
         let previous = TurnContext {
             environment: EnvironmentContext {
                 cwd: PathBuf::from("/tmp/a"),
@@ -747,54 +674,9 @@ mod tests {
             prompt_python_skills: Vec::new(),
             prompt_extensions: None,
             prompt_checkpoint_anchor: None,
-            collaboration_mode: devo_protocol::CollaborationMode::Plan,
         };
-        let current = TurnContext {
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
-            ..previous.clone()
-        };
-
-        let diff = current
-            .context_changes_since(Some(&previous))
-            .expect("mode change should produce a fragment");
-        let rendered = diff.render();
-
-        assert!(rendered.contains("<collaboration_mode>"));
-        assert!(rendered.contains("<previous>plan</previous>"));
-        assert!(rendered.contains("<current>build</current>"));
-        assert!(rendered.contains("<transition>plan -> build</transition>"));
-        assert!(rendered.contains(
-            "<note>any previous instructions for other modes (e.g. Plan mode) are no longer active.</note>"
-        ));
-        assert!(!rendered.contains("<collaboration_mode_build>"));
-        assert!(!rendered.contains("<collaboration_mode_plan>"));
-    }
-
-    #[test]
-    fn turn_context_diff_skips_unchanged_subsequent_turns() {
-        let previous = TurnContext {
-            environment: EnvironmentContext {
-                cwd: PathBuf::from("/tmp/a"),
-                shell: "bash".into(),
-                current_date: "2026-04-27".into(),
-                timezone: "UTC".into(),
-            },
-            persona: super::Persona::Default,
-            model: Model {
-                slug: "model-a".into(),
-                ..Model::default()
-            },
-            reasoning_effort_selection: None,
-            reasoning_effort: None,
-            observed_agents_snapshot: None,
-            prompt_python_skills: Vec::new(),
-            prompt_extensions: None,
-            prompt_checkpoint_anchor: None,
-            collaboration_mode: devo_protocol::CollaborationMode::Build,
-        };
-        let current = previous.clone();
-
-        assert_eq!(current.context_changes_since(Some(&previous)), None);
+        assert_eq!(previous.context_changes_since(/*previous*/ None), None);
+        assert_eq!(previous.context_changes_since(Some(&previous)), None);
     }
 
     #[test]
@@ -811,14 +693,11 @@ mod tests {
             /*available_skills*/ None,
             /*available_skill_entries*/ None,
         );
-        let prompt = context.build_system_prompt_for_agent(
-            devo_protocol::CollaborationMode::Build,
-            &crate::AgentPromptIdentity::Headless,
-        );
+        let prompt = context.build_system_prompt_for_agent(&crate::AgentPromptIdentity::Headless);
         assert!(prompt.contains("custom provider guidance"));
         assert!(prompt.contains("Finish the work in this turn"));
         assert!(prompt.contains("rlm.shell("));
-        assert!(prompt.contains("<collaboration_mode_build>"));
+        assert!(prompt.contains("The user's request defines the authorized scope"));
         for unavailable in [
             "rlm.spawn(",
             "rlm.history.",
@@ -830,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn session_context_system_prompt_uses_rlm_base_plus_mode_introductions() {
+    fn session_context_system_prompt_preserves_scope_and_progress_guidance() {
         let context = SessionContext::capture(
             &Model {
                 base_instructions: "base instructions".into(),
@@ -843,20 +722,15 @@ mod tests {
             /*available_skill_entries*/ None,
         );
 
-        let prompt = context.build_system_prompt(devo_protocol::CollaborationMode::Build);
+        let prompt = context.build_system_prompt();
         assert!(prompt.contains("Python REPL"), "expected RLM base doctrine");
         assert!(prompt.contains("# Additional Guidance"));
         assert!(prompt.contains("base instructions"));
-        assert!(
-            prompt.contains(
-                crate::collaboration_mode_prompts::mode_introductions_prompt(
-                    devo_protocol::CollaborationMode::Build
-                )
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("collaboration_mode")
-            )
-        );
+        assert!(prompt.contains("The user's request defines the authorized scope"));
+        assert!(prompt.contains("discussion, planning, investigation or review"));
+        assert!(prompt.contains("without editing files"));
+        assert!(prompt.contains("Assumptions never replace required permission or approval"));
+        assert!(prompt.contains("When implementation is requested"));
+        assert!(prompt.contains("await rlm.update_plan"));
     }
 }

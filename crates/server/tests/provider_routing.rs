@@ -317,8 +317,7 @@ async fn session_settings_survive_restart_without_resume() -> Result<()> {
                     "expectedVersion": 0,
                     "model": { "provider": "", "model": "alternate/vendor/alt-model" },
                     "settings": {
-                        "reasoningEffort": "high",
-                        "mode": "plan"
+                        "reasoningEffort": "high"
                     }
                 }
             }),
@@ -360,7 +359,6 @@ async fn session_settings_survive_restart_without_resume() -> Result<()> {
     // against the catalog on replay).
     assert_eq!(persisted.model.model, "alternate/vendor/alt-model");
     assert_eq!(persisted.settings.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(persisted.settings.mode.as_deref(), Some("plan"));
     Ok(())
 }
 

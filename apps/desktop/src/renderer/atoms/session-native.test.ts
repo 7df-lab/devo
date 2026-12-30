@@ -29,7 +29,7 @@ describe("Native session renderer state", () => {
 		expect(appStore.get(sessionFamily(sessionID))?.permissions).toEqual([event.properties])
 	})
 
-	test("stores command, config, mode, usage, and occupancy updates from events", () => {
+	test("stores command, config, usage, and occupancy updates from events", () => {
 		const sessionID = "session-native-state"
 
 		processEvent({
@@ -44,13 +44,6 @@ describe("Native session renderer state", () => {
 			properties: {
 				sessionId: sessionID,
 				configOptions: [{ id: "model", currentValue: "test-model" }],
-			},
-		})
-		processEvent({
-			type: "session.mode.updated",
-			properties: {
-				sessionId: sessionID,
-				modeID: "plan",
 			},
 		})
 		processEvent({
@@ -79,7 +72,6 @@ describe("Native session renderer state", () => {
 		expect(appStore.get(sessionNativeFamily(sessionID))).toEqual({
 			commands: [{ name: "compact", description: "Compact session" }],
 			configOptions: [{ id: "model", currentValue: "test-model" }],
-			modeID: "plan",
 			usage: {
 				used: 48_000,
 				size: 190_000,

@@ -1,6 +1,6 @@
 // @ts-nocheck
 
-import { invocableSkills } from "./skills"
+import { invocableSkills, parseSkillPrompt, promptInputs } from "./skills"
 export { invocableSkills } from "./skills"
 
 import { sessionUsageFromProtocol } from "./native-usage"
@@ -26,7 +26,7 @@ import {
 	recentNativeItems,
 } from "./native-item"
 export type { NativeItemEnvelope } from "./native-item"
-export type { HostMessageOrigin } from "./generated/native"
+export type { HostMessageOrigin, ItemId } from "./generated/native"
 export {
 	assistantOrReasoningText,
 	compareNativeItems,
@@ -40,6 +40,7 @@ export {
 } from "./native-item"
 import type {
 	HostMessageOrigin,
+	ItemId,
 	ModelListResult,
 	CredentialListResult,
 	ModelCatalogRefreshParams,
@@ -70,6 +71,7 @@ import type {
 	WorkspaceChangesReadResult,
 	WorkspaceDiffDetail,
 	SessionInterruptParams,
+	SessionRecoverResult,
 } from "./generated/native"
 import {
 	ProtocolValidationError,
@@ -568,7 +570,6 @@ type GoalTransitionParams = { sessionId: string; expectedGoalId?: string }
 type SessionSettingsPatch = {
 	modelID?: string
 	reasoningEffort?: string
-	mode?: string
 	permissionProfile?: string
 }
 
@@ -612,18 +613,28 @@ function pathFromFileUri(uri: string): string | null {
 	}
 }
 
+type InboxPrompt = {
+	sessionId: string
+	parts: PromptPartInput[]
+	/** Reuse for retries of one logical message, even across delivery modes. */
+	clientUserMessageId?: string
+}
+
 export type PromptAsyncOutcome =
 	| { outcome: "started"; turnId?: string }
-	| { outcome: "queued"; queueItemId: string }
+	| { outcome: "queued"; queueItemId: ItemId }
+	| { outcome: "alreadyAccepted"; queueItemId: ItemId; turnId: string | null }
 
 export type QueueSteerOutcome =
-	| { outcome: "accepted"; queueItemId: string; turnId: string }
+	| { outcome: "accepted"; queueItemId: ItemId; turnId: string }
 	| { outcome: "keptQueued"; entry: QueueWireEntry }
 
 export type QueueWireEntry = {
 	origin?: HostMessageOrigin
+	delivery?: "followUp" | "steer"
+	deliveryLocked?: boolean
 	recoveryRequired?: boolean
-	queueItemId: string
+	queueItemId: ItemId
 	position: number
 	preview: string
 	enqueuedAt?: string
@@ -645,6 +656,8 @@ function parseQueueWireEntries(value: unknown): QueueWireEntry[] {
 			}
 			return {
 				...(origin ? { origin: origin as HostMessageOrigin } : {}),
+				...(entry.delivery === "steer" || entry.delivery === "followUp" ? { delivery: entry.delivery } : {}),
+				...(entry.deliveryLocked === true ? { deliveryLocked: true } : {}),
 				recoveryRequired: entry.recoveryRequired === true ? true : undefined,
 				queueItemId: String(entry.queueItemId ?? ""),
 				position: Number(entry.position ?? 0),
@@ -854,6 +867,9 @@ class NativeClient {
 	private trackedTurns = new Map<string, { id: string; phase: "active" | "awaitingCompletion" }>()
 	private queueEntriesBySession = new Map<string, QueueWireEntry[]>()
 	private queueProjectionRevision = new Map<string, number>()
+	// Native snapshot counters restart with the server. A separate local
+	// counter still orders unversioned mutation replies and older daemons.
+	private queueServerRevisions = new Map<string, number>()
 	/** Native itemId → callId (for command output deltas). */
 	private nativeItemCallIds = new Map<string, string>()
 	private sessionDiscovery = new Map<string, Promise<Session | undefined>>()
@@ -893,13 +909,10 @@ class NativeClient {
 		}),
 		status: async () => ({ data: Object.fromEntries(this.sessionStatuses) }),
 		create: async (_params?: { title?: string }) => ({ data: await this.createSession() }),
-		promptAsync: async (params: {
-			sessionId: string
-			parts: PromptPartInput[]
+		promptAsync: async (params: InboxPrompt & {
 			model?: unknown
 			agent?: string
 			variant?: string
-			collaborationMode?: string
 		}) => {
 			const directory = this.sessionDirectories.get(params.sessionId) ?? this.options.directory ?? defaultCwd()
 			const activityAt = Math.max(Date.now(), this.lastEventTime + 1)
@@ -916,8 +929,8 @@ class NativeClient {
 				}
 				const result = await this.pushSessionQueue({
 					sessionId: params.sessionId,
+					clientUserMessageId: params.clientUserMessageId,
 					parts,
-					collaborationMode: params.collaborationMode,
 				})
 				return { data: result }
 			} catch (error) {
@@ -944,14 +957,15 @@ class NativeClient {
 				try {
 					await this.ensureSessionReady(params.sessionId)
 					revision = this.queueProjectionRevision.get(params.sessionId) ?? 0
+					const server = this.queueServerRevisions
 					const result = (await this.requestCanonical("session/queue/list", {
 						sessionId: params.sessionId,
-					})) as { entries?: unknown }
+					})) as { entries?: unknown; revision?: number }
 					const entries = parseQueueWireEntries(result.entries)
-					// Preserve any newer notification or completed refresh while this
-					// snapshot was in flight; callers still receive their own response.
-					if ((this.queueProjectionRevision.get(params.sessionId) ?? 0) === revision) {
-						this.emitQueueSnapshot(params.sessionId, entries, "sync")
+					// The read may be newer than a notification received while waiting.
+					if (server === this.queueServerRevisions &&
+						(result.revision || (this.queueProjectionRevision.get(params.sessionId) ?? 0) === revision)) {
+						this.emitQueueSnapshot(params.sessionId, entries, "sync", result.revision)
 					}
 					return { data: { entries } }
 				} catch (error) {
@@ -964,15 +978,12 @@ class NativeClient {
 					throw error
 				}
 			},
-			push: async (params: {
-				sessionId: string
-				parts: PromptPartInput[]
-				collaborationMode?: string
-			}) => ({ data: await this.pushSessionQueue(params) }),
+			push: async (params: InboxPrompt) => ({ data: await this.pushSessionQueue(params) }),
 			update: async (params: {
 				sessionId: string
-				queueItemId: string
+				queueItemId: ItemId
 				parts?: PromptPartInput[]
+				delivery?: QueueWireEntry["delivery"]
 				position?: number
 			}) => {
 				const revision = this.queueProjectionRevision.get(params.sessionId) ?? 0
@@ -982,6 +993,7 @@ class NativeClient {
 					...(params.parts
 						? { input: userInputsFromPromptParts(params.parts) }
 						: {}),
+					...(params.delivery ? { delivery: params.delivery } : {}),
 					...(params.position !== undefined ? { position: params.position } : {}),
 				})) as { entry?: unknown }
 				const entry = objectRecord(result.entry)
@@ -1004,8 +1016,8 @@ class NativeClient {
 				}
 				return { data: result }
 			},
-			steer: async (params: { sessionId: string; queueItemId: string; expectedTurnId: string }) => {
-				// The durable server receipt is authoritative, even with an empty client cache.
+			/** @deprecated Only for older servers. Use queue.update with delivery: "steer". */
+			steer: async (params: { sessionId: string; queueItemId: ItemId; expectedTurnId: string }) => {
 				// Never fall back to injecting input and deleting in separate requests.
 				const result = await this.requestCanonical("session/queue/steer", params) as QueueSteerOutcome
 				// Admission receipts do not prove current absence; keptQueued is also
@@ -1015,16 +1027,16 @@ class NativeClient {
 				await this.session.queue.list({ sessionId: params.sessionId }).catch(() => {})
 				return { data: result }
 			},
-			retry: async (params: { sessionId: string; queueItemId: string }) => {
+			/** @deprecated Only for older servers. Use turnRecovery.recover for waiting work. */
+			retry: async (params: { sessionId: string; queueItemId: ItemId }) => {
 				try {
 					return { data: await this.requestCanonical("session/queue/retry", params) }
 				} finally {
-					// A lost reply may still have replaced the held entry. Refresh, but
-					// never repeat this consequential recovery request automatically.
+					// Refresh the original identity. Never resubmit held input.
 					await this.session.queue.list({ sessionId: params.sessionId }).catch(() => {})
 				}
 			},
-			remove: async (params: { sessionId: string; queueItemId: string }) => {
+			remove: async (params: { sessionId: string; queueItemId: ItemId }) => {
 				await this.requestCanonical("session/queue/remove", {
 					sessionId: params.sessionId,
 					queueItemId: params.queueItemId,
@@ -1033,8 +1045,8 @@ class NativeClient {
 			},
 		},
 		steer: async (params:
-			| { sessionId: string; parts: PromptPartInput[] }
-			| { sessionId: string; queueItemId: string }
+			| InboxPrompt
+			| { sessionId: string; queueItemId: ItemId }
 		) => {
 			const tracked = this.trackedTurns.get(params.sessionId)
 			const expectedTurnId = tracked?.phase === "active" ? tracked.id : undefined
@@ -1049,11 +1061,13 @@ class NativeClient {
 				sessionId: params.sessionId,
 				expectedTurnId,
 				input,
+				...(params.clientUserMessageId !== undefined ? { clientUserMessageId: params.clientUserMessageId } : {}),
 				idempotencyKey: crypto.randomUUID(),
 			})
 			return { data: result }
 		},
-		editMessage: async (params: { sessionId: string; itemId: string; text: string }) => {
+		editMessage: async (params: { sessionId: string; itemId: ItemId; text: string }) => {
+			const skill = parseSkillPrompt(params.text)
 			const directory = this.sessionDirectories.get(params.sessionId) ?? this.options.directory ?? defaultCwd()
 			const promptStartedAt = Math.max(Date.now(), this.lastEventTime + 1)
 			this.promptStartedAtBySession.set(params.sessionId, promptStartedAt)
@@ -1063,7 +1077,7 @@ class NativeClient {
 					sessionId: params.sessionId,
 					itemId: params.itemId,
 					expectedRevision: 0,
-					content: [{ type: "text", text: params.text }],
+					content: promptInputs(skill?.text ?? params.text, skill?.name),
 					idempotencyKey: crypto.randomUUID(),
 				})
 				if (this.sessionStatuses.get(params.sessionId)?.type !== "busy") {
@@ -1246,21 +1260,8 @@ class NativeClient {
 			model?: unknown
 			variant?: string
 			cwd?: string | null
-			collaborationMode?: string
 		}) => {
-			// Model/variant selections are persisted by the composer's
-			// persist-on-selection path (session.updateSettings) and must NOT
-			// be re-derived here: callers used to pass fallback-resolved
-			// models (request slugs, defaults) which then overwrote the
-			// user's persisted choices on every send. Only the collaboration
-			// mode rides along — canonical turn/start carries no mode, and
-			// toggling mode without sending must still apply to the next turn.
-			if (params.collaborationMode) {
-				const settingsPatch: SessionSettingsPatch = {
-					mode: params.collaborationMode,
-				}
-				await this.enqueueSessionSettings(params.sessionId, settingsPatch)
-			}
+			// Composer selections are persisted when changed, independently of prompt submission.
 			await this.ensureSessionSubscription(params.sessionId)
 			const result = (await this.requestCanonical("turn/start", {
 				sessionId: params.sessionId,
@@ -2007,34 +2008,27 @@ class NativeClient {
 		return this.referenceSearchSession
 	}
 
-    private recoveryListeners = new Set<() => void>()
+	private recoveryListeners = new Set<() => void>()
 
-    readonly turnRecovery = {
-        read: async (sessionId: string) => this.request("turn/recovery/read", { sessionId }),
-        resume: async (sessionId: string, recovery: { turnId: string; revision: number }, idempotencyKey: string, parts?: PromptPartInput[]) => {
-            const result = await this.request("turn/resume", {
-                sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision, idempotencyKey,
-                ...(parts ? { input: userInputsFromPromptParts(parts) } : {}),
-            })
-            return result
-        },
-        discard: async (sessionId: string, recovery: { turnId: string; revision: number }) => {
-            const result = await this.request("session/interrupt", { scope: {
-                scope: "recovery", sessionId, expectedTurnId: recovery.turnId, recoveryRevision: recovery.revision,
-            } }) as { interrupted: boolean }
-            if (!result.interrupted) throw new Error("Recovery changed. Check the current turn before starting a new task.")
-        },
-        subscribe: (listener: () => void) => {
-            this.recoveryListeners.add(listener)
-            return () => { this.recoveryListeners.delete(listener) }
-        },
-    }
+	readonly turnRecovery = {
+		read: async (sessionId: string) => this.requestCanonical("turn/recovery/read", { sessionId }),
+		recover: async (...params: [sessionId: string, idempotencyKey: string]) => {
+			if (params.length !== 2) throw new Error("/recover does not accept arguments or attachments.")
+			const [sessionId, idempotencyKey] = params
+			await this.ensureSessionReady(sessionId)
+			return await this.requestCanonical("session/recover", { sessionId, idempotencyKey }) as SessionRecoverResult
+		},
+		subscribe: (listener: () => void) => {
+			this.recoveryListeners.add(listener)
+			return () => { this.recoveryListeners.delete(listener) }
+		},
+	}
 
 	private handleTransportEvent(event: DevoNativeTransportEvent): void {
 		if (this.disposed) return
 		this.rosterEvents.handle(event)
         if (event.type === "closed" || (event.type === "notification" &&
-            (event.method?.startsWith("turn/") || event.method === "session/metadataUpdated"))) {
+            (event.method?.startsWith("turn/") || event.method === "session/metadataUpdated" || event.method === "queue/updated"))) {
             for (const listener of this.recoveryListeners) listener()
         }
 
@@ -2043,11 +2037,11 @@ class NativeClient {
 				initializePromises.delete(this.transport)
 			}
 			this.initialized = false
+			this.dismissControls()
 			this.events.close()
 			this.events = new AsyncEventQueue<GlobalEvent>()
-			this.pendingPermissions.clear()
-			this.pendingQuestions.clear()
 			this.subscriptions.clear()
+			this.queueServerRevisions = new Map()
 			for (const sessionId of this.sessions.keys()) this.sessionsNeedingResume.add(sessionId)
 			this.loadedSessionLimits.clear()
 			this.historyCursors.clear()
@@ -2134,8 +2128,16 @@ class NativeClient {
 				id,
 				method,
 				sessionId: existing?.sessionId ?? "",
-				questions: existing?.questions.length ? existing.questions : questions,
+				questions,
 			})
+			// A waiting item can arrive before the response channel is registered.
+			if (existing?.sessionId) {
+				const sessionId = existing.sessionId
+				this.emit(this.sessionDirectories.get(sessionId) ?? this.options.directory ?? defaultCwd(), {
+					type: "question.asked",
+					properties: { id: requestId, sessionId, questions },
+				})
+			}
 			return true
 		}
 		return false
@@ -2233,12 +2235,7 @@ class NativeClient {
 		if (method === "session/closed") {
 			const sessionId = String(value.sessionId ?? "")
 			if (sessionId) {
-				this.pendingQuestions.forEach((pending, requestId) => {
-					if (pending.sessionId === sessionId) this.pendingQuestions.delete(requestId)
-				})
-				this.pendingPermissions.forEach((pending, approvalId) => {
-					if (pending.sessionId === sessionId) this.pendingPermissions.delete(approvalId)
-				})
+				this.dismissControls(sessionId)
 				this.subscriptions.delete(sessionId)
 				this.trackedTurns.delete(sessionId)
 			}
@@ -2307,12 +2304,7 @@ class NativeClient {
 					})
 				}
 				this.completeOpenAssistantMessages(sessionId, directory, startedAt, assistantError)
-				this.pendingQuestions.forEach((pending, requestId) => {
-					if (pending.sessionId === sessionId) this.pendingQuestions.delete(requestId)
-				})
-				this.pendingPermissions.forEach((pending, approvalId) => {
-					if (pending.sessionId === sessionId) this.pendingPermissions.delete(approvalId)
-				})
+				this.dismissControls(sessionId)
 			}
 			return true
 		}
@@ -2388,12 +2380,7 @@ class NativeClient {
 		if (method === "serverRequest/resolved") {
 			const payload = objectRecord(value.ServerRequestResolved) ?? value
 			const requestId = String(payload.request_id ?? payload.requestId ?? "")
-			const pending = this.pendingQuestions.get(requestId)
-			if (pending) {
-				this.pendingQuestions.delete(requestId)
-				const directory = this.sessionDirectories.get(pending.sessionId) ?? this.options.directory ?? defaultCwd()
-				this.emit(directory, { type: "question.replied", properties: { sessionId: pending.sessionId, requestId: requestId } })
-			}
+			if (requestId) this.dismissControls(String(payload.sessionId ?? payload.session_id ?? ""), requestId)
 			return true
 		}
 		if (method === "permission/decision") {
@@ -2466,7 +2453,7 @@ class NativeClient {
 			const sessionId = String(value.sessionId ?? "")
 			if (!sessionId) return true
 			const entries = parseQueueWireEntries(value.queue)
-			this.emitQueueSnapshot(sessionId, entries, String(value.change ?? "updated"))
+			this.emitQueueSnapshot(sessionId, entries, String(value.change ?? "updated"), value.revision)
 			return true
 		}
 		if (method === "turn/superseded") {
@@ -2524,7 +2511,7 @@ class NativeClient {
 			const availableScopes = knownApprovalScopes(
 				Array.isArray(item.availableScopes) ? item.availableScopes.map(String) : undefined,
 			)
-			if (item.decision) {
+			if (item.decision || completed) {
 				this.pendingPermissions.delete(approvalId)
 				this.emit(directory, {
 					type: "permission.replied",
@@ -2541,7 +2528,10 @@ class NativeClient {
 				availableScopes,
 				native: true,
 			})
-			this.emitPermissionAsked(parsed.sessionId, directory, approvalId, item, availableScopes)
+			// A history item is not an actionable channel. Wait for the live request.
+			if (existing?.id !== undefined) {
+				this.emitPermissionAsked(parsed.sessionId, directory, approvalId, item, availableScopes)
+			}
 			return
 		}
 		if (itemType === "userInputRequest") {
@@ -2564,10 +2554,12 @@ class NativeClient {
 					sessionId: parsed.sessionId,
 					questions,
 				})
-				this.emit(directory, {
-					type: "question.asked",
-					properties: { id: requestId, sessionId: parsed.sessionId, questions },
-				})
+				if (pending?.id !== undefined) {
+					this.emit(directory, {
+						type: "question.asked",
+						properties: { id: requestId, sessionId: parsed.sessionId, questions },
+					})
+				}
 			}
 			return
 		}
@@ -2597,7 +2589,7 @@ class NativeClient {
 	private applyNativeTextDelta(
 		sessionId: string,
 		directory: string,
-		itemId: string,
+		itemId: ItemId,
 		itemType: "assistantMessage" | "reasoning",
 		delta: string,
 	): void {
@@ -2627,7 +2619,7 @@ class NativeClient {
 	private applyNativeCommandOutputDelta(
 		sessionId: string,
 		directory: string,
-		itemId: string,
+		itemId: ItemId,
 		delta: string,
 	): void {
 		const existing = this.items.get(sessionId)?.get(itemId)
@@ -2875,6 +2867,24 @@ class NativeClient {
 		})
 	}
 
+	/** Withdraw local controls without answering or cancelling a server-side request. */
+	private dismissControls(sessionId?: string, onlyId?: string): void {
+		for (const [controls, type] of [
+			[this.pendingPermissions, "permission.replied"],
+			[this.pendingQuestions, "question.replied"],
+		] as const) {
+			for (const [requestId, pending] of controls) {
+				if (onlyId && requestId !== onlyId) continue
+				if (sessionId && pending.sessionId !== sessionId && (pending.sessionId || !onlyId)) continue
+				controls.delete(requestId)
+				if (!pending.sessionId || pending.id === undefined) continue
+				this.emit(this.sessionDirectories.get(pending.sessionId) ?? this.options.directory ?? defaultCwd(), {
+					type, properties: { sessionId: pending.sessionId, requestId },
+				})
+			}
+		}
+	}
+
 	private async respondToPermission(
 		permissionId: string,
 		response: PermissionResponse,
@@ -2940,7 +2950,8 @@ class NativeClient {
 			throw new Error("pending user-input request has no JSON-RPC request id")
 		}
 		await this.open()
-		if (!this.transport) throw new Error("Devo Native transport is not connected")
+		if (this.pendingQuestions.get(requestId) !== pending) return
+		if (!this.transport) throw new Error("devo Native transport is not connected")
 		const result = assertValidProtocolPayload({
 			method: pending.method ?? "userInput/request",
 			direction: "outgoingResponse",
@@ -2989,6 +3000,7 @@ class NativeClient {
 		this.subscriptions.delete(sessionId)
 		this.trackedTurns.delete(sessionId)
 		this.queueEntriesBySession.delete(sessionId)
+		this.queueServerRevisions.delete(sessionId)
 		this.queueProjectionRevision.set(sessionId, (this.queueProjectionRevision.get(sessionId) ?? 0) + 1)
 		return { directory, known }
 	}
@@ -3080,6 +3092,7 @@ class NativeClient {
 			sessionId: requestSessionId,
 			questions,
 		})
+		if (existing?.id === undefined) return
 		this.emit(directory, {
 			type: "question.asked",
 			properties: {
@@ -3101,7 +3114,11 @@ class NativeClient {
 		return this.queueEntriesBySession.get(sessionId) ?? []
 	}
 
-	private emitQueueSnapshot(sessionId: string, entries: QueueWireEntry[], change: string): void {
+	private emitQueueSnapshot(sessionId: string, entries: QueueWireEntry[], change: string, revision?: unknown): void {
+		if (typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0) {
+			if (revision <= (this.queueServerRevisions.get(sessionId) ?? 0)) return
+			this.queueServerRevisions.set(sessionId, revision)
+		}
 		this.queueProjectionRevision.set(sessionId, (this.queueProjectionRevision.get(sessionId) ?? 0) + 1)
 		this.queueEntriesBySession.set(sessionId, entries)
 		const directory = this.sessionDirectories.get(sessionId) ?? this.options.directory ?? defaultCwd()
@@ -3117,24 +3134,15 @@ class NativeClient {
 
 	private readonly sessionsNeedingResume = new Set<string>()
 
-	private async pushSessionQueue(params: {
-		sessionId: string
-		parts: PromptPartInput[]
-		collaborationMode?: string
-	}): Promise<PromptAsyncOutcome> {
+	private async pushSessionQueue(params: InboxPrompt): Promise<PromptAsyncOutcome> {
 		if (this.sessionsNeedingResume.has(params.sessionId)) {
 			await this.ensureSessionReady(params.sessionId)
-		}
-		if (params.collaborationMode) {
-			const settingsPatch: SessionSettingsPatch = {
-				mode: params.collaborationMode,
-			}
-			await this.enqueueSessionSettings(params.sessionId, settingsPatch)
 		}
 		await this.ensureSessionSubscription(params.sessionId)
 		const request = {
 			sessionId: params.sessionId,
 			input: userInputsFromPromptParts(params.parts),
+			...(params.clientUserMessageId !== undefined ? { clientUserMessageId: params.clientUserMessageId } : {}),
 			idempotencyKey: crypto.randomUUID(),
 		}
 		const { sessionId } = params
@@ -3160,6 +3168,15 @@ class NativeClient {
 			result = await this.requestCanonical("session/queue/push", request) as Record<string, unknown>
 		}
 		const outcome = String(result.outcome ?? "")
+		// A receipt can refer to a removed item or a completed turn. Only
+		// authoritative queue and turn events tell us what is still active.
+		if (outcome === "alreadyAccepted") {
+			return {
+				outcome,
+				queueItemId: String(result.queueItemId),
+				turnId: typeof result.turnId === "string" ? result.turnId : null,
+			}
+		}
 		if (outcome === "queued" || result.entry) {
 			const entry = objectRecord(result.entry) ?? result
 			const entries = parseQueueWireEntries([entry])
@@ -3228,9 +3245,6 @@ class NativeClient {
 		}
 		if (typeof patch.reasoningEffort === "string" && patch.reasoningEffort.length > 0) {
 			normalizedPatch.reasoningEffort = patch.reasoningEffort
-		}
-		if (typeof patch.mode === "string" && patch.mode.length > 0) {
-			normalizedPatch.mode = patch.mode
 		}
 		if (typeof patch.permissionProfile === "string" && patch.permissionProfile.length > 0) {
 			normalizedPatch.permissionProfile = patch.permissionProfile
@@ -3319,7 +3333,6 @@ class NativeClient {
 				if (patch.modelID) update.model = { provider: "", model: patch.modelID }
 				const settings: Record<string, string> = {}
 				if (patch.reasoningEffort) settings.reasoningEffort = patch.reasoningEffort
-				if (patch.mode) settings.mode = patch.mode
 				if (patch.permissionProfile) settings.permissionProfile = patch.permissionProfile
 				if (Object.keys(settings).length > 0) update.settings = settings
 

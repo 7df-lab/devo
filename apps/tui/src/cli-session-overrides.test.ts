@@ -64,15 +64,14 @@ for (const failure of ["none", "session/items/list", "session/turns/list"]) {
   });
 }
 
-test("CLI opens a fresh session only when no resume target was provided", async () => {
+test("CLI leaves a fresh session as a draft and only resumes an explicit target", async () => {
   const calls: string[] = [];
   const connection = {
-    async newSession() { calls.push("new"); return { cancelled: false }; },
     async switchSession(id: string) { calls.push(id); return { cancelled: true }; },
   };
   await openCliSession(connection, undefined);
   await assert.rejects(openCliSession(connection, "missing"), /Failed to resume session missing/);
-  assert.deepEqual(calls, ["new", "missing"]);
+  assert.deepEqual(calls, ["missing"]);
 });
 
 test("CLI log level reaches only the explicit stdio server launch", () => {

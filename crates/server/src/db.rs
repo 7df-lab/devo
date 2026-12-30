@@ -5,25 +5,28 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use chrono::{TimeZone, Utc};
 use rusqlite::{Connection, params, types::Type};
-use serde_json;
 
-use devo_protocol::native::ids::{SessionId, TurnId};
+use devo_protocol::native::ids::{ItemId, SessionId, TurnId};
 use devo_protocol::native::item::ContextOccupancy;
-use devo_protocol::{PendingInputItem, PendingInputKind, QueueItemId, SessionTitleState};
+use devo_protocol::{PendingInputItem, PendingInputKind, SessionTitleState};
 
+mod delivery;
 mod inbox;
 mod inbox_consumption;
-pub(crate) use inbox_consumption::InboxConsumption;
-mod queue_steer;
+mod inbox_control;
+mod inbox_reconciliation;
 mod startup;
 mod usage;
+
+pub(crate) use inbox_consumption::InboxConsumption;
+pub(crate) use inbox_control::{AdmissionEffect, PreviousDispatch};
 
 /// Queue type for pending messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueType {
     /// Pending turn inputs (from turn/start while a turn is active).
     Turn,
-    /// Inputs injected into the active turn by `turn/steer`.
+    /// Legacy steering partition, retained solely for migration.
     Steer,
 }
 
@@ -114,7 +117,6 @@ impl SessionIndexRow {
                     .reasoning_effort_selection
                     .as_deref()
                     .map(devo_protocol::normalize_reasoning_effort_selection_for_ui),
-                mode: Some(String::new()),
                 sandbox_profile: None,
                 effective_context_window: None,
                 auto_refine_enabled: None,
@@ -254,12 +256,12 @@ pub struct EventLogRow {
     pub created_at: String,
 }
 
-/// Current index schema version recorded in `schema_meta` (05 §2.3).
-/// Bump when a migration changes the index layout; the rollout files are
-/// the rebuildable source of truth on any mismatch.
+/// Current SQLite schema version. Inbox receipts and pending inputs must
+/// be migrated in place as they cannot be recreated from a rollout alone.
 /// v2: adds `event_log` + `projection_watermark` (08 §5/§7).
 /// v3: renames the persisted active-turn steer queue from `btw` to `steer`.
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+/// v4: admits one ItemId per logical event and records irreversible delivery.
+const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// SQLite database for session metadata, token stats, and pending queues.
 pub struct Database {
@@ -295,7 +297,7 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 last_activity_at INTEGER NOT NULL DEFAULT 0,
-                schema_version INTEGER NOT NULL DEFAULT 3,
+                schema_version INTEGER NOT NULL DEFAULT 4,
                 rollout_path TEXT,
                 parent_session_id TEXT,
                 fork_from_id TEXT,
@@ -315,6 +317,52 @@ impl Database {
                 prompt_token_estimate INTEGER NOT NULL DEFAULT 0,
                 last_context_occupancy TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS inbox_receipts (
+                session_id TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                pending_input_id TEXT NOT NULL,
+                delivered_turn_id TEXT,
+                execution_payload TEXT,
+                PRIMARY KEY(session_id, event_key)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS inbox_receipts_by_item
+                ON inbox_receipts(session_id, pending_input_id);
+            CREATE TABLE IF NOT EXISTS inbox_consumptions (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                event_key TEXT NOT NULL,
+                PRIMARY KEY(session_id, event_key)
+            );
+            CREATE TABLE IF NOT EXISTS inbox_migrations (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            CREATE TRIGGER IF NOT EXISTS delete_inbox_migration
+                AFTER DELETE ON sessions BEGIN
+                    DELETE FROM inbox_migrations WHERE session_id = OLD.id;
+                END;
+            CREATE TABLE IF NOT EXISTS inbox_pause (
+                session_id TEXT PRIMARY KEY,
+                turn_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS superseded_recoveries (
+                session_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                PRIMARY KEY (session_id, turn_id)
+            );
+            CREATE TABLE IF NOT EXISTS inbox_recoveries (
+                session_id TEXT NOT NULL,
+                request_key TEXT NOT NULL,
+                request_hash BLOB NOT NULL,
+                input_item_id TEXT,
+                outcome TEXT NOT NULL,
+                PRIMARY KEY (session_id, request_key)
+            );
+            CREATE TRIGGER IF NOT EXISTS delete_inbox_control
+                AFTER DELETE ON sessions BEGIN
+                    DELETE FROM inbox_pause WHERE session_id = OLD.id;
+                    DELETE FROM superseded_recoveries WHERE session_id = OLD.id;
+                    DELETE FROM inbox_recoveries WHERE session_id = OLD.id;
+                END;
 
             CREATE TABLE IF NOT EXISTS pending_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -338,6 +386,7 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS queue_claim_archive (
                 pending_row_id INTEGER PRIMARY KEY,
+                turn_id TEXT,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 pending_input_id TEXT,
                 kind TEXT NOT NULL,
@@ -364,6 +413,26 @@ impl Database {
         )
         .context("failed to run database migrations")?;
         for (table, column, alter_sql) in [
+            (
+                "queue_claim_archive",
+                "turn_id",
+                "ALTER TABLE queue_claim_archive ADD COLUMN turn_id TEXT",
+            ),
+            (
+                "inbox_receipts",
+                "delivered_turn_id",
+                "ALTER TABLE inbox_receipts ADD COLUMN delivered_turn_id TEXT",
+            ),
+            (
+                "inbox_receipts",
+                "execution_payload",
+                "ALTER TABLE inbox_receipts ADD COLUMN execution_payload TEXT",
+            ),
+            (
+                "inbox_recoveries",
+                "input_item_id",
+                "ALTER TABLE inbox_recoveries ADD COLUMN input_item_id TEXT",
+            ),
             (
                 "sessions",
                 "additional_directories",
@@ -516,7 +585,13 @@ impl Database {
         // The ad-hoc column probes above are the v0 baseline and keep working
         // for databases created before this table existed.
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_meta (
+            "CREATE TRIGGER IF NOT EXISTS delete_inbox_identity
+                AFTER DELETE ON sessions BEGIN
+                    DELETE FROM inbox_receipts WHERE session_id = OLD.id;
+                    DELETE FROM inbox_consumptions WHERE session_id = OLD.id;
+                    DELETE FROM pending_messages WHERE session_id = OLD.id;
+                END;
+            CREATE TABLE IF NOT EXISTS schema_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );",
@@ -813,7 +888,7 @@ impl Database {
         };
         let sql = format!(
             "INSERT INTO sessions (id, title, title_state, model, thinking, cwd, additional_directories, ephemeral, created_at, updated_at, last_activity_at, rollout_path, parent_session_id, fork_from_id, fork_at_turn_id, agent_path, schema_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 3)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, {CURRENT_SCHEMA_VERSION})
              ON CONFLICT(id) DO UPDATE SET {update_clause}"
         );
         conn.execute(
@@ -955,20 +1030,6 @@ impl Database {
     /// Deletes a session and its related data.
     pub fn delete_session(&self, id: &SessionId) -> Result<()> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        let has_receipts: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_receipts')", [], |row| row.get(0))?;
-        if has_receipts {
-            conn.execute(
-                "DELETE FROM inbox_receipts WHERE session_id=?1",
-                params![id.as_str()],
-            )?;
-        }
-        let has_consumptions: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_consumptions')", [], |row| row.get(0))?;
-        if has_consumptions {
-            conn.execute(
-                "DELETE FROM inbox_consumptions WHERE session_id=?1",
-                params![id.as_str()],
-            )?;
-        }
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.as_str()])
             .context("failed to delete session")?;
         Ok(())
@@ -1122,73 +1183,22 @@ impl Database {
         let changes = conn
             .execute(
                 "UPDATE pending_messages SET kind = ?4, content = ?5, metadata = ?6
-                 WHERE session_id = ?1 AND queue_type = ?2 AND pending_input_id = ?3",
+                 WHERE session_id = ?1 AND queue_type = ?2 AND pending_input_id = ?3
+                   AND NOT EXISTS (SELECT 1 FROM inbox_receipts
+                          WHERE session_id = ?1 AND pending_input_id = ?3
+                            AND (event_key <> ?7 OR delivered_turn_id IS NOT NULL))",
                 params![
                     session_id.as_str(),
                     queue.as_str(),
-                    item.id.to_string(),
+                    item.id.as_str(),
                     kind_str,
                     content,
                     metadata_str,
+                    item.admission_key(),
                 ],
             )
             .context("failed to update pending message")?;
         Ok(changes == 1)
-    }
-
-    /// Merges one key into a pending message's metadata JSON (used for the
-    /// `clientUserMessageId` dedup key, 01 §4.3). Returns whether the entry
-    /// existed.
-    pub fn set_pending_metadata_field(
-        &self,
-        session_id: &SessionId,
-        queue: QueueType,
-        pending_input_id: &QueueItemId,
-        key: &str,
-        value: &str,
-    ) -> Result<bool> {
-        let conn = self.conn.lock().expect("database mutex poisoned");
-        let changes = conn
-            .execute(
-                "UPDATE pending_messages
-                 SET metadata = json_set(COALESCE(metadata, '{}'), '$.' || ?4, ?5)
-                 WHERE session_id = ?1 AND queue_type = ?2 AND pending_input_id = ?3",
-                params![
-                    session_id.as_str(),
-                    queue.as_str(),
-                    pending_input_id.to_string(),
-                    key,
-                    value,
-                ],
-            )
-            .context("failed to update pending message metadata")?;
-        Ok(changes == 1)
-    }
-
-    /// Rewrites queue positions to 1..=N following `ordered_ids`
-    /// (`session/queue/update` reorder). Ids not listed keep their relative
-    /// order at the end.
-    pub fn set_pending_positions(
-        &self,
-        session_id: &SessionId,
-        queue: QueueType,
-        ordered_ids: &[QueueItemId],
-    ) -> Result<()> {
-        let conn = self.conn.lock().expect("database mutex poisoned");
-        for (index, id) in ordered_ids.iter().enumerate() {
-            conn.execute(
-                "UPDATE pending_messages SET position = ?4
-                 WHERE session_id = ?1 AND queue_type = ?2 AND pending_input_id = ?3",
-                params![
-                    session_id.as_str(),
-                    queue.as_str(),
-                    id.to_string(),
-                    (index + 1) as i64,
-                ],
-            )
-            .context("failed to reorder pending messages")?;
-        }
-        Ok(())
     }
 
     /// Lists pending messages of one queue without draining them
@@ -1250,7 +1260,7 @@ impl Database {
         &self,
         session_id: &SessionId,
         queue: QueueType,
-        pending_input_id: &QueueItemId,
+        pending_input_id: &ItemId,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let affected = conn
@@ -1539,7 +1549,7 @@ fn pending_input_from_row(
     };
     PendingInputItem {
         id: pending_input_id
-            .map(QueueItemId::from_string)
+            .map(ItemId::from_string)
             .unwrap_or_default(),
         kind,
         metadata: metadata_str.and_then(|s| serde_json::from_str(&s).ok()),
@@ -1620,7 +1630,7 @@ mod tests {
                 "INSERT INTO pending_messages
                     (session_id, queue_type, kind, content, pending_input_id, created_at, position)
                  VALUES (?1, 'btw', 'user_text', 'keep steering', ?2, 0, 1)",
-                params![session_id.to_string(), QueueItemId::new().to_string()],
+                params![session_id.to_string(), ItemId::new().to_string()],
             )
             .expect("insert legacy steer row");
         }

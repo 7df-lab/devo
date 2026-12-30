@@ -68,6 +68,9 @@ pub enum SessionInterruptScope {
     },
 }
 
+/// Session scope stops current work and durably pauses inbox consumption.
+/// Existing recovery is retained. An expired approval or question cannot
+/// receive an answer. Other scopes target only the specified operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInterruptParams {
@@ -144,7 +147,8 @@ pub struct SessionReadResult {
 
 // ── session/resume ──
 
-/// Addressed by session id only; never changes the session's cwd. The result
+/// Opens the session without running pending work or discarding recovery.
+/// Addressed by session id only. Preserves the working directory. The result
 /// returns the real cwd so clients connecting from another directory can
 /// surface it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -181,7 +185,7 @@ pub enum SessionForkCut {
 }
 
 /// Forks at a turn boundary into parallel history with a self-contained
-/// child rollout.
+/// rollout. Live input, in-flight claims and dispatch permission are independent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionForkParams {
@@ -262,7 +266,7 @@ pub struct SessionMetadataUpdateParams {
     pub session_id: SessionId,
     /// Optimistic concurrency guard compared against `Session.version`;
     /// `0` skips the check (transitional escape for clients that do not
-    /// track versions yet — L2-DES-CONV-002 DD-2).
+    /// track versions yet —  DD-2).
     pub expected_version: u64,
     #[serde(default, skip_serializing_if = "PatchField::is_missing")]
     #[ts(type = "string | null")]
@@ -278,7 +282,7 @@ pub struct SessionMetadataUpdateParams {
 }
 
 /// Patch-shaped settings payload: every field is optional and only present
-/// fields are changed (L2-DES-CONV-002 DD-10). Unlike `SessionSettings` —
+/// fields are changed ( DD-10). Unlike `SessionSettings` —
 /// the full current-state snapshot — `permission_profile` is optional here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -290,9 +294,6 @@ pub struct SessionSettingsPatch {
     /// the typed `ReasoningEffort` enum cannot express those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// ACP-style session mode id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_profile: Option<String>,
     /// Global compaction threshold preference (persisted to `config.toml`;
@@ -318,7 +319,7 @@ pub struct SessionSettingsPatch {
 pub struct SessionMetadataUpdateResult {
     pub session: Session,
     /// Whether the update was also delivered to the currently running turn's
-    /// override channel (L2-DES-CONV-002 DD-2). `false` means the change
+    /// override channel ( DD-2). `false` means the change
     /// takes effect from the next turn. The session `version` doubles as the
     /// settings epoch.
     #[serde(default)]
@@ -588,7 +589,7 @@ pub struct SessionMessageEditParams {
     /// The user message item being edited.
     pub item_id: ItemId,
     /// Optimistic concurrency on the item revision; `0` skips the check
-    /// (the L2-DES-CONV-002 DD-2 convention), mismatch fails
+    /// (the  DD-2 convention), mismatch fails
     /// `VERSION_CONFLICT`.
     pub expected_revision: u32,
     pub content: Vec<UserInput>,

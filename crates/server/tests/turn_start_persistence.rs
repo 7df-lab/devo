@@ -197,47 +197,33 @@ async fn turn_start_append_failure_does_not_launch_model_turn_or_leave_session_a
             }),
         )
         .await
-        .context("duplicate admission")?;
-    assert!(
-        replay.get("error").is_some(),
-        "uncertain input must not replay: {replay}"
-    );
-    assert!(
-        timeout(Duration::from_millis(150), stream_calls_rx.recv())
-            .await
-            .is_err(),
-        "duplicate of the uncertain input unexpectedly invoked provider streaming"
-    );
-
-    let fresh = runtime
-        .handle_incoming(
-            connection_id,
-            serde_json::json!({
-                "id": 6,
-                "method": "turn/start",
-                "params": {
-                    "sessionId": session.id,
-                    "input": [{ "type": "text", "text": "fresh after journal repair" }],
-                    "idempotencyKey": "fresh-turn-start"
-                }
-            }),
-        )
-        .await
-        .context("new admission after journal repair")?;
-    assert!(fresh.get("error").is_none(), "{fresh}");
+        .context("retry after definite header failure")?;
+    // No UserMessage was written and the unacknowledged admission rolled
+    // back. The exact same request can now be admitted once.
+    assert!(replay.get("error").is_none(), "{replay}");
     let request = timeout(Duration::from_secs(10), stream_calls_rx.recv())
         .await?
         .context("provider stream after journal repair")?;
     let messages = request_messages_json(&request)?;
-    assert!(
-        messages.contains("fresh after journal repair"),
-        "{messages}"
+    assert_eq!(
+        messages.matches("input with failed journal append").count(),
+        1
     );
+    let retry = runtime
+        .handle_incoming(
+            connection_id,
+            serde_json::json!({"id":6,"method":"turn/start","params":failed_params}),
+        )
+        .await
+        .context("accepted retry")?;
+    assert_eq!(retry["result"], replay["result"]);
     assert!(
-        !messages.contains("input with failed journal append"),
-        "{messages}"
+        timeout(Duration::from_millis(150), stream_calls_rx.recv())
+            .await
+            .is_err()
     );
-    interrupt_session(&runtime, connection_id, &session.id, TurnId::new()).await?;
+    let turn_id = serde_json::from_value(replay["result"]["turn"]["id"].clone())?;
+    interrupt_session(&runtime, connection_id, &session.id, turn_id).await?;
 
     Ok(())
 }

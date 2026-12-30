@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use devo_protocol::native::host_message::HostMessageSource;
-use devo_protocol::native::ids::{QueueItemId, SessionId};
+use devo_protocol::native::ids::{ItemId, SessionId};
 use devo_protocol::native::queue::QueueChange;
 use devo_protocol::native::rpc_turn::{SessionQueueRemoveParams, SessionQueueRemoveResult};
 use devo_protocol::{PendingInputItem, ProtocolErrorCode, SuccessResponse};
@@ -73,7 +73,7 @@ impl ServerRuntime {
     pub(in crate::runtime) async fn remove_pending_queue_entry(
         self: &Arc<Self>,
         session_id: SessionId,
-        pending_id: QueueItemId,
+        pending_id: ItemId,
         authority: QueueRemovalAuthority<'_>,
     ) -> Result<(), (ProtocolErrorCode, String)> {
         let not_found = || {

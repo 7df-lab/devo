@@ -86,13 +86,6 @@ async fn effects_require_valid_saved_identity_and_stop_intent() {
             json!({"status":"error","error":expected})
         );
     }
-    bridge.collaboration_mode = devo_protocol::CollaborationMode::Plan;
-    for action in ["factory.spawn", "factory.cancel"] {
-        assert_eq!(
-            dispatch_host_request_with_bridge(&bridge, json!({"type":action})).await,
-            json!({"status":"error","error":format!("denied: {action} blocked in Plan mode")})
-        );
-    }
 }
 
 #[test]

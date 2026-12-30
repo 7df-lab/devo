@@ -329,10 +329,6 @@ impl ServerRuntime {
             session.summary.settings.reasoning_effort.clone();
         let runtime_context = Arc::clone(&session.runtime_context);
         let model_summary = session.summary.clone();
-        let collaboration_mode = {
-            let core_session = session.core_session.lock().await;
-            core_session.collaboration_mode
-        };
         drop(session);
 
         let turn_config = match runtime_context.resolve_session_turn_config(
@@ -430,7 +426,6 @@ impl ServerRuntime {
                     variant: turn_config.variant.clone(),
                     reasoning_effort: resolved_request.effective_reasoning_effort,
                 },
-                collaboration_mode: None,
                 started_at: now,
                 completed_at: None,
                 error: None,
@@ -528,9 +523,10 @@ impl ServerRuntime {
             .allocate_item_sequence(&replacement_runtime_turn.native.session_id)
             .await;
         let replacement_native = crate::runtime::items::native_user_message_item(
-            display_input.clone(),
+            &edited_input,
             &resolved_input.image_paths,
             devo_protocol::native::item::UserMessageEntry::TurnStart,
+            /*client_user_message_id*/ None,
         );
         let replacement_envelope = {
             let history = match self
@@ -678,11 +674,9 @@ impl ServerRuntime {
         let runtime = Arc::clone(self);
         let replacement_turn_for_task = replacement_runtime_turn.clone();
         let turn_config_for_task = turn_config.clone();
-        let display_input_for_task = display_input.clone();
         let input_for_task = resolved_input.prompt_text.clone();
         let input_messages_for_task = resolved_input.prompt_messages.clone();
         let input_images_for_task = resolved_input.images.clone();
-        let input_image_paths_for_task = resolved_input.image_paths.clone();
         let session_id = params.session_id;
         let execute_session_id = session_id;
         let broadcast_session_id = session_id;
@@ -713,17 +707,13 @@ impl ServerRuntime {
                         session_id: execute_session_id,
                         turn: replacement_turn_for_task,
                         turn_config: turn_config_for_task,
-                        display_input: display_input_for_task,
-                        client_user_message_id: None,
+                        input_item_id: None,
                         input: input_for_task,
                         input_messages: input_messages_for_task,
                         input_images: input_images_for_task,
-                        input_image_paths: input_image_paths_for_task,
-                        collaboration_mode,
                         input_mode: TurnInputMode::HiddenGoalContinuation {
                             goal: replacement_goal,
                         },
-                        user_message_already_emitted: false,
                     })
                     .await;
             },

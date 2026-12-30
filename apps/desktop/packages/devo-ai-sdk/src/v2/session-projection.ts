@@ -59,7 +59,7 @@ export function projectNativeSession(
 				? info.fork_at_turn_id
 				: existing?.atTurnId
 	const titleState = parseTitleState(info.titleState ?? info.title_state)
-	// Persisted per-session turn settings (model / reasoning effort / mode).
+	// Persisted per-session turn settings (model / reasoning effort / permissions).
 	// The server restores these on resume; without them the Desktop composer
 	// cannot re-seed per-session selections after a restart and every
 	// session falls back to the project default.
@@ -77,7 +77,6 @@ export function projectNativeSession(
 		: existing?.model
 	const sessionSettings = wireSettings
 		? {
-				mode: stringOrUndefined(wireSettings.mode) ?? existing?.settings?.mode,
 				reasoningEffort:
 					stringOrUndefined(wireSettings.reasoningEffort ?? wireSettings.reasoning_effort) ??
 					existing?.settings?.reasoningEffort,

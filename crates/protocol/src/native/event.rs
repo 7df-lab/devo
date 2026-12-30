@@ -18,7 +18,6 @@ use super::goal::Goal;
 use super::goal::GoalStatus;
 use super::ids::EventId;
 use super::ids::ItemId;
-use super::ids::QueueItemId;
 use super::ids::RestorePlanId;
 use super::ids::SessionId;
 use super::ids::SubscriptionId;
@@ -226,23 +225,21 @@ pub enum ServerNotification {
     ItemCommandExecutionOutputDelta(ItemDelta),
     #[serde(rename = "item/toolCall/inputDelta")]
     ItemToolCallInputDelta(ItemDelta),
-    #[serde(rename = "item/plan/delta")]
-    ItemPlanDelta(ItemDelta),
     /// All terminal states (Completed/Failed/Interrupted/Lost) go through
     /// this one notification with the terminal full snapshot; no separate
     /// `item/failed` exists.
     #[serde(rename = "item/completed")]
     ItemCompleted { item: Box<ItemEnvelope> },
-    /// `drained` carries `queueItemId + startedTurnId` and is generated in
-    /// the same session-actor operation as the matching `turn/started`, so
-    /// External/A2A handles bind atomically.
+    /// A dequeued message has left inbox ownership. Its queueItemId is the
+    /// same ItemId used in history. This event does not imply prompt inclusion,
+    /// model execution or completion. Commands use durable dispatch evidence.
     #[serde(rename = "queue/updated")]
     QueueUpdated {
         #[serde(default)]
         revision: u64,
         session_id: SessionId,
         change: QueueChange,
-        queue_item_id: QueueItemId,
+        queue_item_id: ItemId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_turn_id: Option<TurnId>,
         queue: Vec<QueueEntry>,
@@ -253,7 +250,7 @@ pub enum ServerNotification {
     #[serde(rename = "queue/sessionCommandStarted")]
     QueueSessionCommandStarted {
         session_id: SessionId,
-        queue_item_id: QueueItemId,
+        queue_item_id: ItemId,
         text: String,
     },
 

@@ -93,6 +93,7 @@ fn encode_prompt_checkpoint(
     let ExecutionRecord::PromptCheckpoint {
         mut items,
         counters,
+        incorporated_input_ids,
         turn_input_indices,
     } = record
     else {
@@ -108,6 +109,7 @@ fn encode_prompt_checkpoint(
         return ExecutionRecord::PromptCheckpoint {
             items,
             counters,
+            incorporated_input_ids,
             turn_input_indices,
         };
     }
@@ -116,6 +118,7 @@ fn encode_prompt_checkpoint(
         from,
         items,
         counters,
+        incorporated_input_ids,
         turn_input_indices,
     }
 }
@@ -137,6 +140,7 @@ mod tests {
         let mut replay = ExecutionReplay::default();
         replay
             .apply(&ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items,
                 counters: None,
@@ -153,6 +157,7 @@ mod tests {
         let encoded = encode_prompt_checkpoint(
             &previous,
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: vec![call_item("a"), call_item("b"), call_item("c")],
                 counters: None,
@@ -161,6 +166,7 @@ mod tests {
         assert_eq!(
             encoded,
             ExecutionRecord::LegCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 from: 2,
                 items: vec![call_item("c")],
@@ -178,6 +184,7 @@ mod tests {
         let encoded = encode_prompt_checkpoint(
             &previous,
             ExecutionRecord::PromptCheckpoint {
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: Vec::new(),
                 items: vec![call_item("a"), call_item("b"), call_item("c")],
                 counters: None,
@@ -194,6 +201,7 @@ mod tests {
     fn rewriting_checkpoint_keeps_full_encoding() {
         let previous = checkpoint_replay(vec![call_item("a"), call_item("b")]);
         let rewritten = ExecutionRecord::PromptCheckpoint {
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: Vec::new(),
             items: vec![call_item("b"), call_item("a")],
             counters: None,

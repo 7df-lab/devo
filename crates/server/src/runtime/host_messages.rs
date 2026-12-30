@@ -10,13 +10,14 @@ use devo_protocol::native::host_message::{
 
 #[derive(Debug)]
 pub(super) struct HostDeliveryReceipt {
-    pub(super) queue_item_id: devo_protocol::QueueItemId,
+    /// No message exists if foreground consumption won before admission.
+    pub(super) queue_item_id: Option<devo_protocol::ItemId>,
     pub(super) admitted: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct HostMessage {
-    origin: HostMessageOrigin,
+    pub(super) origin: HostMessageOrigin,
     text: String,
 }
 
@@ -80,19 +81,6 @@ impl HostMessage {
             },
             text,
         }
-    }
-
-    pub(super) fn inbox_identity(&self, owner: SessionId) -> (devo_protocol::QueueItemId, String) {
-        let origin = &self.origin;
-        (
-            devo_protocol::QueueItemId::from_string(format!(
-                "qitem_host:{}",
-                serde_json::to_string(&(owner, &origin.sender, &origin.event_id))
-                    .expect("host inbox identity serializes")
-            )),
-            serde_json::to_string(&("host", &origin.sender, &origin.event_id))
-                .expect("host admission identity serializes"),
-        )
     }
 
     pub(super) fn schedule(
@@ -168,11 +156,13 @@ impl ServerRuntime {
         let receipt = self
             .admit_host_message(session_id, message, queued_metadata)
             .await?;
-        if receipt.admitted {
+        if receipt.admitted
+            && let Some(item_id) = receipt.queue_item_id
+        {
             self.broadcast_queue_updated(
                 session_id,
                 devo_protocol::native::queue::QueueChange::Added,
-                receipt.queue_item_id,
+                item_id,
                 None,
             )
             .await;
@@ -191,7 +181,6 @@ impl ServerRuntime {
         message: HostMessage,
         queued_metadata: Option<serde_json::Value>,
     ) -> Result<HostDeliveryReceipt, ToolCallError> {
-        let (queue_item_id, _) = message.inbox_identity(session_id);
         let HostMessage { mut origin, text } = message;
         if origin.source == HostMessageSource::Agent
             && let Some(sender) = self
@@ -283,14 +272,13 @@ impl ServerRuntime {
             queued_metadata,
             Utc::now(),
         );
-        item.id = queue_item_id;
         item.set_delivery(origin.delivery);
         let admitted = self
             .persist_inbox_item(
-                session_id,
-                reservation.ephemeral,
-                &reservation.pending_turn_queue,
+                &reservation,
                 &item,
+                crate::db::AdmissionEffect::Preserve,
+                super::inbox::InboxDestination::Waiting,
             )
             .map_err(|error| ToolCallError::InternalError(error.to_string()))?;
         if admitted
@@ -303,8 +291,23 @@ impl ServerRuntime {
                 format!("agent:{session_id}:queued:{}", item.id),
             );
         }
+        let queue_item_id = if admitted {
+            Some(item.id)
+        } else if reservation.ephemeral {
+            self.ephemeral_inbox_receipts
+                .lock()
+                .expect("inbox receipts poisoned")
+                .get(&(session_id, item.admission_key()))
+                .copied()
+        } else {
+            self.deps
+                .db
+                .inbox_receipt(&session_id, &item.admission_key())
+                .map_err(|error| ToolCallError::InternalError(error.to_string()))?
+                .map(|(id, _)| id)
+        };
         Ok(HostDeliveryReceipt {
-            queue_item_id: item.id,
+            queue_item_id,
             admitted,
         })
     }

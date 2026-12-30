@@ -113,7 +113,7 @@ describe("ComposerStatusStack", () => {
 			queueHook: chatViewSource.includes("useComposerQueue"),
 			queueItemsProp: chatViewSource.includes("queueItems={queueItems}"),
 			steerHandler: chatViewSource.includes("onSteerQueueItem={steerQueueItem}"),
-			editHandler: chatViewSource.includes("onEditQueueItem={handleEditQueueItem}"),
+			editHandler: chatViewSource.includes("onEditQueueItem={editQueueItem}"),
 			removeHandler: chatViewSource.includes("onRemoveQueueItem={removeQueueItem}"),
 			reorderHandler: chatViewSource.includes("onReorderQueueItem={reorderQueueItem}"),
 			queuePlaceholder: chatViewSource.includes("Add to queue"),
@@ -127,12 +127,12 @@ describe("ComposerStatusStack", () => {
 			steerHandler: true,
 			editHandler: true,
 			removeHandler: true,
-			reorderHandler: true,
+			reorderHandler: false,
 			queuePlaceholder: true,
 			clientQueuePush: true,
 			clientTurnSteer: true,
 			queueUpdatedEvent: true,
-			editRemovesFromQueue: true,
+			editRemovesFromQueue: false,
 		})
 	})
 })

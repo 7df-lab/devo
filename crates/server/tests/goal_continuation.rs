@@ -28,7 +28,6 @@ use support::pause_goal_and_interrupt_session;
 use support::read_goal;
 use support::request_contains_text;
 use support::request_last_message_contains_text;
-use support::set_session_mode;
 use support::start_session;
 use support::wait_for_captured_request_count;
 use support::wait_for_notification;
@@ -229,34 +228,10 @@ async fn persisted_paused_goal_replays_without_continuation() -> Result<()> {
 #[tokio::test]
 async fn persisted_active_goal_pauses_on_restart_without_continuation() -> Result<()> {
     let data_root = TempDir::new()?;
-    let provider = Arc::new(CapturingProvider::default());
+    let provider = Arc::new(PendingProvider::default());
     let runtime = build_runtime(data_root.path(), provider.clone())?;
     let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
     let session_id = start_session(&runtime, connection_id, data_root.path()).await?;
-    set_session_mode(&runtime, connection_id, session_id, "plan").await?;
-
-    runtime
-        .handle_incoming(
-            connection_id,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 13,
-                "method": "turn/start",
-                "params": {
-                    "sessionId": session_id,
-                    "input": [{ "type": "text", "text": "plan before setting goal" }],
-                    "idempotencyKey": format!("native-test-turn-{}", uuid::Uuid::new_v4()),
-                    "model": null,
-                    "sandbox": null,
-                    "approval_policy": null,
-                    "cwd": null,
-                    "collaboration_mode": "plan"
-                }
-            }),
-        )
-        .await
-        .context("plan turn/start response")?;
-    collect_until_turn_completed(&mut notifications_rx).await?;
 
     create_goal(
         &runtime,
@@ -268,7 +243,8 @@ async fn persisted_active_goal_pauses_on_restart_without_continuation() -> Resul
         "goal-persist-active",
     )
     .await?;
-    assert_eq!(provider.requests.lock().expect("lock requests").len(), 1);
+    wait_for_notification(&mut notifications_rx, "turn/started").await?;
+    wait_for_request_count(&provider.requests, /*expected*/ 1).await?;
 
     let replay_provider = Arc::new(PendingProvider::default());
     let replayed_runtime = build_runtime(data_root.path(), replay_provider.clone())?;

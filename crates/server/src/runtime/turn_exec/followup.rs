@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use chrono::Utc;
 use devo_protocol::native::ids::SessionId;
 
@@ -17,7 +18,7 @@ pub(in crate::runtime) enum QueueDrainPolicy {
     /// double-admit a turn.
     OnlyWhenIdle,
     /// Only the successful SubagentStart hook may launch the initial assignment.
-    InitialAssignment(devo_protocol::QueueItemId),
+    InitialAssignment(devo_protocol::ItemId),
 }
 
 impl ServerRuntime {
@@ -56,14 +57,6 @@ impl ServerRuntime {
             .await;
     }
 
-    /// After hydrate/resume, start the next queued turn when the session is idle.
-    pub(in crate::runtime) async fn resume_pending_queue_if_idle(
-        self: &Arc<Self>,
-        session_id: SessionId,
-    ) {
-        self.drain_queue_if_idle(session_id).await;
-    }
-
     pub(in crate::runtime) async fn spawn_next_turn_from_queue_with_policy(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -79,6 +72,9 @@ impl ServerRuntime {
         if self.queue_drain_blocked(session_id).await {
             return false;
         }
+        let Ok(permit) = Arc::clone(&session_handle.inbox_delivery).try_acquire_owned() else {
+            return false;
+        };
         let (queued, turn, turn_config) = loop {
             if self.inbox_dispatch_suspended(session_id).await {
                 return false;
@@ -99,9 +95,20 @@ impl ServerRuntime {
             let Some(queued) = self.pop_next_queued_turn_input(session_id, policy).await else {
                 return false;
             };
-            if let Some((turn, config)) = self.prepare_queued_turn_start(session_id, &queued).await
-            {
-                break (queued, turn, config);
+            match self.prepare_queued_turn_start(session_id, &queued).await {
+                Ok(Some((turn, config))) => break (queued, turn, config),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(%session_id,%error,"failed to settle rejected input");
+                    if let Some(reservation) = session_handle.turn_reservation_snapshot().await {
+                        reservation
+                            .pending_turn_queue
+                            .lock()
+                            .expect("queue poisoned")
+                            .push_front(queued.original);
+                    }
+                    return false;
+                }
             }
             // A known invalid binding is rejected before any execution; continue.
             if matches!(policy, QueueDrainPolicy::InitialAssignment(_)) {
@@ -117,191 +124,84 @@ impl ServerRuntime {
             .await
         {
             tracing::error!(%session_id, %error, "failed to persist queued turn start");
-            self.restore_claimed_inbox_head_locked(session_id, queued.original, turn.turn_id())
+            if let Some(reservation) = session_handle.turn_reservation_snapshot().await {
+                reservation
+                    .pending_turn_queue
+                    .lock()
+                    .expect("queue poisoned")
+                    .push_front(queued.original);
+            }
+            session_handle
+                .clear_active_turn_if_matches(turn.turn_id())
                 .await;
             return false;
         }
-        if let Some((parent_session_id, _)) = self.child_parent_and_path(session_id).await {
-            self.complete_background_work(
-                parent_session_id,
-                format!("agent:{session_id}:queued:{}", queued.queued_item_id),
-                String::new(),
-            );
-        }
+        let Some(reservation) = session_handle.turn_reservation_snapshot().await else {
+            return false;
+        };
+        let epoch = session_handle
+            .human_admissions
+            .load(std::sync::atomic::Ordering::Relaxed);
         drop(state_change_guard);
-        // Roster subscribers observe session lifecycle, not per-session turns.
-        // Host messages (including child startup) also enter through this path.
-        self.broadcast_notification(
-            devo_protocol::native::event::ServerNotification::session_status_changed(
-                session_id,
-                SessionStatus::Active,
-                Some(turn.native.id),
-            ),
-        )
-        .await;
-        self.broadcast_notification(
-            devo_protocol::native::event::ServerNotification::TurnStarted {
-                turn: Box::new(turn.native.clone()),
-            },
-        )
-        .await;
-        // `drained` carries queueItemId + startedTurnId, emitted in the same
-        // session-actor operation as the matching turn/started so handles
-        // bind atomically (01 §4.3).
-        self.broadcast_queue_updated(
-            session_id,
-            devo_protocol::native::queue::QueueChange::Drained,
-            queued.queued_item_id,
-            Some(turn.native.id),
-        )
-        .await;
-        let runtime = Arc::clone(self);
-        drop(
-            self.spawn_registered_active_turn_task(session_id, async move {
-                runtime
-                    .execute_turn(ExecuteTurnRequest {
-                        session_id,
-                        turn,
-                        turn_config,
-                        display_input: queued.display_input,
-                        client_user_message_id: queued.client_user_message_id,
-                        input: queued.input_text,
-                        input_messages: queued.input_messages,
-                        input_images: queued.input_images,
-                        input_image_paths: queued.input_image_paths,
-                        collaboration_mode: queued.collaboration_mode,
-                        input_mode: queued.host_origin.map_or(
-                            TurnInputMode::VisibleUserMessage,
-                            TurnInputMode::HostMessage,
-                        ),
-                        user_message_already_emitted: false,
-                    })
-                    .await;
-            })
-            .await,
-        );
-        true
-    }
-
-    /// After a turn completes, chain directly into the next queued input when present.
-    pub(crate) async fn chain_queued_followup_turn(
-        self: &Arc<Self>,
-        session_id: SessionId,
-    ) -> bool {
-        let Some(session_handle) = self.session(session_id).await else {
-            return false;
-        };
-        let state_change_guard = session_handle.lock_state_change().await;
-        // Post-turn scheduling is spawned after cleanup, not atomically with
-        // it. Another turn can already own admission by the time we get here.
-        if self.queue_drain_blocked(session_id).await {
-            return false;
-        }
-        let queue_len_before = session_handle
-            .pending_queue_snapshot()
-            .await
-            .map(|snapshot| snapshot.pending_count)
-            .unwrap_or_default();
-        let (queued, turn, turn_config) = loop {
-            if self.inbox_dispatch_suspended(session_id).await {
-                return false;
-            }
-            if self
-                .dispatch_inbox_session_command_head(session_id, &session_handle)
-                .await
-            {
-                return true;
-            }
-            match self.consume_goal_inbox_head(session_id).await {
-                Ok(Some(true)) => return true,
-                Ok(Some(false)) => continue,
-                Ok(None) => {}
-                Err(()) => return false,
-            }
-            let Some(queued) = self
-                .pop_next_queued_turn_input(session_id, QueueDrainPolicy::Always)
-                .await
-            else {
-                if queue_len_before > 0 {
-                    tracing::debug!(%session_id, queue_len_before, "post-turn queue drain finished without an admissible input");
-                }
-                return false;
-            };
-            tracing::info!(%session_id, queued_input_id = %queued.queued_item_id, queue_len_before,
-                "post-turn chain draining queued follow-up");
-            if let Some((turn, config)) = self.prepare_queued_turn_start(session_id, &queued).await
-            {
-                break (queued, turn, config);
-            }
-        };
-        if let Some((parent_session_id, parent_turn_id)) = queued.subagent_usage_owner {
-            self.register_subagent_usage_owner(parent_session_id, session_id, parent_turn_id)
-                .await;
-        }
-        if let Err(error) = self
-            .activate_queued_turn(session_id, &turn, &turn_config, &queued.display_input)
-            .await
+        if !reservation.ephemeral
+            && let Err(error) = self.persist_turn_line_deduped(session_id, &turn).await
         {
-            tracing::error!(%session_id, %error, "failed to persist queued turn start");
-            self.restore_claimed_inbox_head_locked(session_id, queued.original, turn.turn_id())
-                .await;
+            let gate = session_handle.lock_state_change().await;
+            tracing::error!(%session_id,%error,"queued turn header failed");
+            let id = queued.original.id;
+            reservation
+                .pending_turn_queue
+                .lock()
+                .expect("queue poisoned")
+                .push_front(queued.original);
+            self.release_failed_header(&session_handle, &turn).await;
+            drop(permit);
+            drop(gate);
+            self.broadcast_queue_updated(
+                session_id,
+                devo_protocol::native::queue::QueueChange::Updated,
+                id,
+                None,
+            )
+            .await;
+            if epoch
+                != session_handle
+                    .human_admissions
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.spawn_inbox_drain(session_id);
+            }
             return false;
         }
-        if let Some((parent_session_id, _)) = self.child_parent_and_path(session_id).await {
-            self.complete_background_work(
-                parent_session_id,
-                format!("agent:{session_id}:queued:{}", queued.queued_item_id),
-                String::new(),
-            );
+        let input_item_id = Some(queued.original.id);
+        let transfer = super::super::inbox_delivery::InboxTransfer {
+            reservation,
+            permit,
+            turn_id: turn.turn_id(),
+            item: queued.original,
+            message: queued.user_message,
+        };
+        if let Err(error) = self.materialize_inbox_input(transfer).await {
+            self.fail_inbox_start(session_id, &turn, error, epoch).await;
+            return false;
         }
-        drop(state_change_guard);
-        // Roster subscribers observe session lifecycle, not per-session turns.
-        // Host messages (including child startup) also enter through this path.
-        self.broadcast_notification(
-            devo_protocol::native::event::ServerNotification::session_status_changed(
+        self.launch_materialized_turn(
+            &session_handle,
+            ExecuteTurnRequest {
                 session_id,
-                SessionStatus::Active,
-                Some(turn.native.id),
-            ),
-        )
-        .await;
-        self.broadcast_notification(
-            devo_protocol::native::event::ServerNotification::TurnStarted {
-                turn: Box::new(turn.native.clone()),
+                turn,
+                turn_config,
+                input: queued.input_text,
+                input_messages: queued.input_messages,
+                input_images: queued.input_images,
+                input_item_id,
+                input_mode: queued.host_origin.map_or(
+                    TurnInputMode::VisibleUserMessage,
+                    TurnInputMode::HostMessage,
+                ),
             },
         )
         .await;
-        self.broadcast_queue_updated(
-            session_id,
-            devo_protocol::native::queue::QueueChange::Drained,
-            queued.queued_item_id,
-            Some(turn.native.id),
-        )
-        .await;
-        let runtime = Arc::clone(self);
-        let task = self
-            .spawn_registered_active_turn_task(session_id, async move {
-                Box::pin(runtime.execute_turn(ExecuteTurnRequest {
-                    session_id,
-                    turn,
-                    turn_config,
-                    display_input: queued.display_input,
-                    client_user_message_id: queued.client_user_message_id,
-                    input: queued.input_text,
-                    input_messages: queued.input_messages,
-                    input_images: queued.input_images,
-                    input_image_paths: queued.input_image_paths,
-                    collaboration_mode: queued.collaboration_mode,
-                    input_mode: queued.host_origin.map_or(
-                        TurnInputMode::VisibleUserMessage,
-                        TurnInputMode::HostMessage,
-                    ),
-                    user_message_already_emitted: false,
-                }))
-                .await;
-            })
-            .await;
-        let _ = task.await;
         true
     }
 
@@ -344,7 +244,7 @@ impl ServerRuntime {
         {
             return None;
         }
-        let claimed_turn_id = TurnId::new();
+        let turn_id = TurnId::new();
         let original = {
             let queue = reservation
                 .pending_turn_queue
@@ -362,45 +262,28 @@ impl ServerRuntime {
             {
                 return None;
             }
-            if !reservation.ephemeral {
-                match self
-                    .deps
-                    .db
-                    .claim_queue_turn(&session_id, &item, &claimed_turn_id)
-                {
-                    Ok(true) => {}
-                    Ok(false) => return None,
-                    Err(error) => {
-                        tracing::error!(%session_id, %error, "inbox claim failed");
-                        return None;
-                    }
-                }
-            }
-            if reservation.ephemeral {
-                self.ephemeral_inbox_claimed
-                    .lock()
-                    .expect("ephemeral inbox claims poisoned")
-                    .insert((session_id, item.id));
-            }
             item
         };
         let popped = session_handle
             .pop_queued_turn_input(require_idle_session)
             .await
             .flatten()?;
+        debug_assert_eq!(popped.queued_input_id, original.id);
         Some(QueuedTurnInput {
-            claimed_turn_id,
+            turn_id,
             original,
-            // boundary: pending queue item id is already QueueItemId
-            queued_item_id: popped.queued_input_id,
+
+            user_message: devo_protocol::native::item::Item::UserMessage {
+                origin: popped.host_origin.clone(),
+                client_user_message_id: popped.client_user_message_id,
+                content: popped.content,
+                entry: devo_protocol::native::item::UserMessageEntry::Queue,
+            },
             host_origin: popped.host_origin,
-            client_user_message_id: popped.client_user_message_id,
             display_input: popped.display_input,
             input_text: popped.input_text,
             input_messages: popped.input_messages,
             input_images: popped.input_images,
-            input_image_paths: popped.input_image_paths,
-            collaboration_mode: popped.collaboration_mode,
             model_selection: popped.model_selection,
             subagent_usage_owner: popped.subagent_usage_owner,
         })
@@ -410,9 +293,12 @@ impl ServerRuntime {
         self: &Arc<Self>,
         session_id: SessionId,
         queued: &QueuedTurnInput,
-    ) -> Option<(crate::turn::RuntimeTurn, devo_core::TurnConfig)> {
-        let session_handle = self.sessions.lock().await.get(&session_id).cloned()?;
-        let reservation = session_handle.turn_reservation_snapshot().await?;
+    ) -> anyhow::Result<Option<(crate::turn::RuntimeTurn, devo_core::TurnConfig)>> {
+        let session_handle = self.session(session_id).await.context("missing session")?;
+        let reservation = session_handle
+            .turn_reservation_snapshot()
+            .await
+            .context("session unavailable")?;
         let model_override = queued
             .model_selection
             .as_deref()
@@ -424,9 +310,19 @@ impl ServerRuntime {
         ) {
             Ok(config) => config,
             Err(error) => {
+                if !reservation.ephemeral {
+                    anyhow::ensure!(
+                        self.deps.db.remove_pending_by_id(
+                            &session_id,
+                            crate::db::QueueType::Turn,
+                            &queued.original.id
+                        )?,
+                        "missing rejected waiter"
+                    );
+                }
                 let message = format!("Queued child turn could not start: {error}");
                 if let Some(parent) = reservation.summary.parent_session_id() {
-                    let event_id = format!("agent:{session_id}:queued:{}", queued.queued_item_id);
+                    let event_id = format!("agent:{session_id}:queued:{}", queued.original.id);
                     self.publish_background_completion(
                         parent,
                         event_id.clone(),
@@ -447,30 +343,14 @@ impl ServerRuntime {
                     )
                     .await;
                 }
-                if !reservation.ephemeral
-                    && let Err(error) = self.deps.db.remove_pending_by_id(
-                        &session_id,
-                        crate::db::QueueType::Steer,
-                        &queued.queued_item_id,
-                    )
-                {
-                    tracing::error!(%session_id, %error, "failed to settle rejected input");
-                    self.restore_claimed_inbox_head_locked(
-                        session_id,
-                        queued.original.clone(),
-                        queued.claimed_turn_id,
-                    )
-                    .await;
-                    return None;
-                }
                 self.broadcast_queue_updated(
                     session_id,
                     devo_protocol::native::queue::QueueChange::Removed,
-                    queued.queued_item_id,
+                    queued.original.id,
                     None,
                 )
                 .await;
-                return None;
+                return Ok(None);
             }
         };
         let resolved_request = turn_config
@@ -482,7 +362,7 @@ impl ServerRuntime {
             .as_ref()
             .map_or(1, |turn| turn.native.sequence + 1);
         let now = Utc::now();
-        let native_turn_id = queued.claimed_turn_id;
+        let native_turn_id = queued.turn_id;
         let native_session_id = reservation.summary.native.id;
         let native = devo_protocol::native::turn::Turn {
             id: native_turn_id,
@@ -503,7 +383,6 @@ impl ServerRuntime {
                     .and_then(|selection| selection.parse().ok())
                     .or(resolved_request.effective_reasoning_effort),
             },
-            collaboration_mode: Some(queued.collaboration_mode),
             started_at: now,
             completed_at: None,
             usage: None,
@@ -517,7 +396,7 @@ impl ServerRuntime {
                 failure_reason: None,
             },
         );
-        Some((turn, turn_config))
+        Ok(Some((turn, turn_config)))
     }
 
     async fn activate_queued_turn(
@@ -531,13 +410,6 @@ impl ServerRuntime {
             session_handle
                 .activate_runtime_queued_turn(turn.clone(), turn_config.clone())
                 .await;
-            if session_handle
-                .turn_persistence_snapshot()
-                .await
-                .is_some_and(|snapshot| snapshot.rollout_path.is_some())
-            {
-                self.persist_turn_line_deduped(session_id, turn).await?;
-            }
             if let Some(spawn) = session_handle.spawn_snapshot().await {
                 self.register_turn_spawn_snapshot(session_id, turn.turn_id(), Arc::new(spawn))
                     .await;

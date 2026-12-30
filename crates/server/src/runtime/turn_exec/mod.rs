@@ -1,4 +1,3 @@
-mod approval_resume;
 mod context_compaction;
 mod event_stream;
 mod failure;
@@ -25,7 +24,7 @@ pub(crate) use event_stream::{
 pub(crate) use finalize::FinalizeTurnParams;
 pub(super) use followup::QueueDrainPolicy;
 pub(crate) use query::TurnModelQueryParams;
-pub(super) use recovery::RecoveryAdmission;
+pub(super) use recovery::{EphemeralRecoveries, RecoveryAdmission};
 pub(crate) use types::ExecuteTurnRequest;
 
 use std::sync::Arc;
@@ -95,10 +94,6 @@ pub(crate) fn spawn_post_turn_scheduling(
             .summary()
             .await
             .is_none_or(|s| s.agent_path.is_none());
-        let plan_mode = handle
-            .collaboration_mode()
-            .await
-            .is_some_and(|m| m == devo_protocol::CollaborationMode::Plan);
         let session_dir = handle
             .summary()
             .await
@@ -120,7 +115,7 @@ pub(crate) fn spawn_post_turn_scheduling(
         // (2) Apply pending refine (never mid-ipython) then maybe schedule auto.
         if let Some(dir) = session_dir.as_deref() {
             runtime
-                .apply_pending_refine_at_boundary(session_id, &native_session_id, dir, plan_mode)
+                .apply_pending_refine_at_boundary(session_id, &native_session_id, dir)
                 .await;
             let auto_settings = match runtime.native_session_snapshot(session_id).await {
                 Ok(Some(session)) => super::refine::auto_refine_settings_from_session(
@@ -138,7 +133,7 @@ pub(crate) fn spawn_post_turn_scheduling(
                 &auto_settings,
                 is_root,
                 is_goal_continuation,
-                turn_succeeded && !plan_mode,
+                turn_succeeded,
                 Some(dir),
             );
         }
@@ -152,9 +147,6 @@ pub(crate) fn spawn_post_turn_scheduling(
                 .map(|snapshot| snapshot.pending_count)
                 .unwrap_or_default();
             tracing::debug!(session_id = %session_id, pending, "post-turn queue check");
-        }
-        if runtime.chain_queued_followup_turn(session_id).await {
-            return;
         }
         if runtime.spawn_next_turn_from_queue(session_id).await {
             return;
@@ -212,43 +204,8 @@ impl ServerRuntime {
         self: &Arc<Self>,
         state: &mut SessionActorState,
         turn: &crate::turn::RuntimeTurn,
-        display_input: &str,
-        input_image_paths: &[std::path::PathBuf],
-        input_mode: Option<&TurnInputMode>,
-        client_user_message_id: Option<&str>,
     ) {
         state.turn_approval_cache = crate::execution::ApprovalGrantCache::default();
-        // Emit the visible user bubble before workspace baseline capture so the
-        // TUI is not blocked on git I/O (L2-DES-APP-010 first-party latency).
-        if let Some(input_mode) = input_mode.filter(|mode| mode.emits_user_message()) {
-            let mut user_message = if let Some(client_user_message_id) = client_user_message_id {
-                crate::runtime::items::native_user_message_item_with_client_message_id(
-                    display_input.to_string(),
-                    input_image_paths,
-                    devo_protocol::native::item::UserMessageEntry::Queue,
-                    client_user_message_id.to_string(),
-                )
-            } else {
-                crate::runtime::items::native_user_message_item(
-                    display_input.to_string(),
-                    input_image_paths,
-                    devo_protocol::native::item::UserMessageEntry::Queue,
-                )
-            };
-            if let devo_protocol::native::item::Item::UserMessage {
-                origin: item_origin,
-                ..
-            } = &mut user_message
-            {
-                *item_origin = input_mode.host_origin().cloned();
-            }
-            self.emit_turn_native_item(
-                state.summary.native.id,
-                *turn.native_turn_id(),
-                user_message,
-            )
-            .await;
-        }
         self.capture_turn_workspace_baseline(
             state.session_id(),
             turn.turn_id(),

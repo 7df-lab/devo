@@ -24,64 +24,14 @@ use tempfile::TempDir;
 #[path = "support/goal_continuation.rs"]
 mod support;
 
-use support::CapturingProvider;
 use support::build_runtime;
-use support::collect_until_turn_completed;
 use support::create_goal;
 use support::initialize_connection;
 use support::pause_goal_and_interrupt_session;
-use support::set_session_mode;
 use support::start_session;
 use support::title_response;
 use support::wait_for_approval_request;
 use support::wait_for_notification;
-
-#[tokio::test]
-async fn goal_set_does_not_start_continuation_in_plan_mode() -> Result<()> {
-    let data_root = TempDir::new()?;
-    let provider = Arc::new(CapturingProvider::default());
-    let runtime = build_runtime(data_root.path(), provider.clone())?;
-    let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
-    let session_id = start_session(&runtime, connection_id, data_root.path()).await?;
-    set_session_mode(&runtime, connection_id, session_id, "plan").await?;
-
-    let _ = runtime
-        .handle_incoming(
-            connection_id,
-            serde_json::json!({
-                "id": 40,
-                "method": "turn/start",
-                "params": {
-                    "sessionId": session_id,
-                    "input": [{ "type": "text", "text": "plan first" }],
-                    "idempotencyKey": format!("native-test-turn-{}", uuid::Uuid::new_v4()),
-                    "model": null,
-                    "sandbox": null,
-                    "approval_policy": null,
-                    "cwd": null,
-                    "collaboration_mode": "plan"
-                }
-            }),
-        )
-        .await
-        .context("plan turn/start response")?;
-    collect_until_turn_completed(&mut notifications_rx).await?;
-    assert_eq!(provider.requests.lock().expect("lock requests").len(), 1);
-
-    create_goal(
-        &runtime,
-        connection_id,
-        session_id,
-        "do not continue in plan mode",
-        None,
-        GoalIfExists::Reject,
-        "goal-plan-mode",
-    )
-    .await?;
-    tokio::time::sleep(Duration::from_millis(/*millis*/ 50)).await;
-    assert_eq!(provider.requests.lock().expect("lock requests").len(), 1);
-    Ok(())
-}
 
 /// The Python cell is harmless if it is ever executed, but the adversarial
 /// permission fields must park it at an interactive approval.
@@ -240,9 +190,6 @@ async fn goal_set_does_not_start_continuation_while_user_input_is_pending() -> R
     let runtime = build_runtime(data_root.path(), provider.clone())?;
     let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
     let session_id = start_session(&runtime, connection_id, data_root.path()).await?;
-    // This checks goal scheduling while user input is pending, independent of
-    // Plan's fail-closed read-only kernel fence. The temp workspace sits under
-    // /tmp, which is intentionally a writable scratch ancestor in Plan mode.
 
     let start_response = runtime
         .handle_incoming(
@@ -254,11 +201,6 @@ async fn goal_set_does_not_start_continuation_while_user_input_is_pending() -> R
                     "sessionId": session_id,
                     "input": [{ "type": "text", "text": "ask the user" }],
                     "idempotencyKey": format!("native-test-turn-{}", uuid::Uuid::new_v4()),
-                    "model": null,
-                    "sandbox": null,
-                    "approval_policy": null,
-                    "cwd": null,
-                    "collaboration_mode": "build"
                 }
             }),
         )

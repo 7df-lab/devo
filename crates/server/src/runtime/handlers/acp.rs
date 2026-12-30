@@ -80,7 +80,6 @@ use crate::AcpStopReason;
 use crate::AcpToolCallContent;
 use crate::AcpToolCallStatus;
 use crate::AcpToolKind;
-use crate::CollaborationMode;
 use crate::DEVO_SESSION_META;
 use crate::ServerProtocol;
 use crate::SessionHistoryEntry;

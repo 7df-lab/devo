@@ -1321,10 +1321,13 @@ Type `/` in the editor to browse all available commands.
 | `/effort` | Adjust reasoning effort if the model supports it |
 | `/compact` | Compact the conversation history |
 | `/tree` | Branch from an earlier message |
-| `/resume` | Resume a previous session |
+| `/resume` | Open a previous session for inspection without starting queued work |
+| `/recover` | Try the unfinished turn first, then process eligible messages in order. Takes no arguments or attachments |
 | `/schedules` | View scheduled tasks |
 | `/hotkeys` | List keyboard shortcuts |
 | `/quit` | Quit devo |
+
+Stop interrupts the current turn and pauses the inbox. Waiting messages and recoverable work survive restart. If the turn cannot resume, `/recover` can still run safe queued work. When devo accepts a new ordinary message, it abandons the previous recovery opportunity, appends the message and starts at the front of the queue. Duplicate or failed submissions, edits and background notifications leave a paused inbox paused. Switching sessions or disconnecting leaves a live turn running on the server.
 
 You can tell devo what to keep when it compacts the conversation.
 

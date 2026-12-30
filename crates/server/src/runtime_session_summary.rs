@@ -1,7 +1,6 @@
 use std::ops::{Deref, DerefMut};
 
 use chrono::{DateTime, Utc};
-use devo_protocol::CollaborationMode;
 use devo_protocol::native::session::{Session, SessionParent, SessionStatus};
 
 /// Actor-owned session summary.
@@ -23,15 +22,10 @@ pub(crate) struct RuntimeSessionSummary {
     pub(crate) last_query_usage: Option<devo_protocol::native::usage::TurnUsage>,
     pub(crate) last_query_total_tokens: usize,
     pub(crate) last_context_occupancy: Option<devo_protocol::native::item::ContextOccupancy>,
-    pub(crate) collaboration_mode: CollaborationMode,
 }
 
 impl RuntimeSessionSummary {
-    pub(crate) fn new(
-        native: Session,
-        updated_at: DateTime<Utc>,
-        collaboration_mode: CollaborationMode,
-    ) -> Self {
+    pub(crate) fn new(native: Session, updated_at: DateTime<Utc>) -> Self {
         Self {
             native,
             updated_at,
@@ -43,7 +37,6 @@ impl RuntimeSessionSummary {
             last_query_usage: None,
             last_query_total_tokens: 0,
             last_context_occupancy: None,
-            collaboration_mode,
         }
     }
 

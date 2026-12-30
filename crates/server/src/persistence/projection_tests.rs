@@ -84,6 +84,7 @@ async fn indexed_pages_keep_the_original_order_across_revisions() -> anyhow::Res
             item.id = devo_core::ItemId::new();
         }
         extra.push(RolloutLine::Item {
+            delivery: None,
             v: 2,
             timestamp: chrono::Utc::now(),
             item,
@@ -142,6 +143,7 @@ fn indexed_execution_applies_only_new_deltas_and_invalidates_after_replacement()
     for record in [
         ExecutionRecord::PromptCheckpoint {
             items: vec![call],
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: vec![],
             counters: None,
         },
@@ -152,6 +154,7 @@ fn indexed_execution_applies_only_new_deltas_and_invalidates_after_replacement()
                 content: "answer".into(),
                 is_error: false,
             }],
+            incorporated_input_ids: Vec::new(),
             turn_input_indices: vec![],
             counters: None,
         },
@@ -225,6 +228,7 @@ fn paging_after_an_append_refreshes_the_active_path() -> anyhow::Result<()> {
     store.append_rollout_lines(
         path,
         vec![RolloutLine::Item {
+            delivery: None,
             v: 2,
             timestamp: chrono::Utc::now(),
             item: next,
