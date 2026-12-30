@@ -49,38 +49,3 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
         Ok(Option::<T>::deserialize(deserializer)?.map_or(Self::Null, Self::Value))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use pretty_assertions::assert_eq;
-    use serde::Deserialize;
-    use serde::Serialize;
-
-    use super::*;
-
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct Patch {
-        #[serde(default, skip_serializing_if = "PatchField::is_missing")]
-        title: PatchField<String>,
-    }
-
-    #[test]
-    fn missing_null_and_value_are_distinct() {
-        let missing: Patch = serde_json::from_str("{}").expect("missing");
-        assert_eq!(missing.title, PatchField::Missing);
-
-        let null: Patch = serde_json::from_str("{\"title\":null}").expect("null");
-        assert_eq!(null.title, PatchField::Null);
-
-        let value: Patch = serde_json::from_str("{\"title\":\"hi\"}").expect("value");
-        assert_eq!(value.title, PatchField::Value("hi".to_owned()));
-    }
-
-    #[test]
-    fn missing_is_omitted_when_serializing() {
-        let patch = Patch {
-            title: PatchField::Missing,
-        };
-        assert_eq!(serde_json::to_string(&patch).expect("serialize"), "{}");
-    }
-}

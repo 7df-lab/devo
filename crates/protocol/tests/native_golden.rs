@@ -10,8 +10,10 @@ use devo_protocol::native::item::{
     ApprovalDecision, ApprovalDecisionKind, ApprovalDecisionSource, ApprovalScope,
 };
 use devo_protocol::native::patch::PatchField;
-use devo_protocol::native::rpc_session::SessionMetadataUpdateParams;
+use devo_protocol::native::rpc_session::{SessionMetadataUpdateParams, SessionSettingsPatch};
+use devo_protocol::native::session::WebSearchChoice;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 
 fn read_golden(name: &str) -> serde_json::Value {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -89,10 +91,46 @@ fn known_item_does_not_fall_into_unknown() {
 }
 
 #[test]
-fn patch_field_null_is_explicit_clear() {
-    let golden = read_golden("patch_title_null.json");
-    let params: SessionMetadataUpdateParams = serde_json::from_value(golden).expect("params parse");
-    assert_eq!(params.title, PatchField::Null);
+fn metadata_title_distinguishes_omission_clear_and_replacement() {
+    let clear = read_golden("patch_title_null.json");
+    let mut omitted = clear.clone();
+    omitted.as_object_mut().unwrap().remove("title");
+    let mut replace = clear.clone();
+    replace["title"] = json!("hi");
+
+    for (wire, title) in [
+        (omitted, PatchField::Missing),
+        (clear, PatchField::Null),
+        (replace, PatchField::Value("hi".into())),
+    ] {
+        let params: SessionMetadataUpdateParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(params.title, title);
+        assert_eq!(serde_json::to_value(params).unwrap(), wire);
+    }
+}
+
+#[test]
+fn partial_settings_preserve_explicit_resets_and_leave_other_fields_absent() {
+    let wire = json!({
+        "sessionId": "ses_019b1c2d3e4f7890abcdef1234567893",
+        "expectedVersion": 3,
+        "settings": {
+            "autoRefineEnabled": false,
+            "reasoningEffort": "off",
+            "webSearch": {"kind": "inherit"}
+        }
+    });
+    let params: SessionMetadataUpdateParams = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(
+        params.settings,
+        Some(SessionSettingsPatch {
+            auto_refine_enabled: Some(false),
+            reasoning_effort: Some("off".into()),
+            web_search: Some(WebSearchChoice::Inherit),
+            ..SessionSettingsPatch::default()
+        })
+    );
+    assert_eq!(serde_json::to_value(params).unwrap(), wire);
 }
 
 #[test]

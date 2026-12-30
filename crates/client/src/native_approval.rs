@@ -143,33 +143,72 @@ mod tests {
         let response = resolve_approval_response(&pending_approvals, &response_params)
             .await
             .expect("Native pending approval resolves");
-        assert_eq!(response["id"], serde_json::json!(55));
         let answer: devo_protocol::native::methods::ApprovalRespondParams =
             serde_json::from_value(response["result"].clone()).expect("decode Native answer");
-        assert_eq!(answer.request_id, "call-9");
         assert_eq!(
-            answer.decision.decision,
-            devo_protocol::native::item::ApprovalDecisionKind::Approved
+            (
+                answer.request_id.as_str(),
+                answer.decision.decision,
+                answer.decision.scope
+            ),
+            (
+                "call-9",
+                devo_protocol::native::item::ApprovalDecisionKind::Approved,
+                devo_protocol::native::item::ApprovalScope::Session
+            )
         );
         assert_eq!(
-            answer.decision.scope,
-            devo_protocol::native::item::ApprovalScope::Session
+            response,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "result": {
+                    "requestId": "call-9",
+                    "decision": {
+                        "decision": "approved",
+                        "scope": "session",
+                        "decisionSource": "user",
+                        "decidedAt": answer.decision.decided_at,
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            resolve_approval_response(&pending_approvals, &response_params).await,
+            None
         );
     }
 
     #[tokio::test]
-    async fn completed_approval_discards_reverse_request_correlation() {
-        let pending_approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
-        handle_approval_request(
-            serde_json::json!(56),
-            serde_json::json!({ "approvalId": "call-cancelled" }),
-            Arc::clone(&pending_approvals),
-        )
-        .await
-        .expect("Native approval request is accepted");
+    async fn completing_one_request_preserves_other_pending_correlations() {
+        let pending = PendingApprovals::default();
+        for (id, key) in [
+            (serde_json::json!(56), "call-cancelled"),
+            (serde_json::json!("next"), "call-live"),
+        ] {
+            handle_approval_request(
+                id,
+                serde_json::json!({ "approvalId": key }),
+                Arc::clone(&pending),
+            )
+            .await
+            .unwrap();
+        }
 
-        discard_approval_request(&pending_approvals, "call-cancelled").await;
-
-        assert!(pending_approvals.lock().await.is_empty());
+        discard_approval_request(&pending, "call-cancelled").await;
+        let mut params = ApprovalResponseParams {
+            session_id: devo_protocol::SessionId::new(),
+            turn_id: TurnId::new(),
+            approval_id: "call-cancelled".to_string().into(),
+            decision: ApprovalDecisionValue::Deny,
+            scope: ApprovalScopeValue::Once,
+        };
+        assert_eq!(resolve_approval_response(&pending, &params).await, None);
+        params.approval_id = "call-live".to_string().into();
+        let response = resolve_approval_response(&pending, &params).await.unwrap();
+        assert_eq!(response["id"], "next");
+        assert_eq!(response["result"]["requestId"], "call-live");
+        assert_eq!(response["result"]["decision"]["decision"], "denied");
+        assert!(pending.lock().await.is_empty());
     }
 }

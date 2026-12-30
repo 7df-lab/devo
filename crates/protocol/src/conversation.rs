@@ -302,35 +302,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn role_system_as_str() {
-        assert_eq!(Role::System.as_str(), "system");
-    }
-
-    #[test]
-    fn role_user_as_str() {
-        assert_eq!(Role::User.as_str(), "user");
-    }
-
-    #[test]
-    fn role_assistant_as_str() {
-        assert_eq!(Role::Assistant.as_str(), "assistant");
-    }
-
-    #[test]
-    fn message_system_creates_system_role() {
-        let msg = Message::system("budget notice");
-        assert_eq!(msg.role, Role::System);
-        assert_eq!(msg.content.len(), 1);
-        assert!(
-            matches!(msg.content[0], ContentBlock::Text { ref text } if text == "budget notice")
-        );
-    }
-
-    #[test]
-    fn message_system_to_request_message() {
-        let msg = Message::system("system instruction");
-        let req = msg.to_request_message();
-        assert_eq!(req.role, "system");
+    fn text_messages_preserve_role_and_content_through_request_projection() {
+        for (message, role, label, text) in [
+            (
+                Message::system("budget notice"),
+                Role::System,
+                "system",
+                "budget notice",
+            ),
+            (
+                Message::system("system instruction"),
+                Role::System,
+                "system",
+                "system instruction",
+            ),
+            (Message::user("hello"), Role::User, "user", "hello"),
+            (
+                Message::assistant_text("reply"),
+                Role::Assistant,
+                "assistant",
+                "reply",
+            ),
+        ] {
+            assert_eq!(role.as_str(), label);
+            assert_eq!(
+                message,
+                Message {
+                    role,
+                    content: vec![ContentBlock::Text { text: text.into() }],
+                }
+            );
+            assert_eq!(
+                message.to_request_message(),
+                RequestMessage {
+                    role: label.into(),
+                    content: vec![RequestContent::Text { text: text.into() }],
+                }
+            );
+        }
     }
 
     #[test]
@@ -362,12 +371,5 @@ mod tests {
         );
         assert_eq!(turn_usage.derived_total_tokens(), 15);
         assert_eq!(turn_usage.display_total_tokens(), 20);
-    }
-
-    #[test]
-    fn message_user_to_request_message_role() {
-        let msg = Message::user("hello");
-        let req = msg.to_request_message();
-        assert_eq!(req.role, "user");
     }
 }

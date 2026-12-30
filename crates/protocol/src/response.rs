@@ -268,17 +268,6 @@ mod tests {
     };
 
     #[test]
-    fn usage_default() {
-        let usage = Usage::default();
-        assert_eq!(usage.input_tokens, 0);
-        assert_eq!(usage.output_tokens, 0);
-        assert_eq!(usage.cache_creation_input_tokens, None);
-        assert_eq!(usage.cache_read_input_tokens, None);
-        assert_eq!(usage.reasoning_output_tokens, None);
-        assert_eq!(usage.total_tokens, None);
-    }
-
-    #[test]
     fn usage_presence_preserves_explicit_zero_and_legacy_samples() {
         let unknown = Usage::default();
         let reported_zero = Usage {
@@ -340,47 +329,70 @@ mod tests {
     }
 
     #[test]
-    fn usage_serde_skips_none_optional_usage_fields() {
+    fn sparse_usage_reads_legacy_counters_and_only_writes_present_fields() {
+        assert_eq!(
+            serde_json::to_value(Usage::default()).unwrap(),
+            json!({"reported": false, "input_tokens": 0, "output_tokens": 0})
+        );
+        let legacy = json!({"input_tokens": 100, "output_tokens": 50});
         let usage = Usage {
-            terminal_sample: false,
-            unreported_fields: None,
-            reported: true,
             input_tokens: 100,
             output_tokens: 50,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
-            reasoning_output_tokens: None,
-            total_tokens: None,
+            ..Usage::default()
         };
-        let json = serde_json::to_string(&usage).expect("serialize usage");
-        assert!(!json.contains("cache_creation"));
-        assert!(!json.contains("cache_read"));
-        assert!(!json.contains("reasoning_output"));
-        assert!(!json.contains("total_tokens"));
+        assert_eq!(serde_json::from_value::<Usage>(legacy).unwrap(), usage);
+        assert_eq!(
+            serde_json::to_value(Usage {
+                reported: true,
+                ..usage
+            })
+            .unwrap(),
+            json!({"reported": true, "input_tokens": 100, "output_tokens": 50})
+        );
     }
 
     #[test]
-    fn usage_serde_defaults_missing_optional_usage_fields() {
-        let usage: Usage = serde_json::from_value(json!({
-            "input_tokens": 100,
-            "output_tokens": 50
-        }))
-        .expect("deserialize legacy usage");
+    fn coverage_distinguishes_missing_counters_from_explicit_zero() {
+        use crate::native::usage::UsageField::*;
 
-        assert_eq!(
-            usage,
-            Usage {
-                terminal_sample: false,
-                unreported_fields: None,
-                reported: false,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-                reasoning_output_tokens: None,
-                total_tokens: None,
+        let fields = [
+            InputTokens,
+            OutputTokens,
+            ReasoningTokens,
+            CacheReadInputTokens,
+            CacheCreationInputTokens,
+            TotalTokens,
+        ];
+        for mask in 0u8..64 {
+            let counter = |bit: u8| (mask & (1 << bit) != 0).then_some(0);
+            let sample = Usage {
+                reported: mask != 0,
+                reasoning_output_tokens: counter(2),
+                cache_read_input_tokens: counter(3),
+                cache_creation_input_tokens: counter(4),
+                total_tokens: counter(5),
+                ..Usage::default()
+            };
+            // A missing total can be derived from a complete pair of primary counters.
+            let mut known = mask;
+            if counter(0).is_some() && counter(1).is_some() {
+                known |= 1 << 5;
             }
-        );
+            let missing = fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| (known & (1 << i) == 0).then_some(*field))
+                .collect();
+            let expected = Usage {
+                unreported_fields: (mask != 0).then_some(missing),
+                ..sample.clone()
+            };
+            assert_eq!(
+                sample.with_field_coverage(counter(0), counter(1)),
+                expected,
+                "mask {mask:06b}"
+            );
+        }
     }
 
     #[test]

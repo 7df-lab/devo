@@ -48,8 +48,8 @@ and concrete integration tests wherever effects can escape the model.
 |---|---:|---|
 | core | 706 | Verified PTY output retention (below). Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
 | server | 1147 | Verified turn admission, queue drain and canonical paths. Consolidated goal and shared fixture checks. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
-| protocol | 193 | Plan full request projections and counter-presence checks. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
-| client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
+| protocol | 193 | Check message projections, counter presence and metadata patches. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
+| client | 8 | Verified correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
 | config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
 | cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Check final response privacy. |
 | kernel | 40 | Synchronize idle replies before reusing the stream. Keep subprocess snapshot, credential and lifetime checks. |
@@ -149,6 +149,15 @@ and concrete integration tests wherever effects can escape the model.
   reload. Create "hello", rewrite it without provenance and verify that trust
   and source survive in the saved entry and undo record. All 21 library
   and 9 transaction tests passed.
+- **Protocol and client.** Replace the toy patch type with omission, null
+  and replacement on the real metadata request and unchanged golden. Check
+  explicit false, off and inherit, every text role, legacy usage and all 64
+  subsets of zero-valued counters including derived totals. Verify the typed
+  reply and exact JSON, cancellation alongside a live request and single use.
+  Reading a pending approval without consuming it passed both old approval
+  tests and fails now. Passed 166 protocol and 7 client library tests, 8
+  Native goldens and 17 server contract checks. No wire or lockfile edits
+  for these contracts.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
