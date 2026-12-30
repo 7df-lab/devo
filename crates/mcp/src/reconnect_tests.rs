@@ -454,3 +454,58 @@ async fn explicitly_connected_manual_tools_survive_later_registry_discovery() {
         (1, 1, 0)
     );
 }
+
+#[tokio::test]
+async fn replacing_a_server_during_discovery_preserves_the_new_connection_and_unchanged_sibling() {
+    let old = FakeServer::start().await;
+    let replacement = FakeServer::start().await;
+    let sibling = FakeServer::start().await;
+    let config = |server: &FakeServer| McpConfig {
+        servers: vec![server.record("target"), sibling.record("sibling")],
+        ..Default::default()
+    };
+    let manager = RmcpMcpManager::new(config(&old), OAuthCredentialsStoreMode::File);
+    let id = McpServerId("target".into());
+    let other = McpServerId("sibling".into());
+    manager.discover_tools().await.unwrap();
+    let sibling_tools = manager.cached_tools(&other).await.unwrap();
+    let sibling_client = manager.clients.read().await[&other].clone();
+
+    // Hold the old server's second tools/list until the replacement has published.
+    old.state.block.store(true, Ordering::SeqCst);
+    let stale = manager.refresh(&id);
+    tokio::pin!(stale);
+    let deadline = Duration::from_secs(3);
+    tokio::select! {
+        result = &mut stale => panic!("old discovery finished early: {result:?}"),
+        entered = tokio::time::timeout(deadline, old.state.entered.notified()) => entered.unwrap(),
+    }
+
+    let changed = tokio::time::timeout(deadline, manager.reconfigure(config(&replacement)))
+        .await
+        .unwrap();
+    assert_eq!(changed, vec![id.clone()]);
+    let fresh = tokio::time::timeout(deadline, manager.refresh(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.startup_state, McpStartupState::Ready);
+    assert_eq!(replacement.state.lists.load(Ordering::SeqCst), 1);
+    let fresh_tools = manager.cached_tools(&id).await.unwrap();
+    assert_eq!(fresh_tools[0].raw_tool_name, "tool_1");
+    let fresh_client = manager.clients.read().await[&id].clone();
+
+    old.state.release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(deadline, stale).await.unwrap(),
+        Err(McpError::McpServerUnavailable {
+            server_id: id.clone()
+        })
+    );
+    assert!(manager.statuses().await.unwrap().contains(&fresh));
+    assert_eq!(manager.cached_tools(&id).await.unwrap(), fresh_tools);
+    assert_eq!(manager.cached_tools(&other).await.unwrap(), sibling_tools);
+    let clients = manager.clients.read().await;
+    assert!(Arc::ptr_eq(&fresh_client, &clients[&id]));
+    assert!(Arc::ptr_eq(&sibling_client, &clients[&other]));
+}

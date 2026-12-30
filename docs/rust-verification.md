@@ -58,9 +58,9 @@ and concrete integration tests wherever effects can escape the model.
 | provider | 237 | Checked Unicode streaming partitions and partial tags. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
 | tools | 68 | Verify event JSON, model-visible bytes, output metadata and per-path freshness. |
 | file-search | 17 | Observe query-specific updates, monotone counts and sibling work after drop. |
-| mcp | 11 | Check stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
+| mcp | 11 | Verified stale discovery across same-ID reload (`b0877f74`). Keep reconnect cases. |
 | web-mcp | 9 | Exercise real query validation at Unicode limits. Keep supplier response mappings. |
-| rmcp-client | 44 | Review file and automatic credential modes and empty support target. Keep 404-only retry, cancellation, locale and child ownership. |
+| rmcp-client | 44 | Removed an empty support target. Review credential modes. Keep 404-only retry, cancellation, locale and child ownership. |
 | skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
 | stress-tools | 0 | Fixed UTF-8 diagnostic truncation. Full invalid JSONL input checks parser error, line and preview. |
 | network-proxy | 9 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
@@ -179,6 +179,11 @@ and concrete integration tests wherever effects can escape the model.
   still fails the new check. All 15 revised tests passed ten successive
   runs. Real walks still exercise both no-match extensions and new work
   after dropping a sibling. The latter uses two files instead of 4,200.
+- **MCP replacement.** Block the old tool response until the replacement
+  has published, then verify the new and sibling tools, status and connection
+  identities. Omitting slot invalidation passed all 11 old tests and now fails.
+  All 12 manager tests and 6 HTTP loopbacks passed. Moving the unchanged
+  HTTP support file into its own module removes a zero-test executable.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
