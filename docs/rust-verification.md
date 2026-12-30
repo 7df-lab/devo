@@ -63,8 +63,8 @@ and concrete integration tests wherever effects can escape the model.
 | rmcp-client | 44 | Review file and automatic credential modes and empty support target. Keep 404-only retry, cancellation, locale and child ownership. |
 | skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
 | stress-tools | 0 | Investigate invalid rollout diagnostics at a UTF-8 boundary. |
-| network-proxy | 9 | Check environment precedence and HTTPS routing. Existing fallback probe sends plain HTTP. |
-| sandbox-network-proxy | 4 | Verify complete bounded loopback exchanges. Single TCP reads can return partial data. |
+| network-proxy | 9 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
+| sandbox-network-proxy | 4 | Checked complete GET headers, filtered Proxy-Connection and binary CONNECT traffic before and after establishment, with deadlines. |
 | safety | 37 | Check decision precedence and ties. Preserve compound shell, symlink and path cases. |
 | execpolicy | 33 | Check order and fallback. Retain exact match provenance, host resolution and parsing. |
 | sandbox | 144 | Retain glob vs regex cross-checks, deny limits, origin precedence and OS controls. Namespace skip conditions differ. |
@@ -94,6 +94,10 @@ and concrete integration tests wherever effects can escape the model.
   original tests. Both now fail. Replacing cumulative byte count with the last
   chunk size fails both suites. This justified bounded enumeration where a
   simple independent oracle exists, retaining concrete boundary witnesses.
+- **Proxy routing.** Both library suites passed (7 + 4). Removing HTTPS
+  fallback survived all nine original network-proxy tests and failed the new
+  CONNECT probe. Three whole-environment checks replace six partial examples.
+  Loopback exercises routing and framing up to the TLS handshake.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
