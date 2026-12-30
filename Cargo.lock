@@ -1840,8 +1840,10 @@ dependencies = [
  "clap",
  "devo-core",
  "devo-protocol",
+ "pretty_assertions",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

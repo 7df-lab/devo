@@ -62,7 +62,7 @@ and concrete integration tests wherever effects can escape the model.
 | web-mcp | 9 | Exercise real query validation at Unicode limits. Keep supplier response mappings. |
 | rmcp-client | 44 | Review file and automatic credential modes and empty support target. Keep 404-only retry, cancellation, locale and child ownership. |
 | skills | 42 | Retain installer, office, symlink and collision cases. CLI and server integrations cover partial writes and reload. |
-| stress-tools | 0 | Investigate invalid rollout diagnostics at a UTF-8 boundary. |
+| stress-tools | 0 | Fixed UTF-8 diagnostic truncation. Full invalid JSONL input checks parser error, line and preview. |
 | network-proxy | 9 | Verified alias precedence, trimming and bypass. Added local CONNECT for HTTP fallback, HTTPS override and explicit config. |
 | sandbox-network-proxy | 4 | Checked complete GET headers, filtered Proxy-Connection and binary CONNECT traffic before and after establishment, with deadlines. |
 | safety | 37 | Verified precedence and ties. Preserved compound shell, symlink and path cases. |
@@ -105,6 +105,12 @@ and concrete integration tests wherever effects can escape the model.
   enforcement. Reversing the reason tie or selecting the last match survived
   the corresponding old library tests and now fails. Passed 76 library tests
   across safety, execpolicy and shell-command plus 50 policy integrations.
+- **Separate validator defect.** A blank line then 239 ASCII bytes and
+  `€` triggered a panic at preview byte 240 (exit 101). The new test failed
+  before repair and passed after, including exact fit, ASCII overflow and
+  three- and four-byte scalars. The same validation entry point now rejects
+  the input normally (exit 1), reports line 2 and preserves the parser cause.
+  Added only existing test dependencies, no package version changes.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
