@@ -47,7 +47,7 @@ and concrete integration tests wherever effects can escape the model.
 | Area | Source tests | Contract and review outcome |
 |---|---:|---|
 | core | 706 | Verified PTY output retention (below). Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
-| server | 1147 | Verified turn admission, queue drain and canonical paths. Pending goal and fixture consolidation. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
+| server | 1147 | Verified turn admission, queue drain and canonical paths. Consolidated goal and shared fixture checks. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
 | protocol | 193 | Plan full request projections and counter-presence checks. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
 | client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
 | config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
@@ -128,6 +128,13 @@ and concrete integration tests wherever effects can escape the model.
   turn identity and latency assertions for control calls. Allow the existing
   30 s startup budget for execution. Both scenarios and all three queued
   interrupt integrations passed.
+- **Server integration.** Three fixture tests had run 5, 5 and 4 times
+  through support imports. Run them once in a dedicated integration target,
+  still covering 12 profile layouts, six invalid cases, exact build arguments
+  and real executable paths. Merge two budget-80 pause scenarios after the
+  first delta, checking the created goal, full pause response, persisted
+  status, interrupted turn ID, flushed text and request count. Passed all
+  3 fixture, 15 goal, 27 resume and 2 mid-turn settings checks.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

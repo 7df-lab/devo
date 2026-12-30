@@ -49,11 +49,11 @@ async fn build_binary(package: &str, name: &str) -> Result<PathBuf> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct TestProfile {
-    directory: PathBuf,
-    cargo_name: String,
-    target_directory: PathBuf,
-    target: Option<OsString>,
+pub(super) struct TestProfile {
+    pub(super) directory: PathBuf,
+    pub(super) cargo_name: String,
+    pub(super) target_directory: PathBuf,
+    pub(super) target: Option<OsString>,
 }
 
 impl TestProfile {
@@ -68,7 +68,7 @@ impl TestProfile {
         Self::from_executable(&executable, &target_directory)
     }
 
-    fn from_executable(executable: &Path, target_directory: &Path) -> Result<Self> {
+    pub(super) fn from_executable(executable: &Path, target_directory: &Path) -> Result<Self> {
         let parent = executable.parent().context("test executable directory")?;
         // Cargo 1.100 stores artifacts under build/<package>/<hash>/out;
         // older Cargo versions execute integration tests directly from deps.
@@ -124,12 +124,12 @@ impl TestProfile {
         })
     }
 
-    fn binary_path(&self, name: &str) -> PathBuf {
+    pub(super) fn binary_path(&self, name: &str) -> PathBuf {
         self.directory
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
 
-    fn build_command(&self, package: &str, name: &str) -> Command {
+    pub(super) fn build_command(&self, package: &str, name: &str) -> Command {
         let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
@@ -151,107 +151,5 @@ impl TestProfile {
             command.arg("--target").arg(target);
         }
         command
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pretty_assertions::assert_eq;
-    use tempfile::TempDir;
-
-    #[test]
-    fn binaries_and_builds_use_the_test_profile_and_target() -> Result<()> {
-        let root = TempDir::new()?;
-        let target_directory = root.path().join("custom-output");
-        for (output, cargo_name) in [
-            ("debug", "dev"),
-            ("dev-fast", "dev-fast"),
-            ("release", "release"),
-        ] {
-            for target in [None, Some("x86_64-pc-windows-msvc")] {
-                let directory = target
-                    .map_or_else(
-                        || target_directory.clone(),
-                        |name| target_directory.join(name),
-                    )
-                    .join(output);
-                for executable in [
-                    directory.join("deps").join("contract-test"),
-                    directory
-                        .join("build")
-                        .join("devo-server")
-                        .join("abc123")
-                        .join("out")
-                        .join("contract-test"),
-                ] {
-                    let profile = TestProfile::from_executable(&executable, &target_directory)?;
-                    assert_eq!(
-                        profile,
-                        TestProfile {
-                            directory: directory.clone(),
-                            cargo_name: cargo_name.to_owned(),
-                            target_directory: target_directory.clone(),
-                            target: target.map(OsString::from),
-                        }
-                    );
-                    assert_eq!(
-                        profile.binary_path("devo"),
-                        directory.join(format!("devo{}", std::env::consts::EXE_SUFFIX))
-                    );
-                    let command = profile.build_command("devo-cli", "devo");
-                    let mut expected = [
-                        "build",
-                        "--quiet",
-                        "--locked",
-                        "--profile",
-                        cargo_name,
-                        "--target-dir",
-                    ]
-                    .map(OsString::from)
-                    .to_vec();
-                    expected.push(target_directory.as_os_str().to_owned());
-                    expected.extend(["-p", "devo-cli", "--bin", "devo"].map(OsString::from));
-                    if let Some(target) = target {
-                        expected.extend(["--target", target].map(OsString::from));
-                    }
-                    assert_eq!(
-                        command
-                            .as_std()
-                            .get_args()
-                            .map(std::ffi::OsStr::to_owned)
-                            .collect::<Vec<_>>(),
-                        expected
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn unexpected_test_executable_layout_is_rejected() {
-        let root = PathBuf::from("target");
-        assert!(TestProfile::from_executable(&root.join("other").join("test"), &root).is_err());
-        for path in [
-            "debug/out/test",
-            "debug/build/package/out/test",
-            "debug/not-build/package/hash/out/test",
-            "a/b/debug/build/package/hash/out/test",
-        ] {
-            assert!(TestProfile::from_executable(&root.join(path), &root).is_err());
-        }
-        assert!(
-            TestProfile::from_executable(
-                &root
-                    .join("a")
-                    .join("b")
-                    .join("debug")
-                    .join("deps")
-                    .join("test"),
-                &root
-            )
-            .is_err()
-        );
     }
 }
