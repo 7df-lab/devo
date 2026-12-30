@@ -47,7 +47,7 @@ and concrete integration tests wherever effects can escape the model.
 | Area | Source tests | Contract and review outcome |
 |---|---:|---|
 | core | 706 | Verified PTY output retention (below). Keep query retry/cancel, authorization, legacy conversation, checkpoint and durable execution fault cases. |
-| server | 1147 | Plan admission model, goal and shared fixture deduplication, canonical path expectations. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
+| server | 1147 | Corrected canonical path expectations. Plan admission model, goal and shared fixture deduplication. Keep SQLite inbox and recovery proptests, same-size journal replacement (`d67c2806`), preset/sandbox ordering, replay, mid-turn reads, queue and adapter integration. |
 | protocol | 193 | Plan full request projections and counter-presence checks. Keep Native schema, TypeScript, ACP and unknown-item fixtures. |
 | client | 8 | Plan approval correlation and one-shot consumption. Keep stdio EOF, handshake, trace and WebSocket loopback. |
 | config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
@@ -111,6 +111,10 @@ and concrete integration tests wherever effects can escape the model.
   three- and four-byte scalars. The same validation entry point now rejects
   the input normally (exit 1), reports line 2 and preserves the parser cause.
   Added only existing test dependencies, no package version changes.
+- **Server paths.** Both failing tests now pass with the default temporary
+  directory. Resolve the expected store before swapping the directory.
+  Keep exact equality, rejection of writable parents and checks that the
+  replacement cannot redirect a checkpoint or lock. No product changes.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests

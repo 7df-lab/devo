@@ -101,9 +101,10 @@ async fn approval_path_swap_cannot_redirect_checkpoint_or_lock() {
     std::fs::create_dir(&original).unwrap();
     let mut bridge = HostBridge::for_tests("ses_00000000-0000-0000-0000-000000000001");
     bridge.session_dir = Some(original.clone());
+    let expected_store = original.canonicalize().unwrap().join("factory");
     let outside = other.path().to_path_buf();
     bridge.permission = PermissionChecker::new(move |request| {
-        assert_eq!(request.path, Some(original.join("factory")));
+        assert_eq!(request.path.as_ref(), Some(&expected_store));
         std::fs::rename(&original, &moved).unwrap();
         symlink(&outside, &original).unwrap();
         Box::pin(async { Ok(Default::default()) })
