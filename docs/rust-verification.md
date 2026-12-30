@@ -53,7 +53,7 @@ and concrete integration tests wherever effects can escape the model.
 | config | 80 | Plan live adapter invalidation checks. Keep invalid-write atomicity, migration, precedence and legacy auth rejection (`02cadd0b`). |
 | cli | 85 | Retain real daemon crash/restart, install scopes, permission failure and prompt routing (`d5b2095b`). Check final response privacy. |
 | kernel | 40 | Synchronize idle replies before reusing the stream. Keep subprocess snapshot, credential and lifetime checks. |
-| harness | 30 | Review overlap in create transactions and trust metadata. Keep corruption, drift and rollback. |
+| harness | 30 | Check create, content-only drift and provenance through real writes. Keep corruption, drift and rollback. |
 | tasks | 9 | Check every late state after terminal reports. Standalone manager has no workspace callers. Keep lossless notification drain. |
 | provider | 237 | Review chunk splits. Keep HTTP errors, Google blocks, explicit zero, terminal usage and truncation fixtures. |
 | tools | 68 | Review wire and output contracts. Guard file freshness and isolation. |
@@ -143,6 +143,12 @@ and concrete integration tests wherever effects can escape the model.
   all three terminal reports and five late updates. The entire record,
   including finish time, must stay frozen. Guarding only cancelled tasks
   survived the nine original task tests and now fails.
+- **Harness.** Moved the m1 update and m2 creation into the transaction
+  suite, sharing setup. Change only content with identical version and
+  timestamps, require drift on the correct entry and an unchanged file on
+  reload. Create "hello", rewrite it without provenance and verify that trust
+  and source survive in the saved entry and undo record. All 21 library
+  and 9 transaction tests passed.
 - In progress. Repeat timing with prebuilt fixtures and apply the remaining
   high-value changes. Record replacements, fault probes, bounds and
   the final workspace comparison here. Manual benchmarks, live-service tests
