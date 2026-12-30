@@ -120,42 +120,87 @@ progress through server notifications.
   preset, sandbox profile, and compaction threshold.
 - `session/compact/start`: start a manual compaction turn; keep emitting
   `session/compaction/*` for UI.
-- `session/fork`: fork a new session from an existing turn.
-- `session/rollback/preview` followed by `session/rollback/commit`: roll back
-  a session to a selected user turn with an explicit restore plan.
-- `session/interrupt`: stop the active session turn, a Native task, or a
-  sessionless command process through one scoped request.
+- `session/fork` copies history through the selected cut. Its new session has
+  independent execution, empty waiting and steering queues and no inherited
+  admission receipts. Rollback, editing and compaction change conversation
+  context while preserving ownership and the same session’s inbox.
+- `session/interrupt` with session scope signals the running turn and pauses
+  inbox consumption even when idle. A persistent pause survives unloading,
+  shutdown and restart. The boolean reports interruption of work. A false
+  value can still mean the queue was paused. Task and process scopes affect
+  the selected work only.
+- `session/resume` opens an existing session. Startup, opening, inspection and
+  reconnect do not grant permission to run the backlog or abandon recovery.
+  Already running work continues through a client switch or disconnection.
 
-### Turn methods
+### Turn and recovery methods
 
-- `turn/start`: start a Devo turn with the Native turn request shape.
-- `turn/steer`: send steering input directly to the active turn.
-- `turn/recovery/read` and `turn/resume`: inspect and resume a paused turn. An
-  optional `input` on resume is stored with the recovery revision and reaches
-  the first resumed model request. Ordinary follow-ups remain queued while
-  recovery is available. `turn/start` returns `TurnRecoveryRequired` until the
-  saved turn is resolved.
-- `session/interrupt` with the `recovery` scope takes a session ID, expected turn
-  ID, and recovery revision. It discards that saved attempt.
-- `turn/read`: read a turn snapshot.
+**Stop, Recover, or send a new message.** Both clients accept only bare
+`/recover`. Unexpected arguments are rejected. Sending new instructions
+is a separate ordinary admission and supersedes the previous opportunity.
+
+- `session/recover` accepts only `sessionId` and `idempotencyKey`. It tries
+  unfinished work first with the same turn ID. On success it releases the
+  eligible FIFO. If recovery is unavailable or fails, waiting work can still
+  proceed when safe. A newer Stop, storage uncertainty or a conflicting
+  execution owner takes priority. Unknown tool outcomes are never silently
+  replayed. Old persisted recovery records remain readable.
+- Results describe admission. `resumed` includes the original turn, `queued`
+  means FIFO processing was requested, and `nothing` means there was neither
+  a recoverable turn nor waiting input. Reuse the key only for an exact retry.
+- `turn/recovery/read` inspects the saved opportunity. `turn/resume` remains
+  the strict operation requiring an expected turn ID and recovery revision.
+  The recovery scope of `session/interrupt` remains available to older
+  clients for explicit revision-checked cancellation.
+- `turn/start` requests exclusive new work and rejects busy sessions or an
+  earlier waiting entry. Use `session/queue/push` for a follow-up.
+  `turn/read` returns a turn snapshot.
+- `turn/steer` requires an active or retained terminal turn belonging to the
+  destination. A late steer for that session still joins the FIFO. A foreign
+  or unknown target returns `ExpectedTurnMismatch` without changing input.
 
 ### Queue methods
 
-- `session/queue/push`: add input to the session queue, starting it immediately
-  when the session is available.
-- `session/queue/list`, `session/queue/update`, and `session/queue/remove`:
-  inspect, edit, and remove queued input. `session/queue/update` can replace
-  `input` or change `delivery` (`followUp` or `steer`) for a queued human message.
-  A delivery-only edit keeps the input, identity, and FIFO position. It does not
-  promote or run the message; a steer can be delivered at a safe boundary only
-  when it reaches the head of the waiting queue. An entry with `deliveryLocked`
-  cannot switch delivery; this includes host-owned entries and opted-in session
-  commands. Consumed entries can no longer be edited.
-- After `session/interrupt`, pending input keeps its position. The next newly
-  accepted human message joins the end of the queue and wakes delivery in FIFO
-  order. A duplicate submission does not wake it. Interrupted or uncertain
-  executions are not retried by the queue. Older clients calling
-  `session/queue/retry` receive `InvalidParams`.
+- `session/queue/push` starts immediately when possible or appends at the tail.
+  A newly admitted ordinary human message supersedes the previous recovery,
+  clears the pause and wakes FIFO processing, including older messages.
+  This decision and persistent admission commit together. Text from an
+  ordinary send is never interpreted as additional recovery instructions.
+- `session/queue/list`, `session/queue/update` and `session/queue/remove`
+  inspect, edit and withdraw waiting entries. Updating `delivery` between
+  `followUp` and `steer` emits `updated` without reordering. A steer needs an
+  eligible head prefix at a model boundary. A follow-up ahead of it blocks
+  steering. Host entries and opted-in commands lock delivery. Legacy
+  `session/queue/steer` and `session/queue/retry` return `InvalidParams`.
+- A duplicate, rejected submission, queue edit, removal or host notification
+  does not abandon recovery or lift a pause. Admission identity is scoped by
+  destination and provenance. Humans use a client message ID or method-scoped
+  key. Agent, schedule and background events use source, sender and event ID.
+  Equal text or a human ID matching a schedule occurrence is insufficient to
+  acknowledge the occurrence. Repeated delivery of one event is idempotent.
+- The wire field `queueItemId` is the message’s `ItemId` from first admission.
+  Retries, edits, mode changes, delivery and recovery reuse it. Keep IDs
+  opaque, including IDs written by earlier releases. The receipt remains
+  after removal or delivery. A foreground consumer can suppress a background
+  result before admission using its provenance key alone.
+- `queue/updated` carries a revisioned snapshot and exactly one change.
+  `added` admits a waiter, `updated` edits it in place, `removed` withdraws
+  or rejects it and `dequeued` transfers ownership. For ordinary persistent
+  input, both steering and follow-up require a committed `UserMessage`
+  and settled receipt before `dequeued`. Prompt inclusion, provider execution
+  and completion are separate. Commands and goal work use a durable execution
+  receipt. See [Inbox ownership and recovery](INBOX.md).
+
+### Interactive waits
+
+An approval or structured question is actionable only while the execution
+waiting for that response is alive. A waiting turn accepts inbox entries but
+cannot consume them. Reconnection can attach to a live request. Ordinary
+messages never grant permission or answer a question. Stop, shutdown or loss
+of the execution expires the request. History retains an interrupted record.
+After a crash, restoration reconciles unanswered records without reissuing
+them. Explicit recovery can ask again with a fresh ID. Expired requests cannot
+consume replies or independently prevent inbox dispatch.
 
 ### Workspace methods
 

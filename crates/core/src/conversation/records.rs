@@ -9,7 +9,7 @@ use crate::{
     TurnWorkspaceChangeRecordedRecord, TurnWorkspaceCheckpointRecordedRecord,
     TurnWorkspaceRestoreCompletedRecord, TurnWorkspaceRestoreStartedRecord,
 };
-use devo_protocol::{CollaborationMode, PermissionPreset, StopReason, TurnFailureReason};
+use devo_protocol::{PermissionPreset, StopReason, TurnFailureReason};
 
 /// Serde adapter for the frozen v1 rollout spelling of title states.
 ///
@@ -138,9 +138,6 @@ pub struct SessionRecord {
     /// The latest turn context snapshot known for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_turn_context: Option<TurnContext>,
-    /// Session-level collaboration mode override, persisted without requiring a turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collaboration_mode: Option<CollaborationMode>,
     /// Session-level permission preset override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_preset: Option<PermissionPreset>,
@@ -532,7 +529,7 @@ pub struct CompactionSnapshotLine {
 }
 
 /// Identifies one field of the field-level session settings log
-/// (L2-DES-CONV-002 DD-4). Field lines supersede the corresponding
+/// ( DD-4). Field lines supersede the corresponding
 /// `SessionMeta` record fields during replay: the last line per field wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -549,8 +546,9 @@ pub enum SessionSettingsField {
     ModelBindingId,
     /// Reasoning effort selection (`SessionRecord::reasoning_effort_selection`).
     ReasoningEffortSelection,
-    /// Session collaboration mode (`SessionRecord::collaboration_mode`).
-    CollaborationMode,
+    /// Obsolete field kept solely to replay older journals without applying it.
+    #[serde(rename = "collaborationMode")]
+    RetiredMode,
     /// Root auto-refine enable (`SessionSettings.auto_refine_enabled`).
     AutoRefineEnabled,
     /// Root auto-refine turn interval (`SessionSettings.auto_refine_turn_interval`).
@@ -733,7 +731,6 @@ mod tests {
             fork_at_turn_id: None,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         };
@@ -1249,7 +1246,6 @@ mod tests {
             fork_at_turn_id: None,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         }

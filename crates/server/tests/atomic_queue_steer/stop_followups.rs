@@ -3,7 +3,7 @@ use super::{
     Fixture, GatedProvider, ProviderBehavior, completed, latest_provider_fixture_input, rpc,
 };
 use anyhow::{Context, Result};
-use devo_protocol::{QueueItemId, native::turn::TurnStatus};
+use devo_protocol::{ItemId, native::turn::TurnStatus};
 use devo_server::db::QueueType;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -84,9 +84,9 @@ async fn stop_cancels_in_flight_turn_and_admits_waiting_and_new_input_in_order()
     // independent of the provider requests above.
     let mut expected_turns = vec![(f.turn, TurnStatus::Interrupted)];
     for entry in [&b, &c, d] {
-        let id: QueueItemId = serde_json::from_value(entry["queueItemId"].clone())?;
+        let id: ItemId = serde_json::from_value(entry["queueItemId"].clone())?;
         let turn =
-            f.db.queue_steer_receipt(&f.session, &id)?
+            f.db.delivery_turn(&f.session, &id)?
                 .context("queue receipt")?;
         expected_turns.push((turn, TurnStatus::Completed));
     }

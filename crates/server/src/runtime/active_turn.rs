@@ -19,7 +19,7 @@ pub(crate) struct ActiveTurnExecution {
     pub connection_id: Option<u64>,
     pub spawn_snapshots: HashMap<TurnId, Arc<SpawnSnapshot>>,
     pub stream: Option<Arc<tokio::sync::Mutex<SessionStreamState>>>,
-    /// Turn whose admitted user text is retained for in-flight schedule deduplication.
+    /// Turn owning the live user-text projection. Event deduplication uses provenance and ID.
     pub active_user_text_turn_id: Option<TurnId>,
     /// User text admitted to this turn; cleared when the turn becomes terminal.
     pub active_user_texts: Vec<String>,
@@ -362,17 +362,26 @@ impl ActiveTurnRegistry {
         self.turns.lock().await.contains_key(&session_id)
     }
 
-    pub(crate) async fn cancel_token_for_host_or_session(
+    /// Route controls through the host connection, but always bind their
+    /// lifetime to the exact execution that can consume the result.
+    pub(crate) async fn interaction_owner(
         &self,
-        host_session_id: SessionId,
         session_id: SessionId,
-    ) -> CancellationToken {
-        let turns = self.turns.lock().await;
-        turns
-            .get(&host_session_id)
-            .or_else(|| turns.get(&session_id))
+        turn_id: TurnId,
+    ) -> Result<CancellationToken, String> {
+        self.turns
+            .lock()
+            .await
+            .get(&session_id)
+            .filter(|execution| {
+                execution
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.id == turn_id)
+            })
             .and_then(|execution| execution.cancel_token.clone())
-            .unwrap_or_else(CancellationToken::new)
+            .filter(|token| !token.is_cancelled())
+            .ok_or_else(|| "interaction has no active owning turn".to_string())
     }
 
     pub(crate) async fn drop_connection_id(&self, connection_id: u64) {
@@ -431,6 +440,32 @@ mod tests {
             "startedAt": chrono::Utc::now()
         }))
         .expect("test turn")
+    }
+
+    #[tokio::test]
+    async fn user_input_requires_the_original_turn_and_a_live_cancellation_token() {
+        let registry = ActiveTurnRegistry::default();
+        let session = SessionId::new();
+        let owner = turn(session);
+        let id = owner.id;
+        registry.register_turn(session, owner).await;
+        assert!(registry.interaction_owner(session, id).await.is_err());
+        let token = CancellationToken::new();
+        registry.insert_cancel_token(session, token.clone()).await;
+        assert!(registry.interaction_owner(session, id).await.is_ok());
+        assert!(
+            registry
+                .interaction_owner(session, TurnId::new())
+                .await
+                .is_err()
+        );
+        token.cancel();
+        assert!(registry.interaction_owner(session, id).await.is_err());
+        registry.register_turn(session, turn(session)).await;
+        registry
+            .insert_cancel_token(session, CancellationToken::new())
+            .await;
+        assert!(registry.interaction_owner(session, id).await.is_err());
     }
 
     #[tokio::test]

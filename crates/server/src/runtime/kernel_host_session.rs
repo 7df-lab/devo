@@ -1,8 +1,8 @@
 //! Independent root creation uses the canonical session constructor and Native turn admission.
 
 use devo_core::SessionConfig;
+use devo_protocol::SessionStartParams;
 use devo_protocol::native::session::SessionSettings;
-use devo_protocol::{CollaborationMode, SessionStartParams};
 use serde_json::{Value, json};
 
 use super::kernel_host_bridge::HostBridge;
@@ -12,7 +12,6 @@ use super::kernel_host_bridge::HostBridge;
 pub(crate) struct RootSessionSeed {
     pub config: SessionConfig,
     pub settings: SessionSettings,
-    pub collaboration_mode: CollaborationMode,
 }
 
 pub(super) async fn create_session(bridge: &HostBridge, params: &Value) -> Value {
@@ -49,9 +48,6 @@ pub(super) async fn create_session(bridge: &HostBridge, params: &Value) -> Value
         let runtime = bridge
             .runtime()
             .ok_or("runtime not available for rlm.create_session")?;
-        if matches!(bridge.collaboration_mode, CollaborationMode::Plan) {
-            return Err("create_session is blocked in Plan mode".to_string());
-        }
         let caller = runtime
             .session(bridge.session_id)
             .await
@@ -60,12 +56,6 @@ pub(super) async fn create_session(bridge: &HostBridge, params: &Value) -> Value
             .spawn_snapshot()
             .await
             .ok_or("caller snapshot is unavailable")?;
-        if matches!(
-            snapshot.parent_summary.collaboration_mode,
-            CollaborationMode::Plan
-        ) {
-            return Err("create_session is blocked in Plan mode".to_string());
-        }
         if snapshot.parent_summary.agent_path.is_some()
             || snapshot.parent_summary.ephemeral
             || matches!(
@@ -165,7 +155,6 @@ pub(super) async fn create_session(bridge: &HostBridge, params: &Value) -> Value
                 Some(RootSessionSeed {
                     config: snapshot.parent_config,
                     settings,
-                    collaboration_mode: bridge.collaboration_mode,
                 }),
             )
             .await;
@@ -276,13 +265,6 @@ mod tests {
             );
             assert_eq!(runtime.deps.db.list_root_sessions().unwrap().len(), 1);
         }
-        bridge.collaboration_mode = CollaborationMode::Plan;
-        assert_eq!(
-            create_session(&bridge, &json!({"prompt":"task","kwargs":{}})).await,
-            json!({"status":"error","error":"create_session is blocked in Plan mode"})
-        );
-        assert_eq!(runtime.deps.db.list_root_sessions().unwrap().len(), 1);
-        bridge.collaboration_mode = CollaborationMode::Build;
         let created = create_session(
             &bridge,
             &json!({"prompt":"task","kwargs":{"name":"independent"}}),

@@ -16,9 +16,6 @@ impl ServerRuntime {
         let Some(usage) = turn.usage.as_ref() else {
             return;
         };
-        if self.session_is_plan_mode(session_id).await {
-            return;
-        }
 
         let token_delta = goal_token_delta(usage);
         let duration_delta_seconds = turn_duration_seconds(turn);
@@ -76,11 +73,6 @@ impl ServerRuntime {
         } else {
             self.sync_core_session_goal(session_id, None).await;
         }
-    }
-
-    async fn session_is_plan_mode(&self, session_id: SessionId) -> bool {
-        self.session_collaboration_mode(session_id).await
-            == Some(devo_protocol::CollaborationMode::Plan)
     }
 }
 
@@ -161,7 +153,6 @@ mod tests {
                 variant: None,
                 reasoning_effort: None,
             },
-            collaboration_mode: None,
             started_at: completed_at - chrono::Duration::seconds(2),
             completed_at: Some(completed_at),
             error: Some(devo_protocol::native::error::AgentError::new(

@@ -20,6 +20,39 @@ pub struct HostMessageOrigin {
     pub delivery: HostMessageDelivery,
 }
 
+impl HostMessageOrigin {
+    /// Delivery mode and display name may change without producing a new event.
+    pub fn same_event(&self, other: &Self) -> bool {
+        (self.source, &self.sender, &self.event_id)
+            == (other.source, &other.sender, &other.event_id)
+    }
+
+    /// Preserve pre-existing queue IDs and durable receipts. Historically task
+    /// senders included the task suffix, schedules used a reserved event prefix,
+    /// and agents used session IDs. Exactly one source owns each old spelling.
+    /// Other sources with identical sender and event use an explicit fourth
+    /// field, so they cannot collide with that spelling or with each other.
+    fn scoped_event_key(&self, scope: &str) -> String {
+        let legacy_source = if self.sender.contains(':') {
+            HostMessageSource::BackgroundTask
+        } else if self.event_id.starts_with("schedule:") {
+            HostMessageSource::Schedule
+        } else {
+            HostMessageSource::Agent
+        };
+        if self.source == legacy_source {
+            serde_json::to_string(&(scope, &self.sender, &self.event_id))
+        } else {
+            serde_json::to_string(&(scope, self.source, &self.sender, &self.event_id))
+        }
+        .expect("host event identity serializes")
+    }
+
+    pub fn admission_key(&self) -> String {
+        self.scoped_event_key("host")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum HostMessageSource {
@@ -56,6 +89,66 @@ pub fn render(origin: &HostMessageOrigin, text: &str) -> String {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn source_namespaces_are_disjoint_even_for_legacy_shaped_event_ids() {
+        use std::collections::HashSet;
+
+        let owner = crate::SessionId::new();
+        for sender in [owner.to_string(), format!("{owner}:bash:one")] {
+            for event_id in ["same", "schedule:job:100", "background:one:completed"] {
+                let mut keys = HashSet::new();
+                for source in [
+                    HostMessageSource::Agent,
+                    HostMessageSource::Schedule,
+                    HostMessageSource::BackgroundTask,
+                ] {
+                    let event = HostMessageOrigin {
+                        source,
+                        sender: sender.clone(),
+                        event_id: event_id.into(),
+                        sender_name: None,
+                        delivery: HostMessageDelivery::FollowUp,
+                    };
+                    let mut retry = event.clone();
+                    retry.sender_name = Some("renamed".into());
+                    retry.delivery = HostMessageDelivery::Steer;
+                    assert!(event.same_event(&retry));
+                    assert_eq!(event.admission_key(), retry.admission_key());
+                    assert!(keys.insert(event.admission_key()));
+                }
+                assert!(!keys.contains(&crate::PendingInputItem::human_admission_key(event_id)));
+            }
+        }
+    }
+
+    #[test]
+    fn stable_producers_keep_old_receipt_keys() {
+        let owner = crate::SessionId::new();
+        for (source, sender, event_id) in [
+            (HostMessageSource::Agent, owner.to_string(), "agent-event"),
+            (
+                HostMessageSource::Schedule,
+                owner.to_string(),
+                "schedule:job:100",
+            ),
+            (
+                HostMessageSource::BackgroundTask,
+                format!("{owner}:bash:one"),
+                "completed",
+            ),
+        ] {
+            let event = HostMessageOrigin {
+                source,
+                sender: sender.clone(),
+                event_id: event_id.into(),
+                sender_name: None,
+                delivery: HostMessageDelivery::FollowUp,
+            };
+            let old_key = serde_json::to_string(&("host", &sender, event_id)).unwrap();
+            assert_eq!(event.admission_key(), old_key);
+        }
+    }
 
     #[test]
     fn content_cannot_replace_host_owned_provenance() {

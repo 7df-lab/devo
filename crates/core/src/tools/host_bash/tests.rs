@@ -36,7 +36,7 @@ fn output_is_bounded_on_utf8_boundary() {
 async fn origin_cancellation_finishes_started_handle() {
     use crate::contracts::ToolBudgets;
     use crate::invocation::ToolCallId;
-    use devo_protocol::{CollaborationMode, SessionId};
+    use devo_protocol::SessionId;
     use devo_tools::ToolAgentScope;
 
     let cancel = CancellationToken::new();
@@ -53,7 +53,6 @@ async fn origin_cancellation_finishes_started_handle() {
         },
         cancel_token: cancel.clone(),
         agent_scope: ToolAgentScope::Parent,
-        collaboration_mode: CollaborationMode::Build,
         agent_coordinator: None,
         client_filesystem: None,
         file_read_ledger: None,

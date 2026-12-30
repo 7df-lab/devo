@@ -12,7 +12,7 @@ description: 将旁路工作拆给 subagents，同时保留主线程。
 输入 `/btw` 加旁路问题：
 
 ```text
-/btw What does the current Plan Mode page say about update_plan?
+/btw What does the /plan guide say about update_plan?
 ```
 
 Devo 会把 `/btw` prompt 记录到 transcript，并启动轻量 child agent 回答。答案会在主 transcript 中以 `BTW` heading 返回。
@@ -87,7 +87,7 @@ Parent 仍负责综合判断。子代理的结果可以在下一次允许的模�
 保持 `/btw` prompt 具体且有边界：
 
 ```text
-/btw In one paragraph, explain the difference between Plan Mode and update_plan.
+/btw In one paragraph, explain the difference between /plan and update_plan.
 ```
 
 ```text

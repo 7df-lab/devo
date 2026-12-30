@@ -11,74 +11,6 @@ use devo_protocol::native::item::{
 };
 
 impl ServerRuntime {
-    pub(super) async fn persist_waiting_approval_item(
-        &self,
-        session_id: NativeSessionId,
-        turn_id: NativeTurnId,
-        item_id: NativeItemId,
-        seq: u64,
-        request: &devo_core::tools::ToolPermissionRequest,
-        available_scopes: &[String],
-    ) -> Option<crate::execution::PersistedLivingItem> {
-        let now = Utc::now();
-        let item = approval_envelope(
-            item_id,
-            session_id,
-            turn_id,
-            seq,
-            1,
-            now,
-            now,
-            ItemState::Waiting,
-            &request.tool_call_id,
-            request,
-            available_scopes,
-            None,
-        );
-        self.persist_native_active_turn_item(item).await.then_some(
-            crate::execution::PersistedLivingItem {
-                item_id,
-                seq,
-                created_at: now,
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn persist_resolved_approval_item(
-        &self,
-        session_id: NativeSessionId,
-        turn_id: NativeTurnId,
-        request: &devo_core::tools::ToolPermissionRequest,
-        available_scopes: &[String],
-        decision: ApprovalDecisionKind,
-        scope: ApprovalScope,
-        source: ApprovalDecisionSource,
-        persisted: &crate::execution::PersistedLivingItem,
-    ) {
-        let now = Utc::now();
-        let item = approval_envelope(
-            persisted.item_id,
-            session_id,
-            turn_id,
-            persisted.seq,
-            2,
-            persisted.created_at,
-            now,
-            ItemState::Completed,
-            &request.tool_call_id,
-            request,
-            available_scopes,
-            Some(ApprovalDecision {
-                decision,
-                scope,
-                decision_source: source,
-                decided_at: now,
-            }),
-        );
-        self.persist_native_active_turn_item(item).await;
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn persist_completed_approval_item(
         &self,
@@ -137,102 +69,6 @@ impl ServerRuntime {
                 call_id,
                 changes: changes.to_vec(),
                 sandbox: None,
-            },
-            parent_id: None,
-        };
-        self.persist_native_active_turn_item(item).await;
-    }
-
-    pub(super) async fn persist_waiting_user_input_item(
-        &self,
-        session_id: NativeSessionId,
-        turn_id: NativeTurnId,
-        request_id: String,
-        questions: &[devo_protocol::RequestUserInputQuestion],
-    ) -> Option<crate::execution::PersistedLivingItem> {
-        let item_id = NativeItemId::new();
-        let seq = self.allocate_item_sequence(&session_id).await;
-        let now = Utc::now();
-        let item = ItemEnvelope {
-            id: item_id,
-            session_id,
-            turn_id,
-            seq,
-            revision: 1,
-            created_at: now,
-            updated_at: now,
-            state: ItemState::Waiting,
-            item: Item::UserInputRequest {
-                request_id,
-                target_item_id: None,
-                questions: native_questions(questions),
-                answers: None,
-            },
-            parent_id: None,
-        };
-        self.persist_native_active_turn_item(item).await.then_some(
-            crate::execution::PersistedLivingItem {
-                item_id,
-                seq,
-                created_at: now,
-            },
-        )
-    }
-
-    pub(super) async fn persist_answered_user_input_item(
-        &self,
-        session_id: NativeSessionId,
-        turn_id: NativeTurnId,
-        request_id: String,
-        questions: &[devo_protocol::RequestUserInputQuestion],
-        response: &devo_protocol::RequestUserInputResponse,
-        persisted: &crate::execution::PersistedLivingItem,
-    ) {
-        let now = Utc::now();
-        let item = ItemEnvelope {
-            id: persisted.item_id,
-            session_id,
-            turn_id,
-            seq: persisted.seq,
-            revision: 2,
-            created_at: persisted.created_at,
-            updated_at: now,
-            state: ItemState::Completed,
-            item: Item::UserInputRequest {
-                request_id,
-                target_item_id: None,
-                questions: native_questions(questions),
-                answers: serde_json::to_value(response).ok(),
-            },
-            parent_id: None,
-        };
-        self.persist_native_active_turn_item(item).await;
-    }
-
-    pub(super) async fn persist_terminal_user_input_item(
-        &self,
-        session_id: NativeSessionId,
-        turn_id: NativeTurnId,
-        request_id: String,
-        questions: &[devo_protocol::RequestUserInputQuestion],
-        state: ItemState,
-        persisted: &crate::execution::PersistedLivingItem,
-    ) {
-        let now = Utc::now();
-        let item = ItemEnvelope {
-            id: persisted.item_id,
-            session_id,
-            turn_id,
-            seq: persisted.seq,
-            revision: 2,
-            created_at: persisted.created_at,
-            updated_at: now,
-            state,
-            item: Item::UserInputRequest {
-                request_id,
-                target_item_id: None,
-                questions: native_questions(questions),
-                answers: None,
             },
             parent_id: None,
         };
@@ -357,220 +193,32 @@ fn approval_envelope(
     }
 }
 
-pub(super) struct RecoveredWaitingApproval {
-    pub approval_id: String,
-    pub host_session_id: SessionId,
-    pub owner_session_id: SessionId,
-    pub turn_id: TurnId,
-    pub available_scopes: Vec<String>,
-    pub persisted: crate::execution::PersistedLivingItem,
-    pub decision: Option<devo_protocol::native::item::ApprovalDecision>,
-}
-
-impl RecoveredWaitingApproval {
-    pub(super) fn decided_approval(&self) -> Option<ApprovalDecisionValue> {
-        self.decision.as_ref().map(|decision| {
-            use devo_protocol::native::item::ApprovalDecisionKind;
-            match decision.decision {
-                ApprovalDecisionKind::Approved => ApprovalDecisionValue::Approve,
-                ApprovalDecisionKind::Denied => ApprovalDecisionValue::Deny,
-                ApprovalDecisionKind::Cancelled => ApprovalDecisionValue::Cancel,
-            }
-        })
-    }
-
-    pub(super) fn scope(&self) -> devo_protocol::ApprovalScopeValue {
-        use devo_protocol::native::item::ApprovalScope;
-        match self.decision.as_ref().map(|decision| decision.scope) {
-            Some(ApprovalScope::Once) => devo_protocol::ApprovalScopeValue::Once,
-            Some(ApprovalScope::Turn) => devo_protocol::ApprovalScopeValue::Turn,
-            Some(ApprovalScope::Session) => devo_protocol::ApprovalScopeValue::Session,
-            Some(ApprovalScope::PathPrefix) => devo_protocol::ApprovalScopeValue::PathPrefix,
-            Some(ApprovalScope::Host) => devo_protocol::ApprovalScopeValue::Host,
-            Some(ApprovalScope::Tool) => devo_protocol::ApprovalScopeValue::Tool,
-            Some(ApprovalScope::CommandPrefix) => devo_protocol::ApprovalScopeValue::CommandPrefix,
-            Some(ApprovalScope::CommandPrefixPersist) => {
-                devo_protocol::ApprovalScopeValue::CommandPrefixPersist
-            }
-            Some(ApprovalScope::PathPrefixPersist) => {
-                devo_protocol::ApprovalScopeValue::PathPrefixPersist
-            }
-            Some(ApprovalScope::HostPersist) => devo_protocol::ApprovalScopeValue::HostPersist,
-            None => devo_protocol::ApprovalScopeValue::Once,
-        }
-    }
-}
-
-/// Latest approval items per approval id. Later revisions win.
-pub(super) fn latest_waiting_approvals(
-    items: &[ItemEnvelope],
-    checkpoints: &std::collections::HashMap<
-        String,
-        devo_core::TurnApprovalCheckpointRecordedRecord,
-    >,
-) -> Vec<RecoveredWaitingApproval> {
-    let mut latest: HashMap<String, &ItemEnvelope> = HashMap::new();
+/// A process restart loses every receiver. Close only the last revision
+/// of each interaction in this session, including old shared child journals.
+pub(super) fn expired_controls(session: SessionId, items: &[ItemEnvelope]) -> Vec<ItemEnvelope> {
+    let mut latest = HashMap::new();
     for item in items {
-        if let Item::Approval { approval_id, .. } = &item.item {
-            latest.insert(approval_id.clone(), item);
+        if item.session_id == session
+            && matches!(
+                item.item,
+                Item::UserInputRequest { .. } | Item::Approval { .. }
+            )
+        {
+            latest.insert(item.id, item);
         }
     }
-    latest
+    let mut interrupted = latest
         .into_values()
-        .filter_map(|item| {
-            let Item::Approval {
-                approval_id,
-                available_scopes,
-                decision,
-                ..
-            } = &item.item
-            else {
-                return None;
-            };
-            if item.state != ItemState::Waiting || decision.is_some() {
-                return None;
-            }
-            let owner_session_id = SessionId::from(item.session_id.as_str());
-            let turn_id = TurnId::from(item.turn_id.as_str());
-            let host_session_id = checkpoints
-                .get(approval_id)
-                .map(super::approval_checkpoint::host_session_id_from_checkpoint)
-                .unwrap_or(owner_session_id);
-            Some(RecoveredWaitingApproval {
-                approval_id: approval_id.clone(),
-                host_session_id,
-                owner_session_id,
-                turn_id,
-                available_scopes: available_scopes.clone(),
-                persisted: crate::execution::PersistedLivingItem {
-                    item_id: item.id,
-                    seq: item.seq,
-                    created_at: item.created_at,
-                },
-                decision: None,
-            })
+        .filter(|item| item.state == ItemState::Waiting)
+        .map(|item| ItemEnvelope {
+            state: ItemState::Interrupted,
+            revision: item.revision + 1,
+            updated_at: Utc::now(),
+            ..item.clone()
         })
-        .collect()
-}
-
-pub(super) fn latest_decided_approvals(
-    items: &[ItemEnvelope],
-    checkpoints: &std::collections::HashMap<
-        String,
-        devo_core::TurnApprovalCheckpointRecordedRecord,
-    >,
-) -> Vec<RecoveredWaitingApproval> {
-    let mut latest: HashMap<String, &ItemEnvelope> = HashMap::new();
-    for item in items {
-        if let Item::Approval { approval_id, .. } = &item.item {
-            latest.insert(approval_id.clone(), item);
-        }
-    }
-    latest
-        .into_values()
-        .filter_map(|item| {
-            let Item::Approval {
-                approval_id,
-                available_scopes,
-                decision,
-                ..
-            } = &item.item
-            else {
-                return None;
-            };
-            let decision = decision.clone()?;
-            let owner_session_id = SessionId::from(item.session_id.as_str());
-            let turn_id = TurnId::from(item.turn_id.as_str());
-            let host_session_id = checkpoints
-                .get(approval_id)
-                .map(super::approval_checkpoint::host_session_id_from_checkpoint)
-                .unwrap_or(owner_session_id);
-            Some(RecoveredWaitingApproval {
-                approval_id: approval_id.clone(),
-                host_session_id,
-                owner_session_id,
-                turn_id,
-                available_scopes: available_scopes.clone(),
-                persisted: crate::execution::PersistedLivingItem {
-                    item_id: item.id,
-                    seq: item.seq,
-                    created_at: item.created_at,
-                },
-                decision: Some(decision),
-            })
-        })
-        .collect()
-}
-
-pub(super) struct RecoveredWaitingUserInput {
-    pub request_id: String,
-    pub owner_session_id: SessionId,
-    pub turn_id: TurnId,
-    pub questions: Vec<devo_protocol::RequestUserInputQuestion>,
-    pub persisted: crate::execution::PersistedLivingItem,
-}
-
-/// Latest unanswered `UserInputRequest` per request id. Later revisions win,
-/// so a completed/interrupted answer is not resurrected after restart.
-pub(super) fn latest_waiting_user_inputs(items: &[ItemEnvelope]) -> Vec<RecoveredWaitingUserInput> {
-    let mut latest: HashMap<String, &ItemEnvelope> = HashMap::new();
-    for item in items {
-        if let Item::UserInputRequest { request_id, .. } = &item.item {
-            latest.insert(request_id.clone(), item);
-        }
-    }
-    latest
-        .into_values()
-        .filter_map(|item| {
-            let Item::UserInputRequest {
-                request_id,
-                questions,
-                answers,
-                ..
-            } = &item.item
-            else {
-                return None;
-            };
-            if item.state != ItemState::Waiting || answers.is_some() {
-                return None;
-            }
-            let owner_session_id = SessionId::from(item.session_id.as_str());
-            let turn_id = TurnId::from(item.turn_id.as_str());
-            Some(RecoveredWaitingUserInput {
-                request_id: request_id.clone(),
-                owner_session_id,
-                turn_id,
-                questions: protocol_questions(questions),
-                persisted: crate::execution::PersistedLivingItem {
-                    item_id: item.id,
-                    seq: item.seq,
-                    created_at: item.created_at,
-                },
-            })
-        })
-        .collect()
-}
-
-fn protocol_questions(questions: &[UserQuestion]) -> Vec<devo_protocol::RequestUserInputQuestion> {
-    questions
-        .iter()
-        .map(|question| devo_protocol::RequestUserInputQuestion {
-            id: question.id.clone(),
-            header: question.header.clone(),
-            question: question.question.clone(),
-            is_other: question.is_other,
-            is_secret: question.is_secret,
-            options: question.options.as_ref().map(|options| {
-                options
-                    .iter()
-                    .map(|option| devo_protocol::RequestUserInputOption {
-                        label: option.label.clone(),
-                        description: option.description.clone(),
-                    })
-                    .collect()
-            }),
-        })
-        .collect()
+        .collect::<Vec<_>>();
+    interrupted.sort_by_key(|item| item.seq);
+    interrupted
 }
 
 pub(super) fn native_questions(
@@ -648,101 +296,31 @@ mod tests {
     }
 
     #[test]
-    fn latest_waiting_user_inputs_keeps_unanswered_waiting_items() {
-        let session_id = SessionId::new();
-        let turn_id = TurnId::new();
-        let waiting = waiting_envelope(
-            "question-1",
-            session_id,
-            turn_id,
-            1,
-            ItemState::Waiting,
-            None,
-        );
-        let recovered = latest_waiting_user_inputs(&[waiting]);
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].request_id, "question-1");
-        assert_eq!(recovered[0].owner_session_id, session_id);
-        assert_eq!(recovered[0].turn_id, turn_id);
-        assert_eq!(recovered[0].questions[0].id, "environment");
-    }
-
-    #[test]
-    fn latest_waiting_user_inputs_drops_later_completed_revisions() {
-        let session_id = SessionId::new();
-        let turn_id = TurnId::new();
-        let waiting = waiting_envelope(
-            "question-1",
-            session_id,
-            turn_id,
-            1,
-            ItemState::Waiting,
-            None,
-        );
-        let completed = waiting_envelope(
-            "question-1",
-            session_id,
-            turn_id,
-            2,
-            ItemState::Completed,
-            Some(serde_json::json!({ "environment": { "answers": ["Local"] } })),
-        );
+    fn restart_expires_only_the_last_waiting_revision_in_this_session() {
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        let question = waiting_envelope("q1", session, turn, 1, ItemState::Waiting, None);
+        let answered = ItemEnvelope {
+            state: ItemState::Completed,
+            revision: 2,
+            ..question.clone()
+        };
+        let other = waiting_envelope("q1", SessionId::new(), turn, 1, ItemState::Waiting, None);
+        let second = waiting_envelope("q1", session, turn, 1, ItemState::Waiting, None);
+        let mut history = vec![question, answered, other, second.clone()];
+        let expired = expired_controls(session, &history);
+        assert_eq!(expired.len(), 1);
         assert_eq!(
-            latest_waiting_user_inputs(&[waiting, completed])
-                .iter()
-                .map(|item| item.request_id.as_str())
-                .collect::<Vec<_>>(),
-            Vec::<&str>::new()
+            expired[0],
+            ItemEnvelope {
+                state: ItemState::Interrupted,
+                revision: 2,
+                updated_at: expired[0].updated_at,
+                ..second
+            }
         );
-    }
-
-    fn waiting_approval_envelope(
-        approval_id: &str,
-        session_id: SessionId,
-        turn_id: TurnId,
-        state: ItemState,
-        decision: Option<ApprovalDecision>,
-    ) -> ItemEnvelope {
-        let now = Utc::now();
-        // test fixture: bare UUID wire form via from_legacy_uuid
-        ItemEnvelope {
-            id: NativeItemId::new(),
-            session_id,
-            turn_id,
-            seq: 1,
-            revision: 1,
-            created_at: now,
-            updated_at: now,
-            state,
-            item: Item::Approval {
-                approval_id: approval_id.to_string(),
-                target_item_id: None,
-                action_summary: "Run command".to_string(),
-                justification: String::new(),
-                resource: Some("ShellExec".to_string()),
-                available_scopes: vec!["once".to_string()],
-                command_pattern: None,
-                command_prefix: None,
-                target: None,
-                decision,
-            },
-            parent_id: None,
-        }
-    }
-
-    #[test]
-    fn latest_waiting_approvals_keeps_unanswered_waiting_items() {
-        let session_id = SessionId::new();
-        let turn_id = TurnId::new();
-        let waiting =
-            waiting_approval_envelope("approval-1", session_id, turn_id, ItemState::Waiting, None);
-        assert_eq!(
-            latest_waiting_approvals(&[waiting], &std::collections::HashMap::new())
-                .iter()
-                .map(|item| item.approval_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["approval-1"]
-        );
+        history.extend(expired);
+        assert_eq!(expired_controls(session, &history), Vec::new());
     }
 
     #[test]

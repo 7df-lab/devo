@@ -465,7 +465,6 @@ impl ToolRuntime {
             budgets: self.execution_options.budgets,
             cancel_token: self.execution_options.cancel_token.clone(),
             agent_scope: self.context.agent_scope,
-            collaboration_mode: self.context.collaboration_mode,
             agent_coordinator: self.context.agent_coordinator.clone(),
             client_filesystem: self.context.client_filesystem.clone(),
             file_read_ledger: Some(Arc::clone(&self.context.file_read_ledger)),
@@ -613,7 +612,6 @@ impl ToolRuntime {
                     output.structured_status,
                     crate::contracts::ToolTerminalStatus::Failed(_)
                         | crate::contracts::ToolTerminalStatus::Denied { .. }
-                        | crate::contracts::ToolTerminalStatus::BlockedByMode { .. }
                 );
                 let result = ToolCallResult {
                     output_artifacts: output.output_artifacts,
@@ -847,7 +845,6 @@ pub struct ToolRuntimeContext {
     pub turn_id: Option<TurnId>,
     pub cwd: PathBuf,
     pub agent_scope: ToolAgentScope,
-    pub collaboration_mode: devo_protocol::CollaborationMode,
     pub agent_coordinator: Option<Arc<dyn AgentToolCoordinator>>,
     pub client_filesystem: Option<Arc<dyn ClientFilesystem>>,
     pub file_read_ledger: Arc<FileReadLedger>,
@@ -858,7 +855,7 @@ pub struct ToolRuntimeContext {
     /// Active sandbox profile name for child processes spawned by tools.
     pub sandbox_profile: Option<String>,
     /// Live sandbox profile handle shared with the session's settings
-    /// override channel (L2-DES-CONV-002 Phase 3). When present, each tool
+    /// override channel ( Phase 3). When present, each tool
     /// call reads the profile from this handle instead of the turn-start
     /// snapshot in `sandbox_profile`, so a mid-turn settings change takes
     /// effect at the next spawn.
@@ -894,7 +891,6 @@ impl Default for ToolRuntimeContext {
             turn_id: None,
             cwd: PathBuf::new(),
             agent_scope: ToolAgentScope::default(),
-            collaboration_mode: devo_protocol::CollaborationMode::default(),
             agent_coordinator: None,
             client_filesystem: None,
             file_read_ledger: Arc::new(FileReadLedger::new()),
@@ -921,7 +917,6 @@ impl std::fmt::Debug for ToolRuntimeContext {
             .field("turn_id", &self.turn_id)
             .field("cwd", &self.cwd)
             .field("agent_scope", &self.agent_scope)
-            .field("collaboration_mode", &self.collaboration_mode)
             .field(
                 "agent_coordinator",
                 &self.agent_coordinator.as_ref().map(|_| "<configured>"),

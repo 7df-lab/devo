@@ -30,7 +30,7 @@ prompts and command-like triggers:
 | `/status` | Add a session status block to the transcript. |
 | `@` | Open fuzzy search for files, skills, and MCP resources. |
 | `!` | Enter or use shell mode. |
-| `Shift+Tab` | Toggle Build mode and Plan Mode. |
+| `/plan <task>` | Ask the bundled plan skill for a proposal. |
 
 Some configuration actions are blocked while Devo is generating. For example,
 changing the model, permissions, theme, session, or compaction state waits until
@@ -45,7 +45,6 @@ status-line configuration, it can show:
 - model name with reasoning effort;
 - current workspace;
 - token usage and context pressure;
-- active mode;
 - permission state;
 - live task status.
 

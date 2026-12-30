@@ -424,6 +424,9 @@ impl ServerRuntime {
             "command/exec/terminate" => {
                 Some(Box::pin(self.handle_command_exec_terminate(connection_id, id?, params)).await)
             }
+            "session/recover" => {
+                Some(Box::pin(self.handle_session_recover(connection_id, id?, params)).await)
+            }
             "turn/resume" => {
                 Some(Box::pin(self.handle_turn_resume(connection_id, id?, params)).await)
             }
@@ -1029,9 +1032,20 @@ impl ServerRuntime {
             connection_id,
             request_id,
         );
-        if !enqueue_outbound(&outbound_tx, frame, "connection_requests").await {
-            pending_request.remove().await;
-            return Err("client connection closed before request was sent".to_string());
+        // A reattached controller can be backpressured while the owning
+        // tool is cancelled. Do not enqueue an expired prompt after Stop.
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                pending_request.remove().await;
+                return Err("client request cancelled".to_string());
+            }
+            sent = enqueue_outbound(&outbound_tx, frame, "connection_requests") => {
+                if !sent {
+                    pending_request.remove().await;
+                    return Err("client connection closed before request was sent".to_string());
+                }
+            }
         }
         if let Some(enqueued_tx) = enqueued_tx {
             let _ = enqueued_tx.send(());
@@ -1256,7 +1270,6 @@ fn notification_delivery_policy(notification: &ServerNotification) -> OutboundDe
         ServerNotification::ItemAssistantMessageDelta(_)
         | ServerNotification::ItemReasoningDelta(_)
         | ServerNotification::ItemCommandExecutionOutputDelta(_)
-        | ServerNotification::ItemPlanDelta(_)
         | ServerNotification::TurnUsageUpdated { .. }
         | ServerNotification::ContextUsageUpdated { .. }
         | ServerNotification::WorkspaceChangesUpdated(_)

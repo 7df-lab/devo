@@ -146,25 +146,30 @@ async fn invalid_queued_child_binding_does_not_strand_next_valid_input() -> Resu
         Utc::now(),
     );
     let valid_id = valid.id;
-    handle.enqueue_pending_turn_input(invalid).await;
-    handle.enqueue_pending_turn_input(valid).await;
-    // Snapshot is a mailbox barrier ensuring both enqueues precede completion.
     let snapshot = handle
         .turn_reservation_snapshot()
         .await
         .context("queued snapshot")?;
+    for item in [invalid, valid] {
+        assert!(runtime.persist_inbox_item(
+            &snapshot,
+            &item,
+            crate::db::AdmissionEffect::Preserve,
+            crate::runtime::inbox::InboxDestination::Waiting,
+        )?);
+    }
     assert_eq!(snapshot.pending_turn_queue.lock().expect("queue").len(), 2);
     provider.release.add_permits(1);
 
-    let (removed, drained) = tokio::time::timeout(Duration::from_secs(/*secs*/ 15), async {
+    let (removed, dequeued) = tokio::time::timeout(Duration::from_secs(/*secs*/ 15), async {
         let mut completed = 0;
         let mut removed = false;
-        let mut drained = false;
+        let mut dequeued = false;
         while let Some(event) = notifications.recv().await {
             if event["method"] == "queue/updated" {
                 removed |= event["params"]["change"] == "removed"
                     && event["params"]["queueItemId"] == json!(invalid_id);
-                drained |= event["params"]["change"] == "drained"
+                dequeued |= event["params"]["change"] == "dequeued"
                     && event["params"]["queueItemId"] == json!(valid_id);
             }
             if event["method"] == "turn/completed"
@@ -172,7 +177,7 @@ async fn invalid_queued_child_binding_does_not_strand_next_valid_input() -> Resu
             {
                 completed += 1;
                 if completed == 2 {
-                    return Ok::<_, anyhow::Error>((removed, drained));
+                    return Ok::<_, anyhow::Error>((removed, dequeued));
                 }
             }
         }
@@ -180,11 +185,11 @@ async fn invalid_queued_child_binding_does_not_strand_next_valid_input() -> Resu
     })
     .await
     .context("queue did not advance past rejected binding")??;
-    assert_eq!((removed, drained), (true, true));
+    assert_eq!((removed, dequeued), (true, true));
     let snapshot = handle
         .turn_reservation_snapshot()
         .await
-        .context("drained snapshot")?;
+        .context("dequeued snapshot")?;
     assert!(
         snapshot
             .pending_turn_queue

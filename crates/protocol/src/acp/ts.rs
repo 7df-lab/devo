@@ -183,7 +183,6 @@ pub fn generate_protocol_typescript() -> String {
     push_decl::<SessionId>(&cfg, &mut output);
     push_decl::<TurnId>(&cfg, &mut output);
     push_decl::<ItemId>(&cfg, &mut output);
-    push_decl::<QueueItemId>(&cfg, &mut output);
 
     push_decl::<SessionTitleState>(&cfg, &mut output);
     push_decl::<SessionTitleFinalSource>(&cfg, &mut output);
@@ -281,7 +280,6 @@ export type SubscriptionUnsubscribeParams = { subscriptionId: SubscriptionId, };
     push_decl::<TurnFailureReason>(&cfg, &mut output);
     push_decl::<native::item::UserInput>(&cfg, &mut output);
     push_decl::<native::item::ImageDetail>(&cfg, &mut output);
-    push_decl::<CollaborationMode>(&cfg, &mut output);
     push_decl::<TurnExecutionMode>(&cfg, &mut output);
     push_decl::<TurnStartParams>(&cfg, &mut output);
     native_types::append_turn_types(&cfg, &mut output);
@@ -291,7 +289,9 @@ export type SubscriptionUnsubscribeParams = { subscriptionId: SubscriptionId, };
     push_decl::<crate::native::rpc_turn::TurnRecoveryReadParams>(&cfg, &mut output);
     push_decl::<crate::native::rpc_turn::TurnRecoveryReadResult>(&cfg, &mut output);
     push_decl::<crate::native::rpc_turn::TurnResumeParams>(&cfg, &mut output);
+    push_decl::<crate::native::rpc_turn::SessionRecoverParams>(&cfg, &mut output);
     push_decl::<crate::native::rpc_turn::TurnResumeResult>(&cfg, &mut output);
+    push_decl::<crate::native::rpc_turn::SessionRecoverResult>(&cfg, &mut output);
 
     push_decl::<TurnInputDisposition>(&cfg, &mut output);
     push_decl::<native::rpc_session::SessionInterruptScope>(&cfg, &mut output);
@@ -967,7 +967,9 @@ fn register_devo_protocol_schemas(
     schema::<crate::native::rpc_turn::TurnRecoveryReadParams>(schemas);
     schema::<crate::native::rpc_turn::TurnRecoveryReadResult>(schemas);
     schema::<crate::native::rpc_turn::TurnResumeParams>(schemas);
+    schema::<crate::native::rpc_turn::SessionRecoverParams>(schemas);
     schema::<crate::native::rpc_turn::TurnResumeResult>(schemas);
+    schema::<crate::native::rpc_turn::SessionRecoverResult>(schemas);
 
     schema::<TurnStartResult>(schemas);
     schema::<native::rpc_session::SessionInterruptScope>(schemas);
@@ -1072,6 +1074,10 @@ fn register_devo_protocol_schemas(
     native_method::<ContextUsageReadParams, ContextUsageReadResult>(methods, "context/usage/read");
     native_method::<CommandExecParams, CommandExecResult>(methods, "command/exec");
     native_method::<TurnStartParams, TurnStartResult>(methods, "turn/start");
+    native_method::<
+        crate::native::rpc_turn::SessionRecoverParams,
+        crate::native::rpc_turn::SessionRecoverResult,
+    >(methods, "session/recover");
     native_method::<
         crate::native::rpc_turn::TurnResumeParams,
         crate::native::rpc_turn::TurnResumeResult,

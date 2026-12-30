@@ -5,10 +5,9 @@ import { ComposerStatusStack, type ComposerQueueItem } from "./composer-status-s
 function render(item: Partial<ComposerQueueItem>) {
 	return renderToStaticMarkup(<ComposerStatusStack
 		queueItems={[{ id: "queue-1", text: "queued text", status: "queued", ...item }]}
-		onEditQueueItem={() => {}}
+		onEditQueueItem={async () => true}
 		onRemoveQueueItem={() => {}}
 		onSteerQueueItem={() => {}}
-		onRetryQueueItem={() => {}}
 	/>)
 }
 
@@ -26,7 +25,7 @@ describe("composer queue row", () => {
 		expect(editButton).toContain('disabled=""')
 	})
 
-	test("a held entry disables dragging every row without disabling ordinary steering", () => {
+	test("FIFO rows permit delivery changes without supporting drag reorder", () => {
 		const html = renderToStaticMarkup(<ComposerStatusStack
 			queueItems={[
 				{ id: "held", text: "held", status: "queued", recoveryRequired: true },
@@ -34,17 +33,20 @@ describe("composer queue row", () => {
 			]}
 			onSteerQueueItem={() => {}}
 		/>)
-		expect(html.match(/draggable="false"/g)?.length).toBe(2)
 		expect(html).not.toContain('draggable="true"')
 		expect(html).toContain(">Steer</button>")
 	})
 
-	test("held recovery warns of prior effects, disables editing and dragging, and preserves retry and discard", () => {
+	test("held input warns about prior effects and cannot be retried as ordinary work", () => {
 		const html = render({ recoveryRequired: true })
 		expect(html).toContain("Prior effects may have occurred")
-		expect(html).toContain(">Retry</button>")
-		expect(html).toContain('draggable="false"')
+		expect(html).not.toContain(">Retry</button>")
+		expect(html).not.toContain(">Steer</button>")
 		expect(html.match(/<button[^>]*aria-label="Edit queued message"[^>]*>/)?.[0]).toContain('disabled=""')
-		expect(html.match(/<button[^>]*aria-label="Remove queued message"[^>]*>/)?.[0]).not.toContain('disabled=""')
+		expect(html.match(/<button[^>]*aria-label="Remove queued message"[^>]*>/)?.[0]).toContain('disabled=""')
+	})
+
+	test("locked commands cannot change delivery", () => {
+		expect(render({ deliveryLocked: true })).not.toContain(">Steer</button>")
 	})
 })

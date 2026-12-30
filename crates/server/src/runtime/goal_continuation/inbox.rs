@@ -58,10 +58,10 @@ impl ServerRuntime {
                     }),
                 );
             let admitted = match self.persist_inbox_item(
-                session_id,
-                reservation.ephemeral,
-                &reservation.pending_turn_queue,
+                &reservation,
                 &item,
+                crate::db::AdmissionEffect::Preserve,
+                crate::runtime::inbox::InboxDestination::Waiting,
             ) {
                 Ok(admitted) => admitted,
                 Err(error) => {
@@ -117,10 +117,7 @@ impl ServerRuntime {
                 return Err(());
             }
             if reservation.active_turn.is_some()
-                || self
-                    .session_interactive
-                    .has_pending_interactive(session_id)
-                    .await
+                || self.session_interactive.has_pending_interactive(session_id)
             {
                 return Err(());
             }
@@ -129,8 +126,7 @@ impl ServerRuntime {
                 marker.get("goalId") == Some(&serde_json::json!(candidate.goal_id))
                     && marker.get("updatedAt")
                         == Some(&serde_json::json!(candidate.goal.updated_at))
-            }) && session_handle.collaboration_mode().await
-                != Some(devo_protocol::CollaborationMode::Plan);
+            });
             let waiting = candidate.as_ref().is_some_and(|candidate| {
                 self.defer_goal_for_background_work(
                     session_id,
@@ -270,7 +266,6 @@ impl ServerRuntime {
                         variant: turn_config.variant.clone(),
                         reasoning_effort: resolved_request.effective_reasoning_effort,
                     },
-                    collaboration_mode: None,
                     started_at: now,
                     completed_at: None,
                     error: None,
@@ -293,17 +288,28 @@ impl ServerRuntime {
                     return Err(());
                 };
                 if !reservation.ephemeral {
-                    match self.deps.db.claim_queue_steer(&session_id, &item, &turn_id) {
+                    match self
+                        .deps
+                        .db
+                        .begin_inbox_execution(&session_id, &item, &turn_id)
+                    {
                         Ok(true) => {}
                         Ok(false) => return Err(()),
                         Err(error) => {
-                            tracing::warn!(%session_id, %error, "failed to claim goal inbox input");
+                            tracing::warn!(%session_id, %error, "failed to authorize goal continuation");
                             return Err(());
                         }
                     }
                 }
                 queue.remove(index);
             }
+            self.broadcast_queue_updated(
+                session_id,
+                devo_protocol::native::queue::QueueChange::Dequeued,
+                item.id,
+                Some(turn_id),
+            )
+            .await;
             session_handle
                 .begin_runtime_turn(runtime_turn.clone(), turn_config.clone())
                 .await;
@@ -321,8 +327,6 @@ impl ServerRuntime {
             {
                 self.clear_goal_continuation_turn_reservation(&session_handle, turn_id)
                     .await;
-                self.restore_claimed_inbox_head_locked(session_id, item.clone(), turn_id)
-                    .await;
                 return Err(());
             }
 
@@ -338,8 +342,6 @@ impl ServerRuntime {
                 );
                 self.clear_goal_continuation_turn_reservation(&session_handle, turn_id)
                     .await;
-                self.restore_claimed_inbox_head_locked(session_id, item.clone(), turn_id)
-                    .await;
                 return Err(());
             }
             if !goal_continuation_turn_still_current(
@@ -353,18 +355,9 @@ impl ServerRuntime {
             {
                 self.clear_goal_continuation_turn_reservation(&session_handle, turn_id)
                     .await;
-                self.restore_claimed_inbox_head_locked(session_id, item.clone(), turn_id)
-                    .await;
                 return Err(());
             }
 
-            self.broadcast_queue_updated(
-                session_id,
-                devo_protocol::native::queue::QueueChange::Drained,
-                item.id,
-                Some(turn_id),
-            )
-            .await;
             self.broadcast_notification(
                 devo_protocol::native::event::ServerNotification::session_status_changed(
                     session_id,
@@ -384,8 +377,6 @@ impl ServerRuntime {
             {
                 self.clear_goal_continuation_turn_reservation(&session_handle, turn_id)
                     .await;
-                self.restore_claimed_inbox_head_locked(session_id, item.clone(), turn_id)
-                    .await;
                 return Err(());
             }
             self.broadcast_notification(
@@ -404,8 +395,6 @@ impl ServerRuntime {
             .await
             {
                 self.clear_goal_continuation_turn_reservation(&session_handle, turn_id)
-                    .await;
-                self.restore_claimed_inbox_head_locked(session_id, item.clone(), turn_id)
                     .await;
                 return Err(());
             }
@@ -438,17 +427,13 @@ impl ServerRuntime {
                                     session_id: spawn_session_id,
                                     turn: task_turn,
                                     turn_config: task_turn_config,
-                                    display_input: String::new(),
-                                    client_user_message_id: None,
+                                    input_item_id: None,
                                     input: String::new(),
                                     input_messages: Vec::new(),
                                     input_images: Vec::new(),
-                                    input_image_paths: Vec::new(),
-                                    collaboration_mode: devo_protocol::CollaborationMode::Build,
                                     input_mode: TurnInputMode::HiddenGoalContinuation {
                                         goal: task_goal,
                                     },
-                                    user_message_already_emitted: false,
                                 })
                                 .await;
                         });
@@ -461,8 +446,6 @@ impl ServerRuntime {
             };
             if !task_started {
                 self.clear_goal_continuation_turn_reservation(&session_handle, turn_id)
-                    .await;
-                self.restore_claimed_inbox_head_locked(session_id, item.clone(), turn_id)
                     .await;
             }
             Ok(Some(task_started))

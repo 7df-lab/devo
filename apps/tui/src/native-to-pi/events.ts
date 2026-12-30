@@ -78,7 +78,6 @@ const STREAM_METHODS = new Set([
   "item/reasoning/delta",
   "item/commandExecution/outputDelta",
   "item/toolCall/inputDelta",
-  "item/plan/delta",
 ]);
 
 export function isNativeStreamMethod(method: string): boolean {
@@ -616,27 +615,29 @@ function itemEnvelopeFromParams(p: Record<string, unknown>): Record<string, unkn
   return p;
 }
 
-/**
- * The approval id a notification resolves, if any: an Approval item that has
- * reached a decision. When one client answers a fanned-out permission
- * request, every other client holding an open dialog for the same approval
- * needs to dismiss it (the server takes the first answer and never responds
- * to the losers' requests).
- */
-export function approvalResolutionFromNotification(method: string, params: unknown): string | null {
-  if (method !== "item/completed" && method !== "item/updated") {
-    return null;
-  }
+/** Terminal items close live dialogs, including interruption without an answer. */
+export function resolvedInteractionFromNotification(
+  method: string,
+  params: unknown,
+): { type: "approval_resolved" | "server_request_resolved"; id: string } | null {
   const p = (params && typeof params === "object" ? params : {}) as Record<string, unknown>;
-  const envelope = itemEnvelopeFromParams(p);
-  const item = (envelope.item ?? envelope) as
-    | { type?: unknown; approvalId?: unknown; approval_id?: unknown; decision?: unknown }
-    | null;
-  if (!item || typeof item !== "object" || String(item.type) !== "approval" || item.decision == null) {
-    return null;
+  if (method === "serverRequest/resolved") {
+    const id = p.requestId ?? p.request_id;
+    return typeof id === "string" && id ? { type: "server_request_resolved", id } : null;
   }
-  const approvalId = item.approvalId ?? item.approval_id;
-  return typeof approvalId === "string" && approvalId ? approvalId : null;
+  if (method !== "item/completed" && method !== "item/updated") return null;
+  const envelope = itemEnvelopeFromParams(p);
+  const item = (envelope.item ?? envelope) as Record<string, unknown>;
+  const expired = envelope.state === "interrupted" || envelope.state === "failed";
+  if (item.type === "approval" && (item.decision != null || expired)) {
+    const id = item.approvalId ?? item.approval_id;
+    if (typeof id === "string" && id) return { type: "approval_resolved", id };
+  }
+  if (item.type === "userInputRequest" && (item.answers != null || expired)) {
+    const id = item.requestId ?? item.request_id;
+    if (typeof id === "string" && id) return { type: "server_request_resolved", id };
+  }
+  return null;
 }
 
 /** Expand one Native notification into zero or more InteractiveMode session events. */
@@ -783,17 +784,6 @@ export function nativeNotificationToPiEvents(
 
   if (method === "item/commandExecution/outputDelta") {
     return projectCommandExecutionOutputDelta(p, state.tools);
-  }
-
-  if (method === "item/plan/delta") {
-    return [
-      {
-        type: "session_lifecycle",
-        action: "plan_delta",
-        itemId: p.itemId ?? p.item_id,
-        delta: p.delta ?? p.text,
-      },
-    ];
   }
 
   // ── User bash (command/exec) ──

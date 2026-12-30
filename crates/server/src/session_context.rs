@@ -64,7 +64,7 @@ use crate::load_server_provider;
 use devo_protocol::native::item::UserInput;
 
 pub(crate) struct SessionRuntimeContext {
-    pub(crate) provider: Arc<dyn ModelProviderSDK>,
+    provider: Arc<dyn ModelProviderSDK>,
     /// Live provider router. Wrapped so provider connection changes (provider
     /// upsert/disconnect, OAuth login) can swap the Arc for the next turn the
     /// same way `registry` does for tools: sessions capture the router at
@@ -199,6 +199,8 @@ impl SessionRuntimeContext {
             .expect("tool registry mutex should not be poisoned") = registry;
     }
 
+    /// Exposes the process router for provider-level operations such as hosted
+    /// web capability probes, which do not belong to a specific session.
     pub(crate) fn provider_router(&self) -> Arc<dyn ProviderRouter> {
         Arc::clone(
             &self
@@ -523,7 +525,25 @@ impl SessionRuntimeContext {
         }))
     }
 
-    pub(crate) fn provider_for_route(&self, route: ProviderRoute) -> Arc<dyn ModelProviderSDK> {
+    #[cfg(test)]
+    pub(crate) fn default_provider_for_tests(&self) -> &Arc<dyn ModelProviderSDK> {
+        &self.provider
+    }
+
+    /// Review and cell watch use the original default adapter, including when
+    /// a workspace has installed a custom router for turn requests.
+    pub(crate) fn metered_default_provider(
+        &self,
+        ledger: &crate::usage_ledger::UsageLedger,
+        call: crate::usage_ledger::MeteredCall,
+    ) -> Arc<crate::usage_ledger::MeteredProvider> {
+        ledger.metered_provider(Arc::clone(&self.provider), call)
+    }
+
+    /// Resolves an underlying provider for a route. Session-bound model calls
+    /// must pass this provider through `UsageLedger::metered_provider` before
+    /// invoking it.
+    pub(crate) fn raw_provider_for_route(&self, route: ProviderRoute) -> Arc<dyn ModelProviderSDK> {
         let provider_name = match &route {
             ProviderRoute::Default => self.provider.name().to_owned(),
             ProviderRoute::Connection { provider_id, .. } => provider_id.clone(),

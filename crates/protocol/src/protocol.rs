@@ -93,7 +93,7 @@ pub enum ProtocolErrorCode {
     /// value, or unknown stream); the client must re-snapshot (08 §4).
     #[error("CursorExpired")]
     CursorExpired,
-    /// The addressed queue entry is no longer queued (drained, removed, or
+    /// The addressed queue entry is no longer queued (dequeued, removed, or
     /// never existed) — `session/queue/*` (01 §4.3).
     #[error("QueueItemNotFound")]
     QueueItemNotFound,

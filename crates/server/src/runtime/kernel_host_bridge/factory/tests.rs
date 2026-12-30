@@ -1,7 +1,6 @@
 use super::*;
 use crate::runtime::kernel_host::dispatch_host_request_with_bridge;
 use devo_core::tools::PermissionChecker;
-use devo_protocol::CollaborationMode;
 use pretty_assertions::assert_eq;
 
 const RUN: &str = "0123456789abcdef0123456789abcdef";
@@ -46,19 +45,10 @@ async fn dispatch_roundtrip_and_session_isolation() {
 }
 
 #[tokio::test]
-async fn plan_reads_and_denied_save_create_nothing() {
+async fn reads_and_denied_save_create_nothing() {
     let home = tempfile::tempdir().unwrap();
     let mut bridge = HostBridge::for_tests("ses_00000000-0000-0000-0000-000000000001");
     bridge.session_dir = Some(home.path().to_path_buf());
-    bridge.collaboration_mode = CollaborationMode::Plan;
-    assert_eq!(
-        dispatch_host_request_with_bridge(
-            &bridge,
-            json!({"type":"factory.save","run_id":RUN,"expected_revision":0,"snapshot":snapshot()})
-        )
-        .await,
-        json!({"status":"error","error":"denied: factory.save blocked in Plan mode"})
-    );
     assert_eq!(
         dispatch_host_request_with_bridge(&bridge, json!({"type":"factory.list"})).await,
         json!({"status":"ok","result":{"runs":[]}})
@@ -68,7 +58,6 @@ async fn plan_reads_and_denied_save_create_nothing() {
             .await["status"],
         "error"
     );
-    bridge.collaboration_mode = CollaborationMode::Build;
     bridge.permission = PermissionChecker::new(|_| Box::pin(async { Err("test denial".into()) }));
     assert_eq!(
         dispatch_host_request_with_bridge(

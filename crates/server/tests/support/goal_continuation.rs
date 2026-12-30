@@ -342,34 +342,6 @@ pub async fn start_session(
     ))
 }
 
-pub async fn set_session_mode(
-    runtime: &Arc<ServerRuntime>,
-    connection_id: u64,
-    session_id: devo_protocol::SessionId,
-    mode: &str,
-) -> Result<()> {
-    let response = runtime
-        .handle_incoming(
-            connection_id,
-            serde_json::json!({
-                "id": 7,
-                "method": "session/metadata/update",
-                "params": {
-                    "sessionId": session_id,
-                    "expectedVersion": 0,
-                    "settings": { "mode": mode }
-                }
-            }),
-        )
-        .await
-        .context("session/metadata/update mode response")?;
-    if response.get("error").is_some() {
-        anyhow::bail!("session/metadata/update failed: {response}");
-    }
-    tokio::time::sleep(Duration::from_millis(/*millis*/ 25)).await;
-    Ok(())
-}
-
 pub async fn create_goal(
     runtime: &Arc<ServerRuntime>,
     connection_id: u64,

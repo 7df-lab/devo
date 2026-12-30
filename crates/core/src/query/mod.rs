@@ -23,6 +23,7 @@ pub use event::QueryOptions;
 pub use event::SharedLastModelRequest;
 pub use event::SharedLiveGoal;
 pub use event::SharedLiveTurnSettings;
+pub use pending_input::resolved_user_input;
 
 pub(crate) use event::emit_query_event;
 pub use prompt_estimate::RawContextBreakdown;
@@ -328,6 +329,8 @@ pub async fn query(
     on_event: Option<EventCallback>,
     options: QueryOptions,
 ) -> Result<(), AgentError> {
+    let mut reserved_tool_ids = std::collections::HashSet::new();
+    let mut incorporated_input_ids = Vec::new();
     let mut turn_user_inputs: Vec<_> = options
         .turn_user_inputs
         .into_iter()
@@ -346,7 +349,9 @@ pub async fn query(
             session.end_turn();
             return Ok(());
         }
-        if !replay.turn_input_indices.is_empty() {
+        reserved_tool_ids = replay.reserved_tool_ids();
+        incorporated_input_ids = replay.incorporated_input_ids;
+        if replay.has_checkpoint && !replay.turn_input_indices.is_empty() {
             turn_user_inputs = replay
                 .turn_input_indices
                 .iter()
@@ -360,11 +365,12 @@ pub async fn query(
                 .collect::<Result<_, _>>()?;
         }
     }
+    incorporated_input_ids.extend(options.incorporated_input_ids);
     if turn_user_inputs.is_empty() {
         // Standalone callers can enter the loop with several user parts followed by tool results.
         let messages = session.prompt_source_messages();
         let messages = messages
-            .strip_suffix(options.recovery_user_inputs.as_slice())
+            .strip_suffix(options.uncheckpointed_user_inputs.as_slice())
             .unwrap_or(messages);
         let is_human = crate::history::compaction::is_user_message;
         if let Some(last) = messages.iter().rposition(is_human) {
@@ -382,7 +388,7 @@ pub async fn query(
     }
     turn_user_inputs.extend(
         options
-            .recovery_user_inputs
+            .uncheckpointed_user_inputs
             .into_iter()
             .flat_map(crate::response_item::message_to_response_items),
     );
@@ -462,7 +468,7 @@ pub async fn query(
     const IDENTICAL_BATCH_NOTICE_INTERVAL: u32 = 5;
     let mut continuation_policy =
         TurnContinuationPolicy::for_models(&turn_config.model.slug, &turn_config.request_model);
-    // Live settings override (L2-DES-CONV-002 Phase 4): the active config
+    // Live settings override ( Phase 4): the active config
     // starts as the turn-start snapshot and is re-applied per iteration when
     // the shared generation advances.
     let mut active_turn_config = turn_config.clone();
@@ -497,6 +503,12 @@ pub async fn query(
         }
         let pending = session.take_turn_pending_input();
 
+        incorporated_input_ids.extend(pending.iter().filter_map(|input| match input.kind {
+            devo_protocol::PendingInputKind::UserText { .. }
+            | devo_protocol::PendingInputKind::UserInput { .. } => Some(input.id),
+            devo_protocol::PendingInputKind::ToolCallBlockedByHook { .. }
+            | devo_protocol::PendingInputKind::BudgetLimitSteering => None,
+        }));
         turn_user_inputs.extend(pending_input::push_pending_input(session, &pending));
 
         // Host goal changes must reach the checked-out working copy before
@@ -541,10 +553,9 @@ pub async fn query(
         let _turn_guard = turn_span.enter();
         info!("starting turn");
 
-        // Build system instructions from session-locked context plus the active mode.
+        // Build system instructions from the session-locked context and agent identity.
         let request_system = {
-            let mut system = session_context
-                .build_system_prompt_for_agent(session.collaboration_mode, &options.agent_identity);
+            let mut system = session_context.build_system_prompt_for_agent(&options.agent_identity);
             let base_len = system.len();
             if turn_config.web_search.is_provider() {
                 if !system.trim().is_empty() {
@@ -742,6 +753,7 @@ pub async fn query(
                     &on_event,
                     CompactionModelRequest {
                         turn_user_inputs: &turn_user_inputs,
+                        incorporated_input_ids: &incorporated_input_ids,
                         journal: options.journal.as_deref(),
                         provider: &compaction_provider,
                         accepted_prefix: accepted_prefix.as_ref(),
@@ -807,6 +819,7 @@ pub async fn query(
                     session,
                     history.items,
                     &turn_user_inputs,
+                    &incorporated_input_ids,
                 ))
                 .await
                 .map_err(AgentError::Provider)?;
@@ -859,6 +872,7 @@ pub async fn query(
                             &on_event,
                             CompactionModelRequest {
                                 turn_user_inputs: &turn_user_inputs,
+                                incorporated_input_ids: &incorporated_input_ids,
                                 journal: options.journal.as_deref(),
                                 provider: &compaction_provider,
                                 accepted_prefix: accepted_prefix.as_ref(),
@@ -960,6 +974,18 @@ pub async fn query(
             // History may retain partial text, but unfinished arguments and
             // provider reasoning payloads are never valid recovered input.
             assistant_content.retain(|block| matches!(block, ContentBlock::Text { .. }));
+        } else if options.journal.is_some()
+            && let Some(repeated) = tool_calls
+                .iter()
+                .find(|call| !reserved_tool_ids.insert(call.id.clone()))
+        {
+            // The journal accepts retries of the same fact. That acknowledgement
+            // cannot authorize executing a potentially side-effecting tool twice.
+            // Reject the whole batch before checkpointing the duplicate request.
+            let id = &repeated.id;
+            return Err(AgentError::Provider(anyhow::anyhow!(
+                "provider reused tool call ID {id} in this turn, refusing to repeat execution"
+            )));
         }
 
         if assistant_content_has_visible_content(&assistant_content) {
@@ -975,6 +1001,7 @@ pub async fn query(
                     session,
                     session.prompt_items(),
                     &turn_user_inputs,
+                    &incorporated_input_ids,
                 ))
                 .await
                 .map_err(AgentError::Provider)?;
@@ -1325,6 +1352,7 @@ pub async fn query(
                     session,
                     session.prompt_items(),
                     &turn_user_inputs,
+                    &incorporated_input_ids,
                 ))
                 .await
                 .map_err(AgentError::Provider)?;

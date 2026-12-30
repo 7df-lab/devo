@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use devo_core::{PendingInputItem, PendingInputKind};
+use devo_protocol::native::host_message::{HostMessageOrigin, HostMessageSource};
 use devo_protocol::{ModelRequest, ModelResponse, StreamEvent};
 use devo_provider::ModelProviderSDK;
 use pretty_assertions::assert_eq;
@@ -105,8 +106,13 @@ async fn wait_for_provider_start(started: &AtomicBool) -> Result<()> {
 async fn scheduled_message_count(
     runtime: &crate::runtime::ServerRuntime,
     session_id: devo_protocol::native::ids::SessionId,
-    client_user_message_id: &str,
+    occurrence_id: &str,
 ) -> Result<usize> {
+    let scheduled = |origin: &HostMessageOrigin| {
+        origin.source == HostMessageSource::Schedule
+            && origin.sender == session_id.as_str()
+            && origin.event_id == occurrence_id
+    };
     let mut count = 0;
     for queue_type in [crate::db::QueueType::Turn, crate::db::QueueType::Steer] {
         count += runtime
@@ -114,14 +120,7 @@ async fn scheduled_message_count(
             .db
             .list_pending(&session_id, queue_type)?
             .iter()
-            .filter(|item| {
-                item.metadata.as_ref().is_some_and(|metadata| {
-                    metadata
-                        .get("clientUserMessageId")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(client_user_message_id)
-                })
-            })
+            .filter(|item| item.host_message_origin().as_ref().is_some_and(scheduled))
             .count();
     }
     if let Ok(Some(rollout_path)) = runtime.resolve_rollout_path(&session_id).await {
@@ -133,9 +132,9 @@ async fn scheduled_message_count(
                 matches!(
                     &envelope.item,
                     devo_protocol::native::item::Item::UserMessage {
-                        client_user_message_id: Some(id),
+                        origin: Some(origin),
                         ..
-                    } if id == client_user_message_id
+                    } if scheduled(origin)
                 )
             })
             .count();
@@ -520,38 +519,21 @@ async fn schedule_outbox_preserves_uncertain_claim_after_restart_without_duplica
             .is_empty(),
         "durable admission transfers ownership to the inbox"
     );
-    let client_user_message_id = runtime
-        .deps
-        .db
-        .list_pending(&session_id, crate::db::QueueType::Turn)?
-        .iter()
-        .find_map(|item| {
-            item.host_message_origin()
-                .filter(|origin| {
-                    origin.source
-                        == devo_protocol::native::host_message::HostMessageSource::Schedule
-                })
-                .map(|origin| origin.event_id)
-        })
-        .context("scheduled inbox receipt")?;
-    assert_eq!(
-        scheduled_message_count(&runtime, session_id, &client_user_message_id).await?,
-        1
-    );
     let queued_item = runtime
         .deps
         .db
         .list_pending(&session_id, crate::db::QueueType::Turn)?
         .into_iter()
         .find(|item| {
-            item.metadata.as_ref().is_some_and(|metadata| {
-                metadata
-                    .get("clientUserMessageId")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(client_user_message_id.as_str())
-            })
+            item.host_message_origin()
+                .is_some_and(|origin| origin.source == HostMessageSource::Schedule)
         })
         .context("scheduled follow-up should be durably queued")?;
+    let occurrence_id = queued_item.host_message_origin().unwrap().event_id;
+    assert_eq!(
+        scheduled_message_count(&runtime, session_id, &occurrence_id).await?,
+        1
+    );
     let notice = crate::runtime::kernel_host::dispatch_host_request(
         session_id.as_str(),
         serde_json::json!({
@@ -574,7 +556,7 @@ async fn schedule_outbox_preserves_uncertain_claim_after_restart_without_duplica
         &devo_protocol::TurnId::new(),
     )?);
     assert_eq!(
-        scheduled_message_count(&runtime, session_id, &client_user_message_id).await?,
+        scheduled_message_count(&runtime, session_id, &occurrence_id).await?,
         1,
         "claim retains the original durable row until consumption is resolved"
     );
@@ -589,7 +571,7 @@ async fn schedule_outbox_preserves_uncertain_claim_after_restart_without_duplica
     restarted.load_persisted_sessions().await?;
     restarted.dispatch_due_schedule_jobs().await?;
     assert_eq!(
-        scheduled_message_count(&restarted, session_id, &client_user_message_id).await?,
+        scheduled_message_count(&restarted, session_id, &occurrence_id).await?,
         0,
         "restart must not make the uncertain claim runnable"
     );
@@ -604,7 +586,7 @@ async fn schedule_outbox_preserves_uncertain_claim_after_restart_without_duplica
     );
     restarted.dispatch_due_schedule_jobs().await?;
     assert_eq!(
-        scheduled_message_count(&restarted, session_id, &client_user_message_id).await?,
+        scheduled_message_count(&restarted, session_id, &occurrence_id).await?,
         0,
         "repeated wake must not duplicate an accepted occurrence"
     );

@@ -283,7 +283,7 @@ async fn self_send_waits_for_provider_boundary_and_steers_same_turn_in_order() -
         .filter_map(|envelope| match &envelope.item {
             Item::UserMessage {
                 origin: Some(_), ..
-            } => Some((envelope.turn_id, envelope.item.clone())),
+            } => Some((envelope.turn_id, envelope.id, envelope.item.clone())),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -295,9 +295,10 @@ async fn self_send_waits_for_provider_boundary_and_steers_same_turn_in_order() -
             .map(|(item, text)| {
                 (
                     turn,
+                    item.id,
                     Item::UserMessage {
                         origin: item.host_message_origin(),
-                        client_user_message_id: Some(format!("inbox:{}", item.id)),
+                        client_user_message_id: None,
                         content: vec![UserInput::Text { text: text.into() }],
                         entry: UserMessageEntry::Steer,
                     },
@@ -352,7 +353,7 @@ async fn self_send_cannot_overtake_an_earlier_followup() -> Result<()> {
     // Exercise the exact boundary hook while the provider stays gated: the
     // earlier FollowUp is a barrier even though the second item is a Steer.
     env.runtime
-        .claim_inbox_steers(env.session, first_turn)
+        .deliver_inbox_steers(env.session, first_turn)
         .await?;
     assert_eq!(
         json!(
@@ -393,15 +394,15 @@ async fn self_send_cannot_overtake_an_earlier_followup() -> Result<()> {
 }
 
 #[tokio::test]
-async fn self_steer_restart_does_not_replay_claimed_input_and_preserves_later_delivery()
+async fn self_steer_restart_recovers_committed_input_once_and_preserves_later_delivery()
 -> Result<()> {
     let home = tempfile::tempdir()?;
     let env = SelfMessageEnv::new(home.path()).await?;
     let turn = env.start().await?;
-    let claimed = env.send_self("CLAIMED_SELF").await?;
-    env.runtime.claim_inbox_steers(env.session, turn).await?;
+    let committed = env.send_self("COMMITTED_SELF").await?;
+    env.runtime.deliver_inbox_steers(env.session, turn).await?;
     let later = env.send_self("LATER_SELF").await?;
-    // Simulate loss after durable claim/history but before model consumption.
+    // Simulate loss after history commit but before prompt inclusion.
     // Shutdown closes the actual actors and journal; a new runtime hydrates DB.
     let session = env.session;
     env.runtime.shutdown().await;
@@ -448,38 +449,44 @@ async fn self_steer_restart_does_not_replay_claimed_input_and_preserves_later_de
             connection,
             json!({
                 "id": 5, "method": "session/queue/retry", "params": {
-                    "sessionId": session, "queueItemId": claimed.id
+                    "sessionId": session, "queueItemId": committed.id
                 }
             }),
         )
         .await
         .context("explicit recovery retry")?;
     assert!(retried.get("error").is_some(), "{retried}");
-    // Queue compatibility cannot abandon the original turn or replay the claim.
+    // Queue compatibility cannot abandon or resume a materialized input.
     runtime.drain_queue_if_idle(session).await;
     assert!(provider.requests.lock().unwrap().is_empty());
-    let discarded = runtime
+    let recovered = runtime
         .handle_incoming(
             connection,
             json!({
-                "id": 7, "method": "session/interrupt", "params": {"scope": {
-                    "scope": "recovery", "sessionId": session, "expectedTurnId": turn,
-                    "recoveryRevision": recovery["result"]["recovery"]["revision"]
-                }}
+                "id": 7, "method": "session/recover",
+                "params": {"sessionId":session,"idempotencyKey":"recover-before-include"}
             }),
         )
         .await
-        .context("discard interrupted turn and continue the queue")?;
+        .context("recover interrupted turn")?;
     assert_eq!(
-        discarded["result"],
-        json!({"interrupted": true}),
-        "{discarded}"
+        recovered["result"]["turn"]["id"],
+        json!(turn),
+        "{recovered}"
     );
     tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
         .await??
         .forget();
-    let next = serde_json::to_string(&provider.requests.lock().unwrap()[0])?;
-    assert!(next.contains("LATER_SELF"));
+    let recovered_prompt = serde_json::to_string(&provider.requests.lock().unwrap()[0].messages)?;
+    assert_eq!(recovered_prompt.matches("COMMITTED_SELF").count(), 1);
+    assert!(recovered_prompt.contains(devo_protocol::native::host_message::AUTHORITY_NOTICE));
+    assert!(!recovered_prompt.contains("LATER_SELF"));
+    provider.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 15), provider.started.acquire())
+        .await??
+        .forget();
+    let next = serde_json::to_string(&provider.requests.lock().unwrap()[1].messages)?;
+    assert_eq!(next.matches("LATER_SELF").count(), 1);
     let new_turn_id = runtime
         .runtime_active_turn_id(session)
         .await
@@ -489,6 +496,14 @@ async fn self_steer_restart_does_not_replay_claimed_input_and_preserves_later_de
         .load_canonical_history(&json!(8), session)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(
+        history
+            .items
+            .iter()
+            .filter(|item| item.id == committed.id)
+            .count(),
+        1
+    );
     let new_items = history
         .items
         .iter()
@@ -498,7 +513,7 @@ async fn self_steer_restart_does_not_replay_claimed_input_and_preserves_later_de
     // The journaled steer may survive as context, but it must not become a
     // user message in the new turn or a runnable queue entry.
     assert!(new_items.contains("LATER_SELF"));
-    assert!(!new_items.contains("CLAIMED_SELF"));
+    assert!(!new_items.contains("COMMITTED_SELF"));
     runtime.shutdown().await;
     Ok(())
 }
@@ -530,8 +545,8 @@ async fn self_send_after_owner_interrupt_waits_for_new_human_input() -> Result<(
         .handle_incoming(
             env.connection,
             json!({
-                "id": 5, "method": "turn/steer", "params": {
-                    "sessionId": env.session, "expectedTurnId": TurnId::new(),
+                "id": 5, "method": "session/queue/push", "params": {
+                    "sessionId": env.session,
                     "idempotencyKey": "wake", "input": [{"type": "text", "text": "wake input"}]
                 }
             }),
@@ -613,7 +628,7 @@ async fn self_at_turn_limit_waits_while_parent_send_remains_followup() -> Result
         .runtime_active_turn_id(child)
         .await
         .context("child turn")?;
-    env.runtime.claim_inbox_steers(child, child_turn).await?;
+    env.runtime.deliver_inbox_steers(child, child_turn).await?;
     assert_eq!(
         json!(env.runtime.deps.db.list_pending(&child, QueueType::Turn)?),
         json!(held)

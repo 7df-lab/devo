@@ -8,7 +8,6 @@ use ts_rs::TS;
 
 use super::host_message::HostMessageDelivery;
 use super::ids::ItemId;
-use super::ids::QueueItemId;
 use super::ids::SessionId;
 use super::ids::TurnId;
 use super::item::ItemEnvelope;
@@ -18,9 +17,9 @@ use super::turn::Turn;
 
 // ── turn/start ──
 
-/// Starts a new turn when the session is idle and has no queued input or saved
-/// recovery. Admit follow-ups through `session/queue/push` or continue a saved
-/// turn through `turn/resume`.
+/// Starts new work when idle with no older waiting input. Successful fresh
+/// human admission supersedes saved recovery. Use `session/queue/push` when
+/// busy and `session/recover` for explicit best-effort continuation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
@@ -48,7 +47,8 @@ pub struct TurnStartResult {
 #[serde(rename_all = "camelCase")]
 pub struct TurnSteerParams {
     pub session_id: SessionId,
-    /// Precondition guard against steering the wrong turn.
+    /// Must belong to this session. A late submission for a completed
+    /// same-session turn still joins the FIFO.
     pub expected_turn_id: TurnId,
     pub input: Vec<UserInput>,
     /// Opt in to an editable `/compact` or `/refine` command. Commands wait
@@ -69,7 +69,11 @@ pub struct TurnSteerParams {
 )]
 pub enum TurnSteerResult {
     AlreadyAccepted {
-        queue_item_id: QueueItemId,
+        #[schemars(rename = "queueItemId")]
+        #[ts(rename = "queueItemId")]
+        queue_item_id: ItemId,
+        #[schemars(rename = "turnId")]
+        #[ts(rename = "turnId")]
         turn_id: Option<TurnId>,
     },
     Injected {
@@ -118,15 +122,12 @@ pub struct TurnRecoveryReadResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnResumeParams {
     pub session_id: SessionId,
     pub expected_turn_id: TurnId,
     pub recovery_revision: u64,
     pub idempotency_key: String,
-    /// Optional user direction to apply before the first resumed model request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<Vec<UserInput>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -136,15 +137,37 @@ pub struct TurnResumeResult {
     pub attempt: u32,
 }
 
+/// Resume unfinished work, falling back to eligible FIFO processing.
+/// Instructions are only accepted through ordinary new-message admission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionRecoverParams {
+    pub session_id: SessionId,
+    pub idempotency_key: String,
+}
+
+/// Admission outcome. Execution and completion are observed separately.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "disposition", rename_all = "camelCase")]
+pub enum SessionRecoverResult {
+    Resumed {
+        turn: Box<Turn>,
+    },
+    /// FIFO processing requested for waiting work.
+    Queued,
+    /// Neither a recoverable turn nor waiting input exists.
+    Nothing,
+}
+
 // ── session/queue/* ──
 
 /// Legacy promotion request retained for wire compatibility.
-/// Strict FIFO servers reject it: delivery mode is fixed at admission.
+/// Use queue update to change delivery in place without reordering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueueSteerParams {
     pub session_id: SessionId,
-    pub queue_item_id: QueueItemId,
+    pub queue_item_id: ItemId,
     pub expected_turn_id: TurnId,
 }
 
@@ -159,7 +182,7 @@ pub enum SessionQueueSteerResult {
     Accepted {
         #[schemars(rename = "queueItemId")]
         #[ts(rename = "queueItemId")]
-        queue_item_id: QueueItemId,
+        queue_item_id: ItemId,
         #[schemars(rename = "turnId")]
         #[ts(rename = "turnId")]
         turn_id: TurnId,
@@ -169,20 +192,21 @@ pub enum SessionQueueSteerResult {
     },
 }
 
-/// Explicitly release held recovery input after reviewing possible prior effects.
-/// The server assigns a fresh queue identity; this request is never auto-retried.
+/// Compatibility only. Queue retry rejects with InvalidParams. An uncertain
+/// claim cannot be replayed by requesting inbox continuation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueueRetryParams {
     pub session_id: SessionId,
-    pub queue_item_id: QueueItemId,
+    pub queue_item_id: ItemId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct SessionQueueRetryResult {}
 
-/// If the session is idle the input immediately executes as a new turn
-/// (`started`); otherwise it is queued as an editable pre-item.
+/// A fresh human entry wakes FIFO consumption and supersedes a previous
+/// recovery opportunity. Retries do neither. Starts immediately when idle
+/// with no predecessor, otherwise appends to the waiting queue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueuePushParams {
@@ -206,7 +230,11 @@ pub struct SessionQueuePushParams {
 )]
 pub enum SessionQueuePushResult {
     AlreadyAccepted {
-        queue_item_id: QueueItemId,
+        #[schemars(rename = "queueItemId")]
+        #[ts(rename = "queueItemId")]
+        queue_item_id: ItemId,
+        #[schemars(rename = "turnId")]
+        #[ts(rename = "turnId")]
         turn_id: Option<TurnId>,
     },
     Started {
@@ -236,7 +264,7 @@ pub struct SessionQueueListResult {
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueueUpdateParams {
     pub session_id: SessionId,
-    pub queue_item_id: QueueItemId,
+    pub queue_item_id: ItemId,
     /// If present, replaces the input wholesale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<UserInput>>,
@@ -259,7 +287,7 @@ pub struct SessionQueueUpdateResult {
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueueRemoveParams {
     pub session_id: SessionId,
-    pub queue_item_id: QueueItemId,
+    pub queue_item_id: ItemId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

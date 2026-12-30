@@ -267,7 +267,7 @@ rlm.harness.overview()    # synchronous view of the last loaded/committed snapsh
   awaited. Each successful mutation refreshes the Python view.
 - `get`, `list`, `snapshot`, and `overview` inspect the cached view. Use
   `await load()` to see changes from another turn or process.
-- The host checks read/write permissions and blocks mutations in Plan mode.
+- The host checks read and write permissions for harness operations.
 - Ephemeral sessions have an empty local read view and reject persistent local
   writes; explicit `global_=True` operations still go through host permissions.
 - Explicit `HarnessState(in_memory=True)` remains available for standalone

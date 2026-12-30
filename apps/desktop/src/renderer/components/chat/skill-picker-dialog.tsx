@@ -48,7 +48,7 @@ interface SkillPickerDialogProps {
 // Hook: useSkills
 // ============================================================
 
-function useSkills(directory: string | null, enabled: boolean) {
+export function useSkills(directory: string | null, enabled: boolean) {
 	const { data, isLoading, isError, isFetching, refetch } = useQuery({
 		queryKey: ["skills", directory],
 		queryFn: async (): Promise<SkillInfo[]> => {
@@ -69,6 +69,7 @@ function useSkills(directory: string | null, enabled: boolean) {
 			.filter(skill => skill.enabled !== false && skill.name && !available.has(skill.name))
 			.map(skill => skill.name))
 		return {
+			available: data === undefined ? undefined : available,
 			skills: choices.map(skill => ({
 				name: skill.name,
 				description: skill.shortDescription ?? skill.description ?? "",

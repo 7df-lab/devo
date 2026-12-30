@@ -3,9 +3,9 @@ title: Resume 和 History
 description: 继续保存的会话并理解 session history。
 ---
 
-Devo 会持久化交互会话，所以你可以离开一个任务，稍后继续。
+devo 会持久化交互会话，所以你可以离开一个任务，稍后继续。
 
-退出 session 时，如果有 session id，Devo 会打印 resume 命令：
+退出 session 时，如果有 session id，devo 会打印 resume 命令：
 
 ```bash
 devo resume <session-id>
@@ -25,7 +25,7 @@ devo resume 00000000-0000-0000-0000-000000000000
 
 ## 从 TUI 恢复
 
-在 Devo 中使用 `/resume` 浏览 persisted sessions。
+在 devo 中使用 `/resume` 浏览 persisted sessions。
 
 Resume browser 在 bottom pane 中打开。当 active session 出现在列表里时，它会被选中。
 
@@ -37,16 +37,32 @@ Resume browser 在 bottom pane 中打开。当 active session 出现在列表里
 | `Enter` | 恢复所选 session。 |
 | `q` 或 `Esc` | 关闭 browser。 |
 
-选择 session 后，Devo 会清空当前可见状态并切换到所选 session。
+选择 session 后，devo 会清空当前可见状态并切换到所选 session。
 
-## 继续暂停的 turn
+## 停止、恢复或发送新消息
 
-模型请求在自动重试后仍失败时，Devo 可以保存当前 turn 以便恢复。在 TUI 中输入
-`/continue`，或在 Desktop 上点击「继续」，即可从保存的上下文接着执行。暂停时发送消息，
-补充指令会带入原 turn。待处理的子代理消息仍按队列顺序投递。
+停止会中断当前轮次，并暂停队列投递。持久会话会保留待处理消息和顺序，
+即使退出或意外崩溃也一样。重新打开会话、重连或切换会话不会自行启动工作，
+也不会放弃恢复机会。服务器仍在线时，正在运行的轮次可以继续执行。
 
-想换任务时，可以输入 `/discard-recovery`，或在 Desktop 上选择「开始新任务」，
-然后发送新消息。
+- **恢复**：在 TUI 或 Desktop 输入 `/recover`。Desktop 有可恢复轮次时也可点击
+  **Recover**。devo 会优先尝试恢复上一轮，再依序处理队列。如果无法恢复或恢复失败，
+  仍可继续处理可以安全执行的消息。
+  此命令不接受参数或附件。输入无效时，恢复机会和队列保持不变。
+- **发送新消息**：成功接收的新消息会放弃上一轮的恢复机会并唤醒队列。
+  如果已有二十条待处理消息，新消息会排在它们之后。提交失败、重复请求、编辑队列
+  和后台通知都不会解除暂停。
+
+队列中消息的标识在编辑、切换投递方式和重启后保持不变。持久会话中的普通消息
+会先写入历史记录，再离开队列进入处理阶段。此时模型可能还没有收到消息。
+恢复时会沿用原来的历史记录。
+
+恢复取决于可用的执行上下文。被中断的工具可能已经修改文件，
+再次请求执行之前，请先检查无法确认的操作结果。
+
+等待审批或回答问题时，只要原轮次仍在运行，重连后也可继续处理。
+停止、服务器关闭或崩溃会让旧请求失效，历史记录将显示为已中断。
+恢复时如有需要会重新发起请求。普通消息不能授予权限，也不能代替问题的回答。
 
 ## History 包含什么
 
@@ -60,7 +76,7 @@ Resume browser 在 bottom pane 中打开。当 active session 出现在列表里
 - permission 和 status events；
 - turn summaries。
 
-恢复的 transcript 不是纯文本 dump。Devo 会尽可能重建 rich history cells，让 tool output 和 edited-file summaries 保持可读。
+恢复的 transcript 不是纯文本 dump。devo 会尽可能重建 rich history cells，让 tool output 和 edited-file summaries 保持可读。
 
 ## Input History
 
@@ -79,12 +95,10 @@ Input history 和 session resume 是不同功能。Session resume 改变当前 a
 
 ## Rollback 和 Fork
 
-Devo 可以围绕选定 user turn 重建 session history。内部支持 rollback 和 fork：
+回滚会修改当前会话的历史，保留其收件箱。分叉会在选定的历史位置创建新会话，
+新收件箱为空。原会话的待处理消息和投递中的输入都留在原会话里。
 
-- rollback 保留当前 session，但截断所选 user turn 之后的工作；
-- fork 从所选 user turn 创建新 session 并恢复它。
-
-当 Devo 从 history action 暴露这些操作时使用。它们会改变 active session timeline，因此确认前仔细阅读所选 turn。
+当 devo 从 history action 暴露这些操作时使用。它们会改变 active session timeline，因此确认前仔细阅读所选 turn。
 
 ## Compaction 和 Resume
 
@@ -92,4 +106,4 @@ Context compaction 和 session resume 是不同功能。
 
 Compaction 会减少 active model context，让长 session 在模型上下文窗口内继续。Resume 会从磁盘或 runtime session store 重新加载 persisted session。
 
-长项目可以同时使用两者：active context 变大时 compact，稍后重新打开 Devo 时 resume。
+长项目可以同时使用两者：active context 变大时 compact，稍后重新打开 devo 时 resume。

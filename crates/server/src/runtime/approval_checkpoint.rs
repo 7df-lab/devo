@@ -1,16 +1,14 @@
 //! Durable checkpoints for turns blocked on interactive tool approval.
 
-use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 
 use chrono::Utc;
 use devo_core::TurnApprovalCheckpointRecordedRecord;
-use devo_core::tools::{
-    AdditionalSandboxPermissions, NetworkPermission, SandboxPermissionRequest,
-    ToolPermissionRequest,
-};
-use devo_core::{ContentBlock, Message, Role};
-use devo_protocol::CollaborationMode;
+#[cfg(test)]
+use devo_core::tools::AdditionalSandboxPermissions;
+use devo_core::tools::{NetworkPermission, SandboxPermissionRequest, ToolPermissionRequest};
+use devo_core::{ContentBlock, Message};
 use devo_protocol::native::ids::{SessionId, TurnId};
 use devo_safety::ResourceKind;
 use serde::{Deserialize, Serialize};
@@ -84,6 +82,7 @@ impl From<&SandboxPermissionRequest> for StoredSandboxPermissionRequest {
     }
 }
 
+#[cfg(test)]
 impl StoredSandboxPermissionRequest {
     fn into_sandbox_permission_request(self) -> SandboxPermissionRequest {
         match self {
@@ -128,6 +127,7 @@ impl From<&ToolPermissionRequest> for StoredToolPermissionRequest {
     }
 }
 
+#[cfg(test)]
 impl StoredToolPermissionRequest {
     pub(crate) fn into_tool_permission_request(self) -> ToolPermissionRequest {
         ToolPermissionRequest {
@@ -151,37 +151,6 @@ impl StoredToolPermissionRequest {
     }
 }
 
-pub(crate) fn tool_permission_request_from_checkpoint(
-    checkpoint: &TurnApprovalCheckpointRecordedRecord,
-) -> Option<ToolPermissionRequest> {
-    serde_json::from_value::<StoredToolPermissionRequest>(checkpoint.permission_request.clone())
-        .ok()
-        .map(StoredToolPermissionRequest::into_tool_permission_request)
-}
-
-pub(crate) fn host_session_id_from_checkpoint(
-    checkpoint: &TurnApprovalCheckpointRecordedRecord,
-) -> SessionId {
-    checkpoint
-        .host_session_id
-        .unwrap_or(checkpoint.owner_session_id)
-}
-
-pub(crate) fn collaboration_mode_from_checkpoint(
-    checkpoint: &TurnApprovalCheckpointRecordedRecord,
-) -> CollaborationMode {
-    checkpoint
-        .turn_config
-        .get("collaborationMode")
-        .and_then(|value| value.as_str())
-        .and_then(|value| match value {
-            "Plan" => Some(CollaborationMode::Plan),
-            "Build" => Some(CollaborationMode::Build),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 pub(crate) fn pending_tool_index_for_request(messages: &[Message], tool_call_id: &str) -> u32 {
     let mut index = 0u32;
     for message in messages {
@@ -197,70 +166,26 @@ pub(crate) fn pending_tool_index_for_request(messages: &[Message], tool_call_id:
     index
 }
 
-pub(crate) fn permission_request_from_messages(
-    messages: &[Message],
-    approval_id: &str,
-    owner_session_id: SessionId,
-    turn_id: TurnId,
-    cwd: &Path,
-) -> Option<ToolPermissionRequest> {
-    for message in messages {
-        if message.role != Role::Assistant {
-            continue;
-        }
-        for block in &message.content {
-            let ContentBlock::ToolUse { id, name, input } = block else {
-                continue;
-            };
-            if id != approval_id {
-                continue;
-            }
-            let sandbox_permissions =
-                devo_core::tools::sandbox_permission_request_from_input(input).ok()?;
-            return Some(ToolPermissionRequest {
-                tool_call_id: id.clone(),
-                tool_name: name.clone(),
-                input: input.clone(),
-                cwd: cwd.to_path_buf(),
-                session_id: owner_session_id,
-                turn_id: Some(turn_id),
-                resource: devo_safety::ResourceKind::Custom(name.clone()),
-                action_summary: format!("Resume tool call {name}"),
-                justification: None,
-                path: None,
-                host: None,
-                target: None,
-                command_prefix: None,
-                command_argv: None,
-                command_pattern: None,
-                sandbox_permissions,
-            });
-        }
-    }
-    None
-}
-
-pub(crate) fn latest_approval_checkpoints_for_rollout(
-    path: &Path,
-    session_id: &devo_protocol::native::ids::SessionId,
-) -> std::collections::HashMap<String, TurnApprovalCheckpointRecordedRecord> {
-    devo_core::read_canonical_history_for_session(path, session_id)
-        .map(|history| history.approval_checkpoints)
-        .unwrap_or_default()
-}
-
 impl ServerRuntime {
     pub(crate) async fn persist_approval_checkpoint(
         &self,
         host_session_id: SessionId,
         owner_session_id: SessionId,
         turn_id: TurnId,
+        approval_id: &str,
         request: &ToolPermissionRequest,
-    ) -> Result<TurnApprovalCheckpointRecordedRecord, String> {
+    ) -> Result<(), String> {
         let handle = self
             .session(owner_session_id)
             .await
             .ok_or_else(|| "session not found".to_string())?;
+        if handle
+            .summary()
+            .await
+            .is_some_and(|summary| summary.ephemeral)
+        {
+            return Ok(());
+        }
         let snapshot = handle
             .approval_checkpoint_snapshot()
             .await
@@ -271,7 +196,6 @@ impl ServerRuntime {
             "modelBindingId": snapshot.turn_config.model_binding_id,
             "variant": snapshot.turn_config.variant,
             "reasoningEffortSelection": snapshot.turn_config.reasoning_effort_selection,
-            "collaborationMode": format!("{:?}", snapshot.collaboration_mode),
         });
         let pending_tool_index =
             pending_tool_index_for_request(&snapshot.messages, &request.tool_call_id);
@@ -281,7 +205,7 @@ impl ServerRuntime {
             owner_session_id,
             host_session_id: Some(host_session_id),
             turn_id,
-            approval_id: request.tool_call_id.clone(),
+            approval_id: approval_id.to_owned(),
             permission_request: serde_json::to_value(StoredToolPermissionRequest::from(request))
                 .map_err(|error| format!("serialize permission request: {error}"))?,
             messages: snapshot.messages,
@@ -297,12 +221,13 @@ impl ServerRuntime {
             .append_approval_checkpoint(&rollout_path, &checkpoint)
             .map_err(|error| format!("append approval checkpoint: {error}"))?;
         let _ = handle.mark_active_turn_waiting_approval(turn_id).await;
-        Ok(checkpoint)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(test)]
     use std::path::PathBuf;
 
     use devo_core::tools::{

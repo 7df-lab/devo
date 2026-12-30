@@ -937,6 +937,8 @@ async fn validate_provider_candidate(
         None,
     )?;
 
+    // Provider validation is an admin connectivity probe with no owning
+    // session, so its model call is outside the session-scoped UsageLedger.
     test_model_connection(
         provider.as_ref(),
         &validation_model,

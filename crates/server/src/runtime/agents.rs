@@ -187,7 +187,6 @@ impl ServerRuntime {
         native_session.model.model = persisted_model;
         native_session.model.reasoning_effort = None;
         native_session.settings.reasoning_effort = reasoning_effort_selection;
-        native_session.settings.mode = Some("build".to_string());
         native_session.settings.effective_context_window = parent_summary
             .settings
             .effective_context_window
@@ -257,7 +256,6 @@ impl ServerRuntime {
                     ))
                 })?;
             let mut extras = crate::persistence::invent_session_persistence_extras();
-            extras.collaboration_mode = Some(parent_summary.collaboration_mode);
             extras.permission_preset = parent_summary.permission_preset();
             extras.agent_path = Some(agent_path.clone());
             extras.agent_nickname = Some(nickname.clone());
@@ -306,11 +304,8 @@ impl ServerRuntime {
                 turn
             })
         };
-        let mut summary = crate::runtime_session_summary::RuntimeSessionSummary::new(
-            native_session,
-            now,
-            Default::default(),
-        );
+        let mut summary =
+            crate::runtime_session_summary::RuntimeSessionSummary::new(native_session, now);
         summary.agent_path = Some(agent_path.clone());
         summary.agent_nickname = Some(nickname.clone());
         summary.agent_role = Some(role.clone());
@@ -475,7 +470,9 @@ impl ServerRuntime {
                             .broadcast_queue_updated(
                                 child_session_id,
                                 devo_protocol::native::queue::QueueChange::Added,
-                                receipt.queue_item_id,
+                                receipt
+                                    .queue_item_id
+                                    .expect("admitted message has an identity"),
                                 None,
                             )
                             .await;
@@ -489,7 +486,9 @@ impl ServerRuntime {
                         .spawn_next_turn_from_queue_with_policy(
                             child_session_id,
                             super::turn_exec::QueueDrainPolicy::InitialAssignment(
-                                receipt.queue_item_id,
+                                receipt
+                                    .queue_item_id
+                                    .expect("admitted message has an identity"),
                             ),
                         )
                         .await
@@ -562,7 +561,7 @@ impl ServerRuntime {
     ///
     /// Registry linkage is spawn-time, in-process state: after a server
     /// restart the parent's registry starts empty, and a child hydrated
-    /// lazily (resume, approval recovery, Agents View) has no parent
+    /// lazily (resume, child reconciliation, Agents View) has no parent
     /// linkage — `agent_message.send(receiver_role="parent")` then fails
     /// with "no parent for this session", the child's report is lost, and
     /// any parent flow awaiting the child hangs forever. Identity is

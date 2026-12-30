@@ -20,19 +20,7 @@ async fn managed_ack_requires_owned_terminal_handle() {
 fn managed_admission_and_consumption_share_exact_identity() {
     let owner = SessionId::new();
     let message = HostMessage::managed_completion(owner, "bash:one".into(), "result".into());
-    let (id, key) = message.inbox_identity(owner);
-    assert_eq!(
-        id.to_string(),
-        format!(
-            "qitem_host:{}",
-            serde_json::to_string(&(
-                owner,
-                format!("{owner}:bash:one"),
-                format!("background:{owner}:bash:one:completed")
-            ))
-            .unwrap()
-        )
-    );
+    let key = message.origin.admission_key();
     assert_eq!(
         key,
         serde_json::to_string(&(
@@ -120,10 +108,7 @@ async fn runtime_session(ephemeral: bool) -> (tempfile::TempDir, Arc<ServerRunti
     (home, runtime, owner)
 }
 
-async fn pending(
-    runtime: &Arc<ServerRuntime>,
-    owner: SessionId,
-) -> Vec<devo_protocol::QueueItemId> {
+async fn pending(runtime: &Arc<ServerRuntime>, owner: SessionId) -> Vec<devo_protocol::ItemId> {
     runtime
         .session_turn_reservation_snapshot(owner)
         .await
@@ -175,7 +160,10 @@ async fn pending_completion_is_retracted_without_reordering_or_stuck_work() {
     assert!(!runtime.has_pending_background_work(owner));
     assert_eq!(
         pending(&runtime, owner).await,
-        vec![first.queue_item_id, last.queue_item_id]
+        vec![
+            first.queue_item_id.expect("admitted host input"),
+            last.queue_item_id.expect("admitted host input")
+        ]
     );
     assert_eq!(
         runtime
@@ -194,7 +182,10 @@ async fn pending_completion_is_retracted_without_reordering_or_stuck_work() {
         .unwrap();
     assert_eq!(
         pending(&runtime, owner).await,
-        vec![first.queue_item_id, last.queue_item_id]
+        vec![
+            first.queue_item_id.expect("admitted host input"),
+            last.queue_item_id.expect("admitted host input")
+        ]
     );
 }
 
@@ -228,7 +219,10 @@ async fn concurrent_publication_and_consumption_leave_only_unrelated_fifo() {
                 InboxConsumption::AlreadyConsumed
             );
         }
-        assert_eq!(pending(&runtime, owner).await, vec![first.queue_item_id]);
+        assert_eq!(
+            pending(&runtime, owner).await,
+            vec![first.queue_item_id.expect("admitted host input")]
+        );
         assert!(!runtime.has_pending_background_work(owner));
     }
 }
@@ -260,7 +254,7 @@ async fn consumption_before_publication_suppresses_late_admission() {
 }
 
 #[tokio::test]
-async fn claimed_or_recovered_completion_is_not_withdrawn() {
+async fn in_flight_or_delivered_completion_is_not_withdrawn() {
     let (_home, runtime, owner) = runtime_session(/*ephemeral*/ false).await;
     let work = "bash:claimed".to_string();
     runtime
@@ -275,16 +269,23 @@ async fn claimed_or_recovered_completion_is_not_withdrawn() {
         .session_turn_reservation_snapshot(owner)
         .await
         .unwrap();
+    let durable_row = || {
+        json!(
+            runtime
+                .deps
+                .db
+                .list_pending(&owner, crate::db::QueueType::Turn)
+                .unwrap()
+        )
+    };
+    let before = durable_row();
+    let handle = runtime.session(owner).await.unwrap();
+    let permit = handle.inbox_delivery.try_acquire().unwrap();
     let item = reservation
         .pending_turn_queue
         .lock()
         .unwrap()
         .pop_front()
-        .unwrap();
-    runtime
-        .deps
-        .db
-        .claim_queue_steer(&owner, &item, &TurnId::new())
         .unwrap();
     assert_eq!(
         runtime
@@ -293,11 +294,14 @@ async fn claimed_or_recovered_completion_is_not_withdrawn() {
             .unwrap(),
         InboxConsumption::AlreadyDelivered
     );
+    assert_eq!(before[0]["id"], json!(item.id));
+    assert_eq!(durable_row(), before);
     runtime
         .deps
         .db
-        .recover_interrupted_queue_steers(&owner)
+        .complete_inbox_delivery(&owner, &item, &TurnId::new())
         .unwrap();
+    drop(permit);
     assert_eq!(
         runtime
             .consume_background_completion(owner, work)
@@ -327,7 +331,6 @@ async fn real_interactive_process_ack_is_owner_scoped_and_rejects_live_process()
         },
         cancel_token: CancellationToken::new(),
         agent_scope: ToolAgentScope::Parent,
-        collaboration_mode: devo_protocol::CollaborationMode::Build,
         agent_coordinator: None,
         client_filesystem: None,
         file_read_ledger: None,
@@ -414,7 +417,7 @@ async fn real_interactive_process_ack_is_owner_scoped_and_rejects_live_process()
 }
 
 #[tokio::test]
-async fn ephemeral_claimed_or_held_input_remains_visible() {
+async fn ephemeral_in_flight_or_held_input_remains_visible() {
     let (_home, runtime, owner) = runtime_session(/*ephemeral*/ true).await;
     let work = "bash:ephemeral-claimed".to_owned();
     runtime
@@ -442,11 +445,6 @@ async fn ephemeral_claimed_or_held_input_remains_visible() {
             .unwrap(),
         InboxConsumption::AlreadyDelivered
     );
-    runtime
-        .ephemeral_inbox_claimed
-        .lock()
-        .unwrap()
-        .insert((owner, item.id));
     crate::runtime::handlers::queue_steer::hold_for_review(&mut item);
     reservation
         .pending_turn_queue
@@ -484,7 +482,14 @@ async fn failed_withdrawal_keeps_live_queue_and_background_ticket() {
             .await
             .is_err()
     );
-    assert_eq!(pending(&runtime, owner).await, vec![receipt.queue_item_id]);
+    assert_eq!(
+        pending(&runtime, owner).await,
+        vec![
+            receipt
+                .queue_item_id
+                .expect("admitted message has an identity")
+        ]
+    );
     assert!(runtime.has_pending_background_work(owner));
     connection
         .execute_batch("DROP TRIGGER reject_completion_delete;")
@@ -531,7 +536,12 @@ async fn child_withdrawal_settles_only_its_matching_parent_queue_ticket() {
     // Recreate that admission ticket to exercise the withdrawal settlement path.
     runtime.register_background_work(
         parent,
-        format!("agent:{child}:queued:{}", receipt.queue_item_id),
+        format!(
+            "agent:{child}:queued:{}",
+            receipt
+                .queue_item_id
+                .expect("admitted message has an identity")
+        ),
     );
     runtime.register_background_work(parent, "unrelated-work".into());
     assert_eq!(
@@ -551,7 +561,12 @@ async fn child_withdrawal_settles_only_its_matching_parent_queue_ticket() {
     assert!(!runtime.has_pending_background_work(child));
     assert!(!runtime.background_ticket_pending(
         parent,
-        &format!("agent:{child}:queued:{}", receipt.queue_item_id)
+        &format!(
+                "agent:{child}:queued:{}",
+                receipt
+                    .queue_item_id
+                    .expect("admitted message has an identity")
+            )
     ));
     assert!(!runtime.has_pending_subagent_work(child));
     assert!(runtime.background_ticket_pending(parent, "unrelated-work"));

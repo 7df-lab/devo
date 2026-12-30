@@ -19,8 +19,7 @@ control tools, and resume work later.
 4. [Fuzzy File Search](./fuzzy-file-search) explains the `@` trigger for file,
    skill, and MCP references.
 5. [Shell Mode](./shell-mode) explains the `!` trigger for local shell commands.
-6. [Plan Mode](./plan-mode) explains how to ask Devo to explore and propose a
-   plan before editing files.
+6. [/plan](/docs/using-devo/plan) explains how to review an approach before editing files.
 7. [/goal](./goal) explains persistent objectives for longer work.
 8. [/btw And Subagents](./btw-and-subagents) explains side questions and child
    agents.
@@ -37,10 +36,10 @@ Most Devo work follows this loop:
 2. Type a request in the composer.
 3. Review Devo's plan, tool activity, or questions in the transcript.
 4. Approve or deny tool requests when Devo asks.
-5. Continue with another prompt, switch modes, or exit and resume later.
+5. Continue with another prompt or exit and resume later.
 
 The composer is not only a chat input. It also supports slash commands, model
-selection, file references, shell mode, and plan-mode toggling.
+selection, file references, skills, and shell mode.
 
 ## Common Entry Points
 
@@ -56,13 +55,13 @@ selection, file references, shell mode, and plan-mode toggling.
 | Change permissions | `/permissions` |
 | List MCP servers | `/mcps` |
 | List skills | `/skills` |
+| Request a proposal | `/plan <task>` |
 | Exit | `/exit` |
 
-## Modes And Triggers
+## Composer shortcuts
 
-`Shift+Tab` switches between Build mode and Plan Mode. Build mode lets Devo
-make changes subject to permissions. Plan Mode is for investigation and proposed
-plans before file edits.
+Use `/plan <task>` for a proposal. To start implementation, send a follow-up
+such as “Implement the plan.”
 
 Use `@` inside the composer to search for files, skills, and MCP resources.
 Use `!` at the start of the composer to run shell commands through Devo's shell

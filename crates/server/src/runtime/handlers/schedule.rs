@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use devo_protocol::native::host_message::HostMessageOrigin;
 
 use crate::ProtocolErrorCode;
 use crate::SuccessResponse;
@@ -396,8 +397,22 @@ impl ServerRuntime {
                 continue;
             }
 
+            let delivery = match job.delivery_mode {
+                devo_protocol::native::rpc_schedule::ScheduleDeliveryMode::FollowUp => {
+                    devo_protocol::native::host_message::HostMessageDelivery::FollowUp
+                }
+                devo_protocol::native::rpc_schedule::ScheduleDeliveryMode::Steer => {
+                    devo_protocol::native::host_message::HostMessageDelivery::Steer
+                }
+            };
+            let message = super::super::host_messages::HostMessage::schedule(
+                session_id,
+                occurrence_id.to_string(),
+                prompt,
+                delivery,
+            );
             match self
-                .schedule_occurrence_materialized(session_id, occurrence_id)
+                .schedule_occurrence_materialized(session_id, &message.origin)
                 .await
             {
                 Ok(true) => {
@@ -435,7 +450,7 @@ impl ServerRuntime {
                 continue;
             };
             match self
-                .schedule_occurrence_pending(session_id, occurrence_id, &reservation)
+                .schedule_occurrence_pending(session_id, &message.origin, &reservation)
                 .await
             {
                 Ok(true) => {
@@ -506,23 +521,10 @@ impl ServerRuntime {
                     continue;
                 }
             }
-            let delivery = match job.delivery_mode {
-                devo_protocol::native::rpc_schedule::ScheduleDeliveryMode::FollowUp => {
-                    devo_protocol::native::host_message::HostMessageDelivery::FollowUp
-                }
-                devo_protocol::native::rpc_schedule::ScheduleDeliveryMode::Steer => {
-                    devo_protocol::native::host_message::HostMessageDelivery::Steer
-                }
-            };
             let response = self
                 .deliver_host_message(
                     session_id,
-                    super::super::host_messages::HostMessage::schedule(
-                        session_id,
-                        occurrence_id.to_string(),
-                        prompt,
-                        delivery,
-                    ),
+                    message,
                     Some(serde_json::json!({ "clientUserMessageId": occurrence_id })),
                 )
                 .await;
@@ -552,8 +554,17 @@ impl ServerRuntime {
     async fn schedule_occurrence_materialized(
         &self,
         session_id: devo_protocol::native::ids::SessionId,
-        client_user_message_id: &str,
+        expected: &HostMessageOrigin,
     ) -> anyhow::Result<bool> {
+        // Admissions survive removal and changes to branch visibility.
+        if self
+            .deps
+            .db
+            .inbox_receipt(&session_id, &expected.admission_key())?
+            .is_some()
+        {
+            return Ok(true);
+        }
         let rollout_path = self
             .resolve_rollout_path(&session_id)
             .await
@@ -564,11 +575,9 @@ impl ServerRuntime {
             matches!(
                 &envelope.item,
                 devo_protocol::native::item::Item::UserMessage {
-                    client_user_message_id: id,
-                    origin,
+                    origin: Some(origin),
                     ..
-                } if id.as_deref() == Some(client_user_message_id)
-                    || origin.as_ref().is_some_and(|origin| origin.event_id == client_user_message_id)
+                } if origin.same_event(expected)
             )
         }))
     }
@@ -576,17 +585,12 @@ impl ServerRuntime {
     async fn schedule_occurrence_pending(
         &self,
         session_id: devo_protocol::native::ids::SessionId,
-        client_user_message_id: &str,
+        expected: &HostMessageOrigin,
         reservation: &crate::runtime::session_actor::snapshots::TurnReservationSnapshot,
     ) -> anyhow::Result<bool> {
         let matches_id = |item: &devo_core::PendingInputItem| {
-            item.metadata.as_ref().is_some_and(|metadata| {
-                metadata
-                    .get("clientUserMessageId")
-                    .or_else(|| metadata.get("client_user_message_id"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some(client_user_message_id)
-            })
+            item.host_message_origin()
+                .is_some_and(|origin| origin.same_event(expected))
         };
         let memory_pending = {
             let queue = reservation

@@ -636,7 +636,7 @@ class HarnessState:
             "and never the child's answer. Use await rlm.collect(handle, timeout_ms=10000) for retained typed results "
             "(0 is nonblocking, timeout returns partial snapshots, inspect settled). Children can call "
             "await rlm.progress_note('running tests') without steering the parent. await rlm.end_turn() completes "
-            "after the current tool batch without canceling children. Durable Build roots can use "
+            "after the current tool batch without canceling children. Durable root sessions can use "
             "await rlm.create_session('task', name='independent') for a separate visible root in the same workspace. "
             "Results also arrive through child completion, explicit agent_message replies or "
             "files; children reply with await agent_message.send(message, receiver_role='parent'). Use "

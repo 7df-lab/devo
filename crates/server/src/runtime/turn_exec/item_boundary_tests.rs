@@ -17,6 +17,12 @@ async fn fixture_with_provider(
 ) -> Result<(Arc<ServerRuntime>, SessionId, u64, mpsc::Receiver<Value>)> {
     let runtime = crate::test_support::TestRuntime::new(provider)
         .with_test_model()
+        .skill_catalog(Box::new(devo_core::FileSystemSkillCatalog::with_devo_home(
+            devo_core::SkillsConfig::default(),
+            home.to_path_buf(),
+            home.to_path_buf(),
+            vec![".git".to_string()],
+        )))
         .runtime(home);
     let (tx, notifications) = crate::test_outbound_channel(128);
     let connection = runtime
@@ -88,112 +94,6 @@ fn lifecycle_signature(events: &[Value]) -> Vec<Value> {
             ])
         })
         .collect()
-}
-
-#[tokio::test]
-async fn plan_boundary_completes_prior_prose_and_post_plan_prose_gets_new_item() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let (runtime, session, _connection, mut notifications) = fixture(home.path()).await?;
-    let stream = Arc::new(tokio::sync::Mutex::new(SessionStreamState::default()));
-    let turn = TurnId::new();
-    let mut id = None;
-    let mut seq = None;
-    let mut text = String::new();
-    let mut delta_seq = 0;
-    let mut plan = ProposedPlanStreamItem::default();
-    let mut leading = String::new();
-    use crate::runtime::proposed_plan::ProposedPlanSegment::{
-        Normal, PlanDelta, PlanEnd, PlanStart,
-    };
-    handle_proposed_plan_segments(
-        &runtime,
-        &stream,
-        session,
-        turn,
-        vec![Normal("Before plan".into())],
-        &mut id,
-        &mut seq,
-        &mut text,
-        &mut delta_seq,
-        &mut plan,
-        &mut leading,
-    )
-    .await;
-    let before = id.context("prose item")?;
-    handle_proposed_plan_segments(
-        &runtime,
-        &stream,
-        session,
-        turn,
-        vec![PlanStart, PlanDelta("Plan body".into()), PlanEnd],
-        &mut id,
-        &mut seq,
-        &mut text,
-        &mut delta_seq,
-        &mut plan,
-        &mut leading,
-    )
-    .await;
-    // Old code retains the first prose item and later completes it a second
-    // time from the TUI's perspective, after the plan synthetically ended it.
-    assert_eq!((id, seq, text.clone()), (None, None, String::new()));
-    handle_proposed_plan_segments(
-        &runtime,
-        &stream,
-        session,
-        turn,
-        vec![Normal("After plan".into())],
-        &mut id,
-        &mut seq,
-        &mut text,
-        &mut delta_seq,
-        &mut plan,
-        &mut leading,
-    )
-    .await;
-    assert_ne!(id, Some(before));
-    assert_eq!((text.clone(), delta_seq), ("After plan".into(), 1));
-    let after = id.context("after-plan item")?;
-    complete_assistant_item(
-        &runtime,
-        session,
-        turn,
-        after,
-        seq.context("after-plan seq")?,
-        text,
-    )
-    .await;
-    let events = lifecycle_until(&mut notifications, "item/completed", after).await?;
-    let plan_id = events
-        .iter()
-        .find(|event| event["params"]["item"]["item"]["type"] == "plan")
-        .context("plan start")?["params"]["item"]["id"]
-        .clone();
-    assert_eq!(
-        lifecycle_signature(&events),
-        vec![
-            json!(["item/started", before, 1, "running", "assistantMessage", ""]),
-            json!([
-                "item/completed",
-                before,
-                1,
-                "completed",
-                "assistantMessage",
-                "Before plan"
-            ]),
-            json!(["item/started", plan_id, 1, "running", "plan", null]),
-            json!(["item/started", after, 1, "running", "assistantMessage", ""]),
-            json!([
-                "item/completed",
-                after,
-                1,
-                "completed",
-                "assistantMessage",
-                "After plan"
-            ]),
-        ]
-    );
-    Ok(())
 }
 
 #[tokio::test]

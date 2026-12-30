@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use devo_provider::ModelProviderSDK;
+
 use crate::titles::build_title_generation_request;
 use crate::titles::heuristic_title_from_user_input;
 use crate::titles::normalize_generated_title;
+use crate::usage_ledger::MeteredCall;
 
 use super::*;
 
@@ -367,11 +370,9 @@ impl ServerRuntime {
         let catalog_request_model = resolved_request.request_model.clone();
         let request_model = turn_config.provider_request_model(&catalog_request_model);
 
-        let provider = self.usage_ledger.instrumented_provider(
-            runtime_context.provider_for_route(turn_config.provider_route.clone()),
-            session_id,
-            None,
-            devo_protocol::native::usage::UsagePurpose::TitleGeneration,
+        let provider = self.usage_ledger.metered_provider(
+            runtime_context.raw_provider_for_route(turn_config.provider_route.clone()),
+            MeteredCall::TitleGeneration { session_id },
         );
         let model_request = build_title_generation_request(
             catalog_request_model,

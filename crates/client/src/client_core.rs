@@ -795,21 +795,13 @@ impl ServerClientCore {
         model: Option<String>,
         model_binding_id: Option<String>,
         reasoning_effort_selection: Option<String>,
-        collaboration_mode: Option<devo_protocol::CollaborationMode>,
     ) -> Result<devo_protocol::native::rpc_session::SessionMetadataUpdateResult> {
-        let settings = if reasoning_effort_selection.is_some() || collaboration_mode.is_some() {
-            Some(devo_protocol::native::rpc_session::SessionSettingsPatch {
-                reasoning_effort: reasoning_effort_selection,
-                mode: collaboration_mode.and_then(|mode| {
-                    serde_json::to_value(mode)
-                        .ok()
-                        .and_then(|value| value.as_str().map(str::to_string))
-                }),
+        let settings = reasoning_effort_selection.map(|effort| {
+            devo_protocol::native::rpc_session::SessionSettingsPatch {
+                reasoning_effort: Some(effort),
                 ..Default::default()
-            })
-        } else {
-            None
-        };
+            }
+        });
         self.request(
             "session/metadata/update",
             devo_protocol::native::rpc_session::SessionMetadataUpdateParams {

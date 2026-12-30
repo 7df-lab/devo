@@ -1,9 +1,8 @@
 use super::*;
-use std::collections::HashSet;
+use anyhow::Context;
 use std::path::Path;
 
-use devo_protocol::native::item::{Item, UserInput, UserMessageEntry};
-use devo_protocol::{PendingInputItem, PendingInputKind};
+use devo_protocol::native::item::Item;
 
 use crate::execution::RuntimeSession;
 use crate::runtime::session_actor::SessionActorState;
@@ -90,9 +89,8 @@ impl ServerRuntime {
     }
 
     /// Applies SQLite + journal-derived side effects, reusing a history the
-    /// caller already parsed. `None` degrades exactly like the old failed
-    /// journal read: steer dedup finds no materialized keys and the
-    /// waiting-input / approval restores are skipped.
+    /// caller already parsed. Deferred projections can omit historical inputs.
+    /// Require journal evidence for any pending transfers before publishing.
     async fn apply_persisted_session_side_effects_with_history(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -230,95 +228,55 @@ impl ServerRuntime {
             }
         }
 
-        // Reconcile claimed inputs before loading the waiting FIFO. A started
-        // turn owns its input; an unstarted new-turn claim can run on resume.
-        self.deps.db.reconcile_queue_claims(&session_id, history)?;
-
-        // Restore the turn queue non-destructively: SQLite stays the durable
-        // mirror until items are consumed or removed, so a restart before the
-        // queue drains does not lose pending input.
-        match self
-            .deps
-            .db
-            .list_pending(&session_id, crate::db::QueueType::Turn)
-        {
-            Ok(items) => {
-                if !items.is_empty() {
-                    let core_session = runtime_session.core_session.lock().await;
-                    let mut queue = core_session
-                        .pending_turn_queue
-                        .lock()
-                        .expect("pending turn queue mutex should not be poisoned");
-                    queue.extend(items);
-                    tracing::debug!(
-                        session_id = %session_id,
-                        pending_count = queue.len(),
-                        "restored pending turn queue from database"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "failed to load pending turn queue from database"
-                );
-            }
+        // Restore permission before publishing any live actor. A failed read
+        // must not expose a false empty FIFO to a new admission.
+        if self.deps.db.inbox_paused(session_id)? {
+            self.suspend_background_input(session_id);
         }
-
-        // Stale steer inputs are no longer discarded (01 §4.3): they
-        // degrade into the session turn queue like any other queued input.
-        match self
+        // A page or visible branch cannot establish non-delivery. Read the
+        // physical journal including facts preceding rollback or compaction.
+        let loaded;
+        let history = if (!runtime_session.summary.ephemeral
+            && runtime_session.rollout_path.is_some()
+            && self.deps.db.inbox_migration_needed(&session_id)?)
+            || self
+                .deps
+                .db
+                .count_pending(&session_id, crate::db::QueueType::Turn)?
+                > 0
+            || self
+                .deps
+                .db
+                .count_pending(&session_id, crate::db::QueueType::Steer)?
+                > 0
+        {
+            let path = runtime_session
+                .rollout_path
+                .clone()
+                .context("missing history for pending transfers")?;
+            loaded = tokio::task::spawn_blocking(move || {
+                devo_core::read_canonical_history_for_session(&path, &session_id)
+            })
+            .await??;
+            Some(&loaded)
+        } else {
+            history
+        };
+        self.deps.db.reconcile_inbox(
+            &session_id,
+            history,
+            history.map_or(&[][..], |h| h.inbox_deliveries.as_slice()),
+        )?;
+        let waiting = self
             .deps
             .db
-            .drain_pending(&session_id, crate::db::QueueType::Steer)
-        {
-            Ok(items) => {
-                if !items.is_empty() {
-                    let materialized = history.map(materialized_steer_keys).unwrap_or_default();
-                    let core_session = runtime_session.core_session.lock().await;
-                    let mut queue = core_session
-                        .pending_turn_queue
-                        .lock()
-                        .expect("pending turn queue mutex should not be poisoned");
-                    let mut restored_steer_count = 0usize;
-                    for item in &items {
-                        if steer_already_materialized(item, &materialized) {
-                            tracing::debug!(
-                                session_id = %session_id,
-                                "skipped steer restore for already-materialized input"
-                            );
-                            continue;
-                        }
-                        queue.push_back(item.clone());
-                        if let Err(error) =
-                            self.deps
-                                .db
-                                .push_pending(&session_id, crate::db::QueueType::Turn, item)
-                        {
-                            tracing::warn!(
-                                session_id = %session_id,
-                                error = %error,
-                                "failed to restore steer input into the turn queue"
-                            );
-                        }
-                        restored_steer_count += 1;
-                    }
-                    tracing::debug!(
-                        session_id = %session_id,
-                        restored_steer_count,
-                        skipped_steer_count = items.len() - restored_steer_count,
-                        "degraded stale steer inputs into the pending turn queue"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "failed to restore stale steer inputs from database"
-                );
-            }
+            .list_pending(&session_id, crate::db::QueueType::Turn)?;
+        if !waiting.is_empty() {
+            runtime_session
+                .pending_turn_queue
+                .lock()
+                .expect("pending turn queue mutex poisoned")
+                .extend(waiting);
         }
 
         match self.goal_durable_store.replay_goal_store(session_id).await {
@@ -369,33 +327,25 @@ impl ServerRuntime {
             }
         }
 
-        if let Some(history) = history {
-            let host_session_id = runtime_session
-                .summary
-                .parent_session_id()
-                .unwrap_or(session_id);
-            self.restore_waiting_user_inputs_from_history(session_id, host_session_id, history)
-                .await;
-            self.restore_waiting_approvals_from_history(session_id, host_session_id, history)
-                .await;
+        if let (Some(history), Some(path)) = (history, runtime_session.rollout_path.as_ref()) {
+            for item in super::interaction_items::expired_controls(session_id, &history.items) {
+                self.rollout_store.append_canonical_item_at(path, item)?;
+            }
         }
 
         Ok(())
     }
 
     /// Only cold children with unfinished work or pending controls require
-    /// actors before the parent can reissue approvals and questions.
-    pub(crate) async fn hydrate_child_sessions_for_approval_recovery(
-        self: &Arc<Self>,
-        root_session_id: SessionId,
-    ) {
+    /// actors to reconcile interrupted work and expire stale controls.
+    pub(crate) async fn reconcile_child_sessions(self: &Arc<Self>, root_session_id: SessionId) {
         let Ok(_admission) = self.begin_lifecycle_operation(root_session_id).await else {
             return;
         };
         let mut children = match self.deps.db.direct_agent_ids(root_session_id) {
             Ok(children) => children,
             Err(error) => {
-                tracing::warn!(%error, "failed to list child sessions for approval recovery");
+                tracing::warn!(%error, "failed to list child sessions for reconciliation");
                 return;
             }
         };
@@ -438,7 +388,7 @@ impl ServerRuntime {
                     tracing::warn!(
                         session_id = %child_session_id,
                         error = %error,
-                        "failed to hydrate child session for approval recovery"
+                        "failed to reconcile child session"
                     );
                 }
             }
@@ -488,7 +438,6 @@ impl ServerRuntime {
                     .await
                     .map_err(|error| anyhow::anyhow!("{error}"))?;
             } else {
-                let session_id = runtime_session.summary.session_id();
                 // Same rebuild as the lazy child-hydrate path: bulk restore
                 // must also re-link children into their parent's registry.
                 self.restore_agent_registry_entry_for_hydrated_child(&runtime_session)
@@ -496,7 +445,6 @@ impl ServerRuntime {
                 let mut state = SessionActorState::from_runtime_session(runtime_session);
                 state.session_file_lock = session_lock;
                 self.insert_session_actor(state).await;
-                self.resume_pending_queue_if_idle(session_id).await;
             }
             self.materialize_abandoned_turn_recovery_if_needed(session_id)
                 .await?;
@@ -595,25 +543,7 @@ impl ServerRuntime {
                 tracing::warn!(%session_id, %error, "failed to save turn recovery state");
             }
 
-            if let Some(ref turn) = snapshot.active_turn
-                && turn.native.status == devo_protocol::native::turn::TurnStatus::WaitingApproval
-            {
-                if snapshot.rollout_path.is_some()
-                    && let Err(error) = self.persist_turn_line_deduped(session_id, turn).await
-                {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %error,
-                        "failed to persist waiting-approval turn on shutdown"
-                    );
-                }
-                tracing::info!(
-                    session_id = %session_id,
-                    turn_id = %turn.turn_id(),
-                    "preserved waiting-approval turn on shutdown"
-                );
-                continue;
-            }
+            self.interrupt_controls(session_id, turn_id).await;
 
             let active_turn = snapshot.active_turn.clone();
             let native_session_id = if let Some(turn) = active_turn.as_ref() {
@@ -696,132 +626,5 @@ impl ServerRuntime {
             }
             self.remove_session_actor(session_id).await;
         }
-    }
-}
-
-#[derive(Debug, Default)]
-struct MaterializedSteerKeys {
-    texts: HashSet<String>,
-    client_user_message_ids: HashSet<String>,
-}
-
-fn materialized_steer_keys(history: &devo_core::CanonicalHistory) -> MaterializedSteerKeys {
-    let mut keys = MaterializedSteerKeys::default();
-    for envelope in &history.items {
-        let Item::UserMessage {
-            entry: UserMessageEntry::Steer,
-            content,
-            client_user_message_id,
-            ..
-        } = &envelope.item
-        else {
-            continue;
-        };
-        if let Some(client_user_message_id) = client_user_message_id {
-            keys.client_user_message_ids
-                .insert(client_user_message_id.clone());
-        }
-        if let Some(text) = user_message_preview_text(content) {
-            keys.texts.insert(text);
-        }
-    }
-    keys
-}
-
-fn user_message_preview_text(content: &[UserInput]) -> Option<String> {
-    content.iter().find_map(|part| match part {
-        UserInput::Text { text } => text
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned),
-        _ => None,
-    })
-}
-
-fn pending_input_preview_text(item: &PendingInputItem) -> Option<String> {
-    match &item.kind {
-        PendingInputKind::UserText { text } => Some(text.clone()),
-        PendingInputKind::UserInput { display_text, .. } => Some(display_text.clone()),
-        _ => None,
-    }
-}
-
-fn pending_client_user_message_id(item: &PendingInputItem) -> Option<String> {
-    item.metadata.as_ref().and_then(|metadata| {
-        metadata
-            .get("clientUserMessageId")
-            .or_else(|| metadata.get("client_user_message_id"))
-            .and_then(|value| value.as_str())
-            .map(str::to_owned)
-    })
-}
-
-fn steer_already_materialized(item: &PendingInputItem, keys: &MaterializedSteerKeys) -> bool {
-    if let Some(client_user_message_id) = pending_client_user_message_id(item)
-        && keys
-            .client_user_message_ids
-            .contains(&client_user_message_id)
-    {
-        return true;
-    }
-    pending_input_preview_text(item).is_some_and(|text| keys.texts.contains(&text))
-}
-
-#[cfg(test)]
-mod tests {
-    use chrono::Utc;
-
-    use super::*;
-
-    #[test]
-    fn stale_steer_restore_matches_the_materialized_client_message_id() {
-        let now = Utc::now();
-        let client_user_message_id = "turn/steer:retry-1";
-        let history = devo_core::CanonicalHistory {
-            items: vec![devo_protocol::native::item::ItemEnvelope {
-                id: devo_protocol::native::ids::ItemId::new(),
-                session_id: devo_protocol::native::ids::SessionId::new(),
-                turn_id: devo_protocol::native::ids::TurnId::new(),
-                seq: 1,
-                revision: 1,
-                created_at: now,
-                updated_at: now,
-                state: devo_protocol::native::item::ItemState::Completed,
-                item: Item::UserMessage {
-                    origin: None,
-                    client_user_message_id: Some(client_user_message_id.to_string()),
-                    content: vec![UserInput::Text {
-                        text: "original steer".to_string(),
-                    }],
-                    entry: UserMessageEntry::Steer,
-                },
-                parent_id: None,
-            }],
-            ..Default::default()
-        };
-        let materialized = materialized_steer_keys(&history);
-        let retry = PendingInputItem::new(
-            PendingInputKind::UserText {
-                text: "retry with different text".to_string(),
-            },
-            Some(serde_json::json!({
-                "clientUserMessageId": client_user_message_id
-            })),
-            now,
-        );
-        let different_id = PendingInputItem::new(
-            PendingInputKind::UserText {
-                text: "retry with different text".to_string(),
-            },
-            Some(serde_json::json!({
-                "clientUserMessageId": "turn/steer:retry-2"
-            })),
-            now,
-        );
-
-        assert!(steer_already_materialized(&retry, &materialized));
-        assert!(!steer_already_materialized(&different_id, &materialized));
     }
 }

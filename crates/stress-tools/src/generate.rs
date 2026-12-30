@@ -302,7 +302,6 @@ fn base_session(
         settings: SessionSettings {
             permission_profile: PermissionProfile::AutoReview,
             reasoning_effort: None,
-            mode: Some("build".into()),
             sandbox_profile: None,
             effective_context_window: None,
             auto_refine_enabled: None,
@@ -356,7 +355,6 @@ fn write_session_transcript(
         session_context: None,
         cli_version: "stress".into(),
         source: "stress".into(),
-        collaboration_mode: None,
         permission_preset: None,
         agent_path: None,
         agent_nickname: None,
@@ -376,7 +374,6 @@ fn write_session_transcript(
             kind: TurnKind::Regular,
             status: TurnStatus::Completed,
             model: model_binding(),
-            collaboration_mode: None,
             started_at: started,
             completed_at: Some(completed),
             error: None,
@@ -451,7 +448,6 @@ fn write_hot_parent_traffic(
         kind: TurnKind::Regular,
         status: TurnStatus::Completed,
         model: model_binding(),
-        collaboration_mode: None,
         started_at: started,
         completed_at: Some(started + Duration::seconds(30)),
         error: None,
@@ -547,7 +543,6 @@ fn write_child_comm_rounds(
         kind: TurnKind::Regular,
         status: TurnStatus::Completed,
         model: model_binding(),
-        collaboration_mode: None,
         started_at: started,
         completed_at: Some(started + Duration::seconds(20)),
         error: None,
@@ -610,6 +605,7 @@ fn item_line(
     item: Item,
 ) -> devo_core::RolloutLine {
     devo_core::RolloutLine::Item {
+        delivery: None,
         v: ROLLOUT_FORMAT_VERSION,
         timestamp: at,
         item: ItemEnvelope {

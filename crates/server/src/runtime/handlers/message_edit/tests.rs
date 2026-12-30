@@ -326,7 +326,7 @@ async fn assert_delayed_drain_preserves_replacement(drain: DelayedDrain) -> Resu
         DelayedDrain::Chain => {
             fixture
                 .runtime
-                .chain_queued_followup_turn(fixture.session)
+                .spawn_next_turn_from_queue(fixture.session)
                 .await
         }
         DelayedDrain::Fallback => {

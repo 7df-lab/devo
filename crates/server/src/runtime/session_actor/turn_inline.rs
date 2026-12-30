@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use devo_core::CompactionSnapshotLine;
-use devo_protocol::CollaborationMode;
 use devo_protocol::native::ids::{ItemId as NativeItemId, TurnId as NativeTurnId};
 use devo_protocol::native::turn::TurnKind;
 use devo_protocol::native::usage::TurnUsage;
@@ -33,16 +32,15 @@ pub(crate) struct TurnInlineState {
     pub(crate) turn_approval_cache: ApprovalGrantCache,
     pub(crate) summary: RuntimeSessionSummary,
     pub(crate) active_turn_usage: Option<TurnUsage>,
-    pub(crate) collaboration_mode: CollaborationMode,
     pub(crate) hook_context: HookContextSnapshot,
     pub(crate) latest_compaction_snapshot: Option<CompactionSnapshotLine>,
-    /// Live sandbox profile shared with tool execution (L2-DES-CONV-002
+    /// Live sandbox profile shared with tool execution (
     /// Phase 3): the settings override path mutates it mid-turn and the tool
     /// router reads it per spawn. `hook_context.config.sandbox_profile` is
     /// updated alongside so admission checks see the same value.
     pub(crate) sandbox_profile_live: Arc<std::sync::Mutex<Option<String>>>,
     /// Live model/effort/compaction-limit overrides shared with the core
-    /// query loop (L2-DES-CONV-002 Phase 4).
+    /// query loop ( Phase 4).
     pub(crate) live_turn_settings: devo_core::SharedLiveTurnSettings,
     /// Host goal changes shared with the checked-out query loop. The actor
     /// retains the durable goal mirror independently of turn conversation I/O.
@@ -77,7 +75,6 @@ impl TurnInlineState {
                 .active_turn
                 .as_ref()
                 .and_then(|turn| turn.native.usage.clone()),
-            collaboration_mode: state.core.collaboration_mode,
             hook_context: HookContextSnapshot {
                 runtime_context: Arc::clone(&state.runtime_context),
                 rollout_path: state.rollout_path.clone(),

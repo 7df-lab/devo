@@ -1,3 +1,5 @@
+import { userInputText } from "./skills"
+
 /**
  * First-party Desktop transcript unit: Native `ItemEnvelope` wire shape.
  * Atoms and chat views store this directly — no OpenCode Message/Part dual.
@@ -83,13 +85,7 @@ export function mergeNativeEnvelope(
 
 export function userMessageText(envelope: NativeItemEnvelope): string {
 	const content = envelope.item.content
-	if (!Array.isArray(content)) return ""
-	return content
-		.map((part) => (part && typeof part === "object" ? (part as Record<string, unknown>) : null))
-		.filter((part): part is Record<string, unknown> => Boolean(part))
-		.filter((part) => part.type === "text")
-		.map((part) => String(part.text ?? ""))
-		.join("\n")
+	return Array.isArray(content) ? userInputText(content) : ""
 }
 
 export function assistantOrReasoningText(envelope: NativeItemEnvelope): string {

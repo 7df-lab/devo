@@ -1,6 +1,6 @@
 //! Approval is a control-path barrier: ordinary messages queue without
 //! cancelling it. Explicit interruption cancels the parked turn and then
-//! allows the accepted input to run, without executing the denied tool.
+//! preserves the accepted input until an explicit wake, without executing the tool.
 //!
 //! The scripted provider simulates a malicious model call: it adds an
 //! unadvertised network permission request to an `ipython` call. The server
@@ -47,7 +47,33 @@ fn permission_probe_input() -> serde_json::Value {
 
 /// First stream request issues an `ipython` call with unadvertised permission
 /// fields (which parks the turn); later requests end the turn with plain text.
+#[derive(Clone, Copy, Debug)]
+enum Interaction {
+    Approval,
+    Question,
+}
+
+impl Interaction {
+    fn probe(self) -> serde_json::Value {
+        match self {
+            Self::Approval => permission_probe_input(),
+            Self::Question => json!({
+                "code": "await rlm.request_user_input([{'id': 'choice', 'header': 'Path', 'question': 'Which path?', 'options': [{'label': 'A', 'description': 'Use A'}, {'label': 'B', 'description': 'Use B'}]}])"
+            }),
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Approval => "approval/permission/request",
+            Self::Question => "userInput/request",
+        }
+    }
+}
+
 struct ToolCallThenDoneProvider {
+    interaction: Interaction,
+    probe_count: usize,
     stream_requests: Mutex<Vec<ModelRequest>>,
 }
 
@@ -72,21 +98,21 @@ impl ModelProviderSDK for ToolCallThenDoneProvider {
             requests.push(request);
             requests.len()
         };
-        let events = if request_number == 1 {
+        let events = if request_number <= self.probe_count {
             vec![
                 Ok(StreamEvent::ToolCallStart {
                     index: 0,
-                    id: "call-1".into(),
+                    id: format!("call-{request_number}"),
                     name: "ipython".into(),
-                    input: permission_probe_input(),
+                    input: self.interaction.probe(),
                 }),
                 Ok(StreamEvent::MessageDone {
                     response: ModelResponse {
-                        id: "stream-1".into(),
+                        id: format!("stream-{request_number}"),
                         content: vec![ResponseContent::ToolUse {
-                            id: "call-1".into(),
+                            id: format!("call-{request_number}"),
                             name: "ipython".into(),
-                            input: permission_probe_input(),
+                            input: self.interaction.probe(),
                         }],
                         stop_reason: Some(StopReason::ToolUse),
                         usage: Usage::default(),
@@ -155,9 +181,8 @@ async fn initialize_connection(
     Ok((connection_id, notifications_rx))
 }
 
-/// Starts a session and a turn that parks at an `ipython` approval. Returns
-/// (connection_id, notifications_rx, session_id, parked_turn_id).
-async fn park_turn_at_approval(
+async fn park_turn(
+    interaction: Interaction,
     runtime: &Arc<ServerRuntime>,
     workspace_root: &Path,
 ) -> Result<(
@@ -165,6 +190,7 @@ async fn park_turn_at_approval(
     mpsc::Receiver<serde_json::Value>,
     devo_protocol::SessionId,
     String,
+    serde_json::Value,
 )> {
     let (connection_id, mut notifications_rx) = initialize_connection(runtime).await?;
     let session_response = runtime
@@ -207,25 +233,27 @@ async fn park_turn_at_approval(
     // temporarily full-access (sandbox disabled), but this test needs the
     // interactive-approval behavior. The explicit unadvertised network request
     // on the `ipython` call still requires an interactive approval.
-    let tighten_response = runtime
-        .handle_incoming(
-            connection_id,
-            json!({
-                "id": 4,
-                "method": "session/metadata/update",
-                "params": {
-                    "sessionId": session_id.to_string(),
-                    "expectedVersion": 1,
-                    "settings": { "permissionProfile": "default" }
-                }
-            }),
-        )
-        .await
-        .context("settings update response")?;
-    assert!(
-        tighten_response.get("error").is_none(),
-        "settings update failed: {tighten_response}"
-    );
+    if matches!(interaction, Interaction::Approval) {
+        let tighten_response = runtime
+            .handle_incoming(
+                connection_id,
+                json!({
+                    "id": 4,
+                    "method": "session/metadata/update",
+                    "params": {
+                        "sessionId": session_id.to_string(),
+                        "expectedVersion": 1,
+                        "settings": { "permissionProfile": "default" }
+                    }
+                }),
+            )
+            .await
+            .context("settings update response")?;
+        assert!(
+            tighten_response.get("error").is_none(),
+            "settings update failed: {tighten_response}"
+        );
+    }
     let turn_response = runtime
         .handle_incoming(
             connection_id,
@@ -249,22 +277,19 @@ async fn park_turn_at_approval(
         .as_str()
         .context("turn/start result carries turn id")?
         .to_owned();
-    // Wait until the explicit permission request parks the turn.
-    timeout(Duration::from_secs(10), async {
-        while let Some(value) = notifications_rx.recv().await {
-            // `ipython` permission requests arrive on the generic permission route.
-            if matches!(
-                value.get("method").and_then(serde_json::Value::as_str),
-                Some("approval/permission/request") | Some("approval/command/request")
-            ) {
-                return;
-            }
-        }
-        panic!("notification channel closed before approval request");
+    let request = collect_until(&mut notifications_rx, |event| {
+        event["method"] == interaction.method()
     })
-    .await
-    .context("approval request should arrive for the ipython permission probe")?;
-    Ok((connection_id, notifications_rx, session_id, parked_turn_id))
+    .await?
+    .pop()
+    .context("expected a control request")?;
+    Ok((
+        connection_id,
+        notifications_rx,
+        session_id,
+        parked_turn_id,
+        request,
+    ))
 }
 
 /// Collects notifications until `predicate` matches, returning everything
@@ -300,12 +325,12 @@ fn turn_completed_status(value: &serde_json::Value, turn_id: &str) -> Option<Str
     None
 }
 
-fn has_cancelled_approval_item(value: &serde_json::Value) -> bool {
+fn has_interrupted_approval_item(value: &serde_json::Value) -> bool {
     let item = &value["params"]["item"]["item"];
     if item.get("type") != Some(&serde_json::json!("approval")) {
         return false;
     }
-    item["decision"]["decision"] == serde_json::json!("cancelled")
+    value["params"]["item"]["state"] == "interrupted"
 }
 
 /// True when a tool result for `call_id` reports an actual execution. The
@@ -324,11 +349,13 @@ async fn steering_an_approval_parked_turn_waits_for_explicit_interrupt() -> Resu
     let workspace_root = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&workspace_root)?;
     let provider = Arc::new(ToolCallThenDoneProvider {
+        interaction: Interaction::Approval,
+        probe_count: 1,
         stream_requests: Mutex::new(Vec::new()),
     });
     let runtime = build_runtime(temp_dir.path(), provider.clone());
-    let (connection_id, mut notifications_rx, session_id, parked_turn_id) =
-        park_turn_at_approval(&runtime, &workspace_root).await?;
+    let (connection_id, mut notifications_rx, session_id, parked_turn_id, _) =
+        park_turn(Interaction::Approval, &runtime, &workspace_root).await?;
 
     let steer_response = runtime
         .handle_incoming(
@@ -356,7 +383,7 @@ async fn steering_an_approval_parked_turn_waits_for_explicit_interrupt() -> Resu
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(provider.stream_requests.lock().expect("requests").len(), 1);
     while let Ok(event) = notifications_rx.try_recv() {
-        assert!(!has_cancelled_approval_item(&event), "{event}");
+        assert!(!has_interrupted_approval_item(&event), "{event}");
         assert!(
             turn_completed_status(&event, &parked_turn_id).is_none(),
             "{event}"
@@ -403,10 +430,10 @@ async fn steering_an_approval_parked_turn_waits_for_explicit_interrupt() -> Resu
         })
         .await?,
     );
-    let cancelled = seen.iter().any(has_cancelled_approval_item);
+    let cancelled = seen.iter().any(has_interrupted_approval_item);
     assert!(
         cancelled,
-        "parked approval must be resolved as cancelled; seen: {seen:?}"
+        "parked approval must be interrupted; seen: {seen:?}"
     );
     let parked_interrupted = seen.iter().any(|value| {
         turn_completed_status(value, &parked_turn_id).as_deref() == Some("interrupted")
@@ -431,11 +458,13 @@ async fn turn_start_on_approval_parked_session_queues_until_explicit_interrupt()
     let workspace_root = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&workspace_root)?;
     let provider = Arc::new(ToolCallThenDoneProvider {
+        interaction: Interaction::Approval,
+        probe_count: 1,
         stream_requests: Mutex::new(Vec::new()),
     });
     let runtime = build_runtime(temp_dir.path(), provider.clone());
-    let (connection_id, mut notifications_rx, session_id, parked_turn_id) =
-        park_turn_at_approval(&runtime, &workspace_root).await?;
+    let (connection_id, mut notifications_rx, session_id, parked_turn_id, _) =
+        park_turn(Interaction::Approval, &runtime, &workspace_root).await?;
 
     let start_response = runtime
         .handle_incoming(
@@ -471,7 +500,7 @@ async fn turn_start_on_approval_parked_session_queues_until_explicit_interrupt()
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(provider.stream_requests.lock().expect("requests").len(), 1);
     while let Ok(event) = notifications_rx.try_recv() {
-        assert!(!has_cancelled_approval_item(&event), "{event}");
+        assert!(!has_interrupted_approval_item(&event), "{event}");
         assert!(
             turn_completed_status(&event, &parked_turn_id).is_none(),
             "{event}"
@@ -515,10 +544,10 @@ async fn turn_start_on_approval_parked_session_queues_until_explicit_interrupt()
         })
         .await?,
     );
-    let cancelled = seen.iter().any(has_cancelled_approval_item);
+    let cancelled = seen.iter().any(has_interrupted_approval_item);
     assert!(
         cancelled,
-        "parked approval must be resolved as cancelled; seen: {seen:?}"
+        "parked approval must be interrupted; seen: {seen:?}"
     );
     let parked_interrupted = seen.iter().any(|value| {
         turn_completed_status(value, &parked_turn_id).as_deref() == Some("interrupted")
@@ -537,154 +566,5 @@ async fn turn_start_on_approval_parked_session_queues_until_explicit_interrupt()
     Ok(())
 }
 
-/// Hold the query resumed after approval so queued input can be admitted before
-/// it finishes. Other queries retain the existing harmless scripted behavior.
-struct RestoredApprovalProvider {
-    scripted: ToolCallThenDoneProvider,
-    resumed: tokio::sync::Semaphore,
-    finish_resumed: tokio::sync::Semaphore,
-}
-
-#[async_trait]
-impl ModelProviderSDK for RestoredApprovalProvider {
-    async fn completion(&self, request: ModelRequest) -> Result<ModelResponse> {
-        self.scripted.completion(request).await
-    }
-
-    async fn completion_stream(
-        &self,
-        request: ModelRequest,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
-        let is_resumed = self
-            .scripted
-            .stream_requests
-            .lock()
-            .expect("requests")
-            .len()
-            == 1;
-        if is_resumed {
-            self.resumed.add_permits(1);
-            self.finish_resumed.acquire().await?.forget();
-        }
-        self.scripted.completion_stream(request).await
-    }
-
-    fn name(&self) -> &str {
-        "restored-approval-queue"
-    }
-}
-
-#[tokio::test]
-async fn restored_approval_releases_admission_before_draining_queued_input() -> Result<()> {
-    let root = TempDir::new()?;
-    let workspace = root.path().join("workspace");
-    std::fs::create_dir(&workspace)?;
-    let provider = Arc::new(RestoredApprovalProvider {
-        scripted: ToolCallThenDoneProvider {
-            stream_requests: Mutex::new(Vec::new()),
-        },
-        resumed: tokio::sync::Semaphore::new(/*permits*/ 0),
-        finish_resumed: tokio::sync::Semaphore::new(/*permits*/ 0),
-    });
-    let make_runtime = || {
-        TestRuntime::new(provider.clone())
-            .disabled_skills()
-            .db_file("restored-approval-queue.db")
-            .runtime(root.path())
-    };
-    let original = make_runtime();
-    let (_original_connection, _original_events, session, parked_turn) =
-        park_turn_at_approval(&original, &workspace).await?;
-    // The durable checkpoint is complete before the original reverse request.
-    // A fresh runtime restores it without the original live approval task.
-    let restarted = make_runtime();
-    let (connection, mut events) = initialize_connection(&restarted).await?;
-    let reply = restarted
-        .handle_incoming(
-            connection,
-            json!({
-                "id": 19, "method": "subscription/create", "params": {
-                    "selectors": [{"kind": "session", "sessionId": session}],
-                    "includeSnapshot": false
-                }
-            }),
-        )
-        .await
-        .context("subscribe to restored session")?;
-    assert_eq!(reply.get("error"), None, "{reply}");
-    let reply = restarted
-        .handle_incoming(
-            connection,
-            json!({
-                "id": 20, "method": "session/resume", "params": {"sessionId": session}
-            }),
-        )
-        .await
-        .context("resume")?;
-    assert_eq!(reply.get("error"), None, "{reply}");
-    let recovered = collect_until(&mut events, |event| {
-        event["method"] == "approval/permission/request"
-    })
-    .await
-    .context("restored approval request")?;
-    let request = recovered.last().context("restored approval")?;
-    restarted.handle_incoming(connection, json!({
-        "id": request["id"], "result": {
-            "requestId": request["params"]["approvalId"],
-            "decision": {"decision": "approved", "scope": "once", "decidedAt": chrono::Utc::now()}
-        }
-    })).await;
-    timeout(Duration::from_secs(/*secs*/ 20), provider.resumed.acquire())
-        .await
-        .context("restored provider request")??
-        .forget();
-    let reply = restarted.handle_incoming(connection, json!({
-        "id": 21, "method": "session/queue/push", "params": {
-            "sessionId": session, "input": [{"type": "text", "text": "after restored approval"}],
-            "idempotencyKey": "after-restored-approval"
-        }
-    })).await.context("queue push")?;
-    assert_eq!(reply.get("error"), None, "{reply}");
-    provider.finish_resumed.add_permits(1);
-    collect_until(&mut events, |event| {
-        turn_completed_status(event, &parked_turn).as_deref() == Some("completed")
-    })
-    .await
-    .context("approved checkpoint resumes its original turn despite held inbox")?;
-    let listed = restarted
-        .handle_incoming(
-            connection,
-            json!({
-                "id": 22, "method": "session/queue/list", "params": {"sessionId": session}
-            }),
-        )
-        .await
-        .context("queue after restored approval")?;
-    let entries = listed["result"]["entries"]
-        .as_array()
-        .context("queue entries")?;
-    // The follow-up may already be draining when the list is read.
-    assert!(
-        entries
-            .iter()
-            .all(|entry| entry["preview"] == "after restored approval"),
-        "{listed}"
-    );
-    // The original checkpoint resumes without replaying its admission.
-    let seen = collect_until(&mut events, |event| {
-        event["method"] == "turn/completed"
-            && event["params"]["turn"]["id"] != parked_turn
-            && event["params"]["turn"]["status"] == "completed"
-    })
-    .await
-    .context("queued input completes after restored approval")?;
-    assert!(
-        seen.iter()
-            .any(|event| event["method"] == "queue/updated"
-                && event["params"]["change"] == "drained")
-    );
-    let requests = provider.scripted.stream_requests.lock().expect("requests");
-    assert_eq!(requests.len(), 3);
-    assert!(serde_json::to_string(&requests[2])?.contains("after restored approval"));
-    Ok(())
-}
+#[path = "approval_park_preemption/interaction_lifetime.rs"]
+mod interaction_lifetime;

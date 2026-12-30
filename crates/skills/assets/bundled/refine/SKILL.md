@@ -58,5 +58,5 @@ rlm.harness.overview()
 ```
 
 Use `global_=True` for stable cross-session lessons. Persistent local writes are
-unavailable in ephemeral sessions; the host rejects mutations in Plan mode.
+unavailable in ephemeral sessions.
 Python does not choose persistence paths or write harness state files.

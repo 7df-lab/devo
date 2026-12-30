@@ -177,10 +177,6 @@ mod tests {
             3,
         ));
         assert_eq!(method, "item/reasoning/delta");
-
-        let (method, _) =
-            wire_from_server_notification(&delta_notification(crate::ItemDeltaKind::PlanDelta, 0));
-        assert_eq!(method, "item/plan/delta");
     }
 
     /// Verifies: turn lifecycle notifications wire as native turn
@@ -201,7 +197,6 @@ mod tests {
                 variant: None,
                 reasoning_effort: Some(crate::ReasoningEffort::High),
             },
-            collaboration_mode: None,
             started_at: Utc::now(),
             completed_at: None,
             error: None,

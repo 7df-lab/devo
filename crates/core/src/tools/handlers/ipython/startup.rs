@@ -112,9 +112,8 @@ pub async fn ensure_kernel(
     existing: &Option<Arc<devo_kernel::KernelSession>>,
     cwd: &std::path::Path,
     session_dir: Option<&std::path::Path>,
-    collaboration_mode: devo_protocol::CollaborationMode,
 ) -> Result<Arc<devo_kernel::KernelSession>, ToolCallError> {
-    ensure_kernel_with_restore_state(existing, cwd, session_dir, collaboration_mode)
+    ensure_kernel_with_restore_state(existing, cwd, session_dir)
         .await
         .map(|(kernel, _)| kernel)
 }
@@ -123,7 +122,6 @@ pub async fn ensure_kernel_with_restore_state(
     existing: &Option<Arc<devo_kernel::KernelSession>>,
     cwd: &std::path::Path,
     session_dir: Option<&std::path::Path>,
-    collaboration_mode: devo_protocol::CollaborationMode,
 ) -> Result<
     (
         Arc<devo_kernel::KernelSession>,
@@ -145,7 +143,7 @@ pub async fn ensure_kernel_with_restore_state(
     )
     .python_skills(Some(cwd))
     .map_err(|error| ToolCallError::InternalError(error.to_string()))?;
-    ensure_kernel_with_skills(existing, cwd, session_dir, collaboration_mode, &skills)
+    ensure_kernel_with_skills(existing, cwd, session_dir, &skills)
         .await
         .map(|(kernel, state, _)| (kernel, state))
 }
@@ -156,7 +154,6 @@ pub async fn ensure_kernel_with_skills(
     existing: &Option<Arc<devo_kernel::KernelSession>>,
     cwd: &std::path::Path,
     session_dir: Option<&std::path::Path>,
-    collaboration_mode: devo_protocol::CollaborationMode,
     skills: &[crate::skills::PythonSkill],
 ) -> Result<
     (
@@ -166,25 +163,14 @@ pub async fn ensure_kernel_with_skills(
     ),
     ToolCallError,
 > {
-    let access = match collaboration_mode {
-        devo_protocol::CollaborationMode::Build => devo_kernel::WorkspaceAccess::ReadWrite,
-        devo_protocol::CollaborationMode::Plan => devo_kernel::WorkspaceAccess::ReadOnly,
-    };
     if let Some(k) = existing {
         let workspace = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        if k.workspace_root() == workspace && k.workspace_access() == access {
+        if k.workspace_root() == workspace {
             let imports = sync_kernel_skills(k, skills).await?;
             return Ok((Arc::clone(k), None, imports));
         }
-        // Retire the previous process and its background cells when workspace
-        // or mode changes. Plan is host policy, not an OS Python restriction.
-        if let Err(error) = k.shutdown().await
-            && collaboration_mode == devo_protocol::CollaborationMode::Plan
-        {
-            return Err(ToolCallError::InternalError(format!(
-                "Plan kernel unavailable: previous kernel shutdown failed: {error}"
-            )));
-        }
+        // Retire the previous process and its background cells when the workspace changes.
+        let _ = k.shutdown().await;
     }
     let startup_started = std::time::Instant::now();
     let mut config = devo_kernel::KernelSessionConfig {
@@ -209,8 +195,6 @@ pub async fn ensure_kernel_with_skills(
                 .push((key.to_string(), temp.to_string_lossy().into_owned()));
         }
     }
-
-    config.workspace_access = access;
 
     let prepare_ms = startup_started.elapsed().as_millis() as u64;
     let spawn_started = std::time::Instant::now();

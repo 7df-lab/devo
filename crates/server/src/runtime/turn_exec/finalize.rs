@@ -34,6 +34,7 @@ impl ServerRuntime {
             let _guard = handle.lock_state_change().await;
             handle.close_queue_steer(turn.turn_id());
         }
+        self.interrupt_controls(session_id, turn.turn_id()).await;
         let TurnQueryOutcome {
             result,
             mut session_total_input_tokens,
@@ -145,11 +146,23 @@ impl ServerRuntime {
             tracing::warn!(%session_id, %error, "failed to save recovery state");
         }
         if final_turn.native.status == devo_protocol::native::turn::TurnStatus::Interrupted {
+            if self.background_input_suspended(session_id)
+                && let Err(error) = self
+                    .persist_recovery_disposition(
+                        session_id,
+                        final_turn.native.id,
+                        devo_core::durable_execution::RecoveryDisposition::Available,
+                        "Stopped by user.",
+                    )
+                    .await
+            {
+                tracing::warn!(%session_id, %error, "could not record stopped turn recovery");
+            }
             state.core.mark_last_turn_interrupted();
         } else {
             state.core.last_turn_interrupted = false;
         }
-        self.clear_steer_input_queue(state, session_id).await;
+        self.clear_steer_input_queue(state, session_id);
         self.append_terminal_turn_record(
             state,
             session_id,
@@ -284,64 +297,14 @@ impl ServerRuntime {
         final_turn
     }
 
-    async fn clear_steer_input_queue(
-        self: &Arc<Self>,
-        state: &SessionActorState,
-        session_id: SessionId,
-    ) {
-        let is_ephemeral = state.summary.ephemeral;
-        let steer_input_queue = Arc::clone(&state.steer_input_queue);
-        let leftover: Vec<devo_core::PendingInputItem> = {
-            let mut queue = steer_input_queue
-                .lock()
-                .expect("steer input queue mutex should not be poisoned");
-            queue.drain(..).collect()
-        };
-        if !leftover.is_empty() {
-            // Any unconsumed steer degrades into the session turn queue
-            // (01 §4.3); normally `SessionState::end_turn` already moved
-            // them, this covers terminal paths that skip it.
-            let mut queue = state
-                .pending_turn_queue
-                .lock()
-                .expect("pending turn queue mutex should not be poisoned");
-            for item in leftover.iter().rev() {
-                queue.push_front(item.clone());
-            }
-        }
-        let mut held_ids = Vec::new();
-        if !is_ephemeral {
-            // Settlement is one transaction: a crash cannot fall between
-            // deleting a steer and preserving the unconsumed queued original.
-            let queue = state
-                .pending_turn_queue
-                .lock()
-                .expect("pending queue mutex poisoned");
-            let ordered: Vec<_> = queue.iter().cloned().collect();
-            if let Err(error) = self.deps.db.settle_queue_steers(&session_id, &ordered) {
-                tracing::error!(%session_id, %error, "failed to settle queue steers; recovery remains held");
-                // Fail closed: a failed settlement must not auto-execute input
-                // while its durable receipt is still uncertain.
-                drop(queue);
-                let mut queue = state
-                    .pending_turn_queue
-                    .lock()
-                    .expect("pending queue mutex poisoned");
-                for item in queue.iter_mut() {
-                    if !matches!(
-                        self.deps.db.queue_steer_receipt(&session_id, &item.id),
-                        Ok(None)
-                    ) {
-                        crate::runtime::handlers::queue_steer::hold_for_review(item);
-                        held_ids.push(item.id);
-                    }
-                }
-            }
-        }
-        // A claimed self steer can be restored before consumption (for example,
-        // cancellation at the final-response boundary). Reestablish eligible
-        // queued ownership before the active child turn's ticket is settled.
-        // Held or interrupted input is review-only and must not pin a parent.
+    fn clear_steer_input_queue(self: &Arc<Self>, state: &SessionActorState, session_id: SessionId) {
+        // Turn-owned input is recovered from journal facts and checkpoint IDs.
+        // No finalization path can turn that input back into waiting work.
+        state
+            .steer_input_queue
+            .lock()
+            .expect("steer queue poisoned")
+            .clear();
         if let Some(parent) = state.parent_session_id() {
             let turn_limit_reached = state.max_turns.is_some_and(|limit| {
                 limit == 0
@@ -369,24 +332,6 @@ impl ServerRuntime {
                     self.register_background_work(parent, work_id);
                 }
             }
-        }
-        for id in held_ids {
-            self.broadcast_queue_updated(
-                session_id,
-                devo_protocol::native::queue::QueueChange::Updated,
-                id,
-                None,
-            )
-            .await;
-        }
-        for item in &leftover {
-            self.broadcast_queue_updated(
-                session_id,
-                devo_protocol::native::queue::QueueChange::Added,
-                item.id,
-                None,
-            )
-            .await;
         }
     }
 

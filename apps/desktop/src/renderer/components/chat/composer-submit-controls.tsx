@@ -4,18 +4,16 @@ export function ComposerSubmitControls({
 	isWorking,
 	isConnected,
 	canSend,
-	isRecovering = false,
 	onStop,
 }: {
 	isWorking: boolean
 	isConnected: boolean
 	canSend: boolean
-	isRecovering?: boolean
 	onStop: () => void
 }) {
 	const { textInput } = usePromptInputController()
 	const hasDraft = textInput.value.trim().length > 0
-	const sendLabel = isRecovering ? "Continue and send" : isWorking ? "Queue message" : "Send message"
+	const sendLabel = isWorking ? "Queue message" : "Send message"
 
 	return (
 		<>
@@ -29,13 +27,11 @@ export function ComposerSubmitControls({
 			)}
 			{(!isWorking || hasDraft) && (
 				<PromptInputSubmit
-					aria-label={isRecovering || isWorking ? sendLabel : "Submit"}
+					aria-label={isWorking ? sendLabel : "Submit"}
 					title={sendLabel}
-					size={isRecovering ? "sm" : "icon-sm"}
-					disabled={!canSend || (isRecovering && !hasDraft)}
-				>
-					{isRecovering ? sendLabel : undefined}
-				</PromptInputSubmit>
+					size="icon-sm"
+					disabled={!canSend}
+				/>
 			)}
 		</>
 	)

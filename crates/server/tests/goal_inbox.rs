@@ -42,12 +42,13 @@ async fn goal_continuation_admits_and_drains_same_inbox_identity() -> Result<()>
     let events = timeout(Duration::from_secs(10), async {
         let mut events = Vec::new();
         let mut started = false;
-        let mut drained = false;
+        let mut dequeued = false;
         while let Some(event) = notifications.recv().await {
             started |= event["method"] == "turn/started";
-            drained |= event["method"] == "queue/updated" && event["params"]["change"] == "drained";
+            dequeued |=
+                event["method"] == "queue/updated" && event["params"]["change"] == "dequeued";
             events.push(event);
-            if started && drained {
+            if started && dequeued {
                 return events;
             }
         }
@@ -64,7 +65,7 @@ async fn goal_continuation_admits_and_drains_same_inbox_identity() -> Result<()>
             .iter()
             .map(|event| event["params"]["change"].as_str())
             .collect::<Vec<_>>(),
-        vec![Some("added"), Some("drained")]
+        vec![Some("added"), Some("dequeued")]
     );
     assert_eq!(
         changes[0]["params"]["queueItemId"],

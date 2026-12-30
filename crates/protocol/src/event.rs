@@ -75,7 +75,6 @@ pub enum ItemDeltaKind {
     ReasoningSummaryTextDelta,
     ReasoningTextDelta,
     CommandExecutionOutputDelta,
-    PlanDelta,
     ToolCallInputDelta,
 }
 
@@ -109,7 +108,6 @@ pub fn item_delta_notification(
         ItemDeltaKind::ToolCallInputDelta => {
             crate::native::event::ServerNotification::ItemToolCallInputDelta(delta)
         }
-        ItemDeltaKind::PlanDelta => crate::native::event::ServerNotification::ItemPlanDelta(delta),
     }
 }
 
@@ -192,7 +190,6 @@ mod tests {
                 variant: None,
                 reasoning_effort: None,
             },
-            collaboration_mode: None,
             started_at: Utc::now(),
             completed_at: Some(Utc::now()),
             error: None,

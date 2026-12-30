@@ -617,7 +617,7 @@ export function planResultFromItem(item: Record<string, unknown>): {
     })
     .filter((entry): entry is { step: string; status: string } => entry !== null);
 
-  // Proposed-plan markdown (plan mode / legacy TurnItem::Plan) collapses into a
+  // Legacy proposed-plan markdown collapses into a
   // single completed entry holding the whole blob — render it verbatim instead
   // of dressing a document up as a one-item checklist.
   if (entries.length === 1 && (entries[0].step.length > 200 || entries[0].step.includes("\n"))) {

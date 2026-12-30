@@ -190,7 +190,6 @@ impl ServerRuntime {
         let summary = handle.summary().await;
         let extras = summary.as_ref().map(|summary| {
             let mut extras = crate::persistence::invent_session_persistence_extras();
-            extras.collaboration_mode = Some(summary.collaboration_mode);
             extras.permission_preset = summary.permission_preset();
             extras.agent_path = summary.agent_path.clone();
             extras.agent_nickname = summary.agent_nickname.clone();

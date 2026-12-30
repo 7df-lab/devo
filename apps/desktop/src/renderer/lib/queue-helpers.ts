@@ -1,22 +1,21 @@
+import type { ItemId } from "@devo-ai/sdk/v2/client"
+import { userInputText } from "@devo-ai/sdk/v2/skills"
 import type { HostMessageOrigin } from "./host-message"
 
 export interface QueueWireEntry {
 	origin?: HostMessageOrigin
+	delivery?: "followUp" | "steer"
+	deliveryLocked?: boolean
 	recoveryRequired?: boolean
-	queueItemId: string
+	queueItemId: ItemId
 	position: number
 	preview: string
 	enqueuedAt?: string
-	input?: Array<{ type: string; text?: string }>
+	input?: Array<{ type: string; text?: string; name?: string }>
 }
 
 export function queueEntryText(entry: QueueWireEntry): string {
-	const texts =
-		entry.input
-			?.filter((part) => part.type === "text" && part.text)
-			.map((part) => part.text as string) ?? []
-	if (texts.length > 0) return texts.join("\n")
-	return entry.preview
+	return userInputText(entry.input ?? []) || entry.preview
 }
 
 export function queueRenderPreview(text: string): string {

@@ -45,7 +45,7 @@ Explain this repository's structure. Do not edit files yet.
 | 设置任务目标 | `/goal <objective>` |
 | 提旁路问题 | `/btw <question>` |
 | 控制命令和编辑权限 | `/permissions` |
-| 启动规划 | plan mode |
+| 制订计划 | `/plan <任务>` |
 | prompt 时搜索文件 | `@` |
 | 从 composer 运行 shell 命令 | `!` |
 | 恢复之前的工作 | `devo resume` 或 `/resume` |
@@ -68,7 +68,7 @@ Devo 在 TUI 中显示 permission decisions。使用：
 
 ## 规划和旁路问题
 
-要让 Devo 先推理方案再编辑，使用 plan mode。Plan mode 适合范围不确定、迁移有风险或需求含糊的任务。
+范围不确定或迁移有风险时，可以用内置的 [/plan 技能](../using-devo/plan) 让 devo 先提出方案，供你审阅。
 
 当你想要一个不打断主会话的旁路答案时，使用 `/btw`：
 

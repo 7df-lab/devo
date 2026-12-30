@@ -1,14 +1,19 @@
 use super::*;
 
+use super::session_interactive::ControlReply;
 use crate::execution::PendingApproval;
 use crate::runtime::permission_decision::AuthorizationDecision;
 use crate::runtime::session_actor::approval_scope::{
     apply_approval_scope_to_state, apply_path_scope_to_permission_profile,
     normalize_permission_path, path_prefix_grant_root, windows_path_prefix_unsupported,
 };
-use crate::runtime::session_interactive::complete_approval_wait;
+use crate::usage_ledger::MeteredCall;
 use chrono::Utc;
+use devo_protocol::native::event::ControlRequestKind;
+use devo_protocol::native::item::ItemState;
 use devo_protocol::native::item::{ApprovalDecision, Item};
+use devo_protocol::native::wire_projector::typed_item_envelope;
+use devo_provider::ModelProviderSDK;
 
 use std::path::Path;
 
@@ -81,7 +86,7 @@ impl ServerRuntime {
         request: ToolPermissionRequest,
     ) -> Result<PermissionGrant, String> {
         // Prefer the live turn-inline mode so a mid-turn settings override
-        // applies at the next authorization (L2-DES-CONV-002 Phase 3); the
+        // applies at the next authorization ( Phase 3); the
         // captured turn-start value is the fallback when no turn is inline.
         let permission_mode = self
             .live_permission_mode(session_id)
@@ -311,15 +316,25 @@ impl ServerRuntime {
             Some(prefix) => extend_approval_review_request(prefix, request, &context),
             None => build_approval_review_request(fallback_model, request, &context),
         };
-        let provider = self.usage_ledger.instrumented_provider(
-            Arc::clone(&runtime_context.provider),
-            session_id,
-            Some(turn_id),
-            devo_protocol::native::usage::UsagePurpose::AutoReview,
+        let provider = runtime_context.metered_default_provider(
+            &self.usage_ledger,
+            MeteredCall::AutoReview {
+                session_id,
+                turn_id,
+            },
         );
         let response = match provider.completion(model_request.clone()).await {
             Ok(response) => response,
             Err(first_error) => {
+                if devo_core::durable_execution::is_model_call_persistence_error(&first_error) {
+                    tracing::error!(
+                        session_id = %session_id,
+                        tool = %request.tool_name,
+                        error = %first_error,
+                        "auto-review usage persistence failed; not retrying model call"
+                    );
+                    return AutoReviewOutcome::AskUser;
+                }
                 tracing::warn!(
                     session_id = %session_id,
                     tool = %request.tool_name,
@@ -660,18 +675,10 @@ impl ServerRuntime {
         session_handle.parent_session_id().await.and_then(|p| p)
     }
 
-    /// Sub-agent turns route interactive approvals through the root of their
-    /// parent chain so the request reaches a connection that actually
-    /// subscribes to the conversation.
-    ///
-    /// Child sessions never have client subscribers of their own, and a
-    /// direct parent only holds a live connection attribution while its own
-    /// turn is running — gating on that liveness orphaned children spawned by
-    /// a spawn-and-return turn (parent already idle when the child first
-    /// needs an approval): the request fell back to the child's own session,
-    /// matched no controller, and failed as an instant permission error. The
-    /// durable restore path already keys waiting-approval lanes by the
-    /// parent chain without a liveness gate; this matches it.
+    /// Subagents route interactive requests through the root conversation
+    /// even when its own turn has finished. The child owns the continuation
+    /// and cancellation token. A reconnect can find that same live wait via
+    /// the host, and cold restoration never creates one.
     pub(in crate::runtime) async fn permission_host_session_id(
         &self,
         session_id: SessionId,
@@ -828,180 +835,145 @@ impl ServerRuntime {
             );
         }
 
-        let approval_id = request.tool_call_id.clone();
         let (native_session_id, native_turn_id) =
             self.native_session_turn_ids(session_id, turn_id).await;
-        let approval_item_id = devo_protocol::native::ids::ItemId::new();
-        let approval_item_seq = self.allocate_item_sequence(&native_session_id).await;
-        let persisted_approval = self
-            .persist_waiting_approval_item(
-                native_session_id,
-                native_turn_id,
-                approval_item_id,
-                approval_item_seq,
-                &request,
-                &available_scopes,
-            )
-            .await;
-        let checkpoint = self
-            .persist_approval_checkpoint(host_session_id, session_id, turn_id, &request)
-            .await
-            .map_err(|error| format!("failed to persist approval checkpoint: {error}"))?;
-        let (tx, rx) = oneshot::channel();
-        let (controller_tx, mut controller_rx) = tokio::sync::mpsc::unbounded_channel();
-        let pending = PendingApproval {
-            owner_session_id: session_id,
-            turn_id,
-            tool_name: request.tool_name.clone(),
-            resource: Some(request.resource.clone()),
-            path: request.path.clone(),
-            host: request.host.clone(),
-            command_prefix: request.command_prefix.clone(),
-            command_pattern: request.command_pattern.clone(),
-            requests_escalation: request.sandbox_permissions.requests_escalation(),
-            command: devo_core::tools::command_str_for_permission_request(&request),
-            cwd: request.cwd.clone(),
-            sandbox_permissions: devo_core::tools::sandbox_permission_cache_key_from_input(
-                &request.input,
+        let item_id = devo_protocol::native::ids::ItemId::new();
+        let approval_id = item_id.to_string();
+        let seq = self.allocate_item_sequence(&native_session_id).await;
+        let (kind, method) = match request.resource {
+            devo_safety::ResourceKind::ShellExec => (
+                ControlRequestKind::ApprovalCommand,
+                "approval/command/request",
             ),
-            persisted: persisted_approval.clone(),
-            checkpoint: Some(checkpoint),
-            tx,
-        };
-        self.session_interactive
-            .register_pending_approval(
-                host_session_id,
-                approval_id.clone(),
-                pending,
-                controller_tx,
-                available_scopes.clone(),
-            )
-            .await;
-
-        let request_params =
-            acp_request_permission_params(host_session_id, &request, &available_scopes);
-        // Native reverse request (L2-DES-APP-008 DD-8): the waiting-state
-        // `Item::Approval` payload is the request params; the method is
-        // discriminated by resource kind.
-        let native_method = match request.resource {
-            devo_safety::ResourceKind::ShellExec => "approval/command/request",
-            devo_safety::ResourceKind::FileWrite => "approval/fileChange/request",
+            devo_safety::ResourceKind::FileWrite => (
+                ControlRequestKind::ApprovalFileChange,
+                "approval/fileChange/request",
+            ),
             devo_safety::ResourceKind::FileRead
             | devo_safety::ResourceKind::Network
-            | devo_safety::ResourceKind::Custom(_) => "approval/permission/request",
+            | devo_safety::ResourceKind::Custom(_) => (
+                ControlRequestKind::ApprovalPermission,
+                "approval/permission/request",
+            ),
         };
         let native_target = native_approval_target(&request);
-        let native_params = serde_json::to_value(native_approval_item(
+        let item = native_approval_item(
             &approval_id,
             &request,
             &available_scopes,
             native_target.clone(),
-            None,
-        ))
-        .expect("serialize native approval request params");
-        let cancel_token = self
+            /*decision*/ None,
+        );
+        let envelope = typed_item_envelope(
+            native_session_id,
+            native_turn_id,
+            item_id,
+            seq,
+            &item,
+            ItemState::Waiting,
+            Utc::now(),
+            /*created_at*/ None,
+        );
+        let turn = self
             .active_turns
-            .cancel_token_for_host_or_session(host_session_id, session_id)
-            .await;
-        let (request_ready_tx, request_ready_rx) = oneshot::channel();
-        let permission_request = async {
-            tokio::select! {
-                result = self.request_permission_from_controllers(
+            .interaction_owner(session_id, turn_id)
+            .await?;
+        let lifetime = turn.child_token();
+        let _guard = lifetime.clone().drop_guard();
+        self.persist_approval_checkpoint(
+            host_session_id,
+            session_id,
+            turn_id,
+            &approval_id,
+            &request,
+        )
+        .await?;
+        let mut replies = self
+            .register_control(host_session_id, kind, envelope, lifetime.clone())
+            .await?;
+        let (ready, enqueued) = oneshot::channel();
+        let direct = self.request_permission_from_controllers(
+            host_session_id,
+            owner_connection_id,
+            super::control_requests::PermissionControllerRequest {
+                acp_params: acp_request_permission_params(
                     host_session_id,
-                    owner_connection_id,
-                    super::control_requests::PermissionControllerRequest {
-                        acp_params: request_params,
-                        native_method: native_method.to_string(),
-                        native_params,
-                        ready: request_ready_tx,
-                    },
-                    cancel_token,
-                ) => result,
-                result = controller_rx.recv() => result.ok_or_else(|| {
-                    "permission controller recovery channel closed".to_string()
-                }),
-            }
-        };
-        let publish_waiting_item = async {
-            match request_ready_rx.await {
-                Ok(Ok(())) => {
-                    self.emit_native_item_started(
-                        native_session_id,
-                        native_turn_id,
-                        approval_item_id,
-                        Some(approval_item_seq),
-                        native_approval_item(
-                            &approval_id,
-                            &request,
-                            &available_scopes,
-                            native_target.clone(),
-                            None,
-                        ),
-                    )
-                    .await;
-                    Ok(())
+                    &request,
+                    &available_scopes,
+                ),
+                native_method: method.to_string(),
+                native_params: serde_json::to_value(&item).expect("serialize approval request"),
+                ready,
+            },
+            lifetime.clone(),
+        );
+        // A disconnected client can be replaced without replacing the waiting tool.
+        let wait = async {
+            tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => Err("approval interrupted".to_owned()),
+                Ok(answer) = direct => Ok(answer),
+                reply = replies.recv() => match reply {
+                    Some(ControlReply::Approval(decision, scope)) => Ok((decision, scope)),
+                    Some(ControlReply::UserInput(_)) | None => Err("approval expired".to_owned()),
                 }
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err("permission request readiness channel closed".to_string()),
             }
         };
-        let (permission_result, publish_result) =
-            tokio::join!(permission_request, publish_waiting_item);
-        // Reject unsupported Windows directory-capability scopes before the
-        // generic error arm below records an approved item, sends pending.tx,
-        // updates any cache/profile, or persists an always-allow rule.
-        let permission_result = admit_live_approval_scope(
+        let publish = async {
+            if matches!(enqueued.await, Ok(Ok(()))) && !lifetime.is_cancelled() {
+                self.emit_native_item_started(
+                    native_session_id,
+                    native_turn_id,
+                    item_id,
+                    Some(seq),
+                    item,
+                )
+                .await;
+            }
+        };
+        let (result, ()) = tokio::join!(wait, publish);
+        let (decision, scope) = match admit_live_approval_scope(
             cfg!(windows),
-            permission_result,
+            result,
             &request.resource,
             request.path.as_deref(),
-        );
-        let (decision, scope) = match permission_result {
-            Ok(decision) => decision,
+        ) {
+            Ok(answer) => answer,
             Err(error) => {
-                if let Some(persisted) = &persisted_approval {
-                    self.persist_resolved_approval_item(
-                        native_session_id,
-                        native_turn_id,
-                        &request,
-                        &available_scopes,
-                        devo_protocol::native::item::ApprovalDecisionKind::Cancelled,
-                        devo_protocol::native::item::ApprovalScope::Once,
-                        devo_protocol::native::item::ApprovalDecisionSource::ExternalPolicy,
-                        persisted,
-                    )
-                    .await;
-                }
-                if publish_result.is_ok() {
-                    self.emit_native_item_completed(
-                        native_session_id,
-                        native_turn_id,
-                        approval_item_id,
-                        Some(approval_item_seq),
-                        native_decided_approval_item(
-                            &approval_id,
-                            &request,
-                            &available_scopes,
-                            native_target.clone(),
-                            ApprovalDecision {
-                                decision:
-                                    devo_protocol::native::item::ApprovalDecisionKind::Cancelled,
-                                scope: devo_protocol::native::item::ApprovalScope::Once,
-                                decision_source:
-                                    devo_protocol::native::item::ApprovalDecisionSource::ExternalPolicy,
-                                decided_at: Utc::now(),
-                            },
-                        ),
-                    )
-                    .await;
-                }
-                self.session_interactive
-                    .remove_pending_approval(host_session_id, &approval_id)
-                    .await;
+                let _ = self.finish_control(&approval_id, /*response*/ None).await;
                 return Err(format!("permission request failed: {error}"));
             }
         };
-        publish_result.map_err(|error| format!("permission request failed: {error}"))?;
+        let native_decision = match &decision {
+            ApprovalDecisionValue::Approve => {
+                devo_protocol::native::item::ApprovalDecisionKind::Approved
+            }
+            ApprovalDecisionValue::Deny => {
+                devo_protocol::native::item::ApprovalDecisionKind::Denied
+            }
+            ApprovalDecisionValue::Cancel => {
+                devo_protocol::native::item::ApprovalDecisionKind::Cancelled
+            }
+        };
+        self.finish_control(
+            &approval_id,
+            Some(native_decided_approval_item(
+                &approval_id,
+                &request,
+                &available_scopes,
+                native_target,
+                ApprovalDecision {
+                    decision: native_decision,
+                    scope: native_approval_scope(&scope),
+                    decision_source: devo_protocol::native::item::ApprovalDecisionSource::User,
+                    decided_at: Utc::now(),
+                },
+            )),
+        )
+        .await?;
+        if turn.is_cancelled() {
+            return Err("approval interrupted".to_owned());
+        }
         let (outcome, reason) = match &decision {
             ApprovalDecisionValue::Approve => ("allow", None),
             ApprovalDecisionValue::Deny => ("deny", Some("rejected by user")),
@@ -1014,149 +986,90 @@ impl ServerRuntime {
             outcome,
             reason,
         );
-        let native_decision = match &decision {
-            ApprovalDecisionValue::Approve => {
-                devo_protocol::native::item::ApprovalDecisionKind::Approved
-            }
-            ApprovalDecisionValue::Deny => {
-                devo_protocol::native::item::ApprovalDecisionKind::Denied
-            }
-            ApprovalDecisionValue::Cancel => {
-                devo_protocol::native::item::ApprovalDecisionKind::Cancelled
-            }
-        };
-        if let Some(persisted) = &persisted_approval {
-            self.persist_resolved_approval_item(
-                native_session_id,
-                native_turn_id,
-                &request,
-                &available_scopes,
-                native_decision,
-                native_approval_scope(&scope),
-                devo_protocol::native::item::ApprovalDecisionSource::User,
-                persisted,
-            )
-            .await;
-        }
-        self.emit_native_item_completed(
-            native_session_id,
-            native_turn_id,
-            approval_item_id,
-            Some(approval_item_seq),
-            native_decided_approval_item(
-                &approval_id,
-                &request,
-                &available_scopes,
-                native_target,
-                ApprovalDecision {
-                    decision: native_decision,
-                    scope: native_approval_scope(&scope),
-                    decision_source: devo_protocol::native::item::ApprovalDecisionSource::User,
-                    decided_at: Utc::now(),
-                },
-            ),
-        )
-        .await;
-
-        if let Some(pending) = self
-            .session_interactive
-            .remove_pending_approval(host_session_id, &approval_id)
-            .await
-        {
-            let _ = pending.tx.send(decision.clone());
-            if matches!(decision, ApprovalDecisionValue::Approve) {
-                let (scope_tx, _) = oneshot::channel();
-                let pending_for_scope = PendingApproval {
-                    owner_session_id: pending.owner_session_id,
-                    turn_id: pending.turn_id,
-                    tool_name: pending.tool_name,
-                    resource: pending.resource,
-                    path: pending.path,
-                    host: pending.host,
-                    command_prefix: pending.command_prefix,
-                    command_pattern: pending.command_pattern,
-                    requests_escalation: pending.requests_escalation,
-                    command: pending.command,
-                    cwd: pending.cwd,
-                    sandbox_permissions: pending.sandbox_permissions,
-                    persisted: pending.persisted,
-                    checkpoint: pending.checkpoint,
-                    tx: scope_tx,
-                };
-                // Apply durable scope via the mailbox, and update live
-                // TurnInlineState so the same turn's later tool calls see
-                // PathPrefix/Session grants without waiting on MergeTurn.
-                self.apply_approval_scope_to_turn_inline(
-                    host_session_id,
-                    &scope,
-                    &pending_for_scope,
-                )
+        if matches!(decision, ApprovalDecisionValue::Approve) {
+            let pending_for_scope = PendingApproval {
+                tool_name: request.tool_name.clone(),
+                resource: Some(request.resource.clone()),
+                path: request.path.clone(),
+                host: request.host.clone(),
+                command_prefix: request.command_prefix.clone(),
+                command_pattern: request.command_pattern.clone(),
+                requests_escalation: request.sandbox_permissions.requests_escalation(),
+                command: devo_core::tools::command_str_for_permission_request(&request),
+                cwd: request.cwd.clone(),
+                sandbox_permissions: devo_core::tools::sandbox_permission_cache_key_from_input(
+                    &request.input,
+                ),
+            };
+            // Apply durable scope via the mailbox, and update live
+            // TurnInlineState so the same turn's later tool calls see
+            // PathPrefix/Session grants without waiting on MergeTurn.
+            self.apply_approval_scope_to_turn_inline(host_session_id, &scope, &pending_for_scope)
                 .await;
-                // P3 durable-rule captures (§8) — taken before the pending
-                // value moves into the actor call.
-                let prefix_to_persist = (scope == ApprovalScopeValue::CommandPrefixPersist)
-                    .then(|| pending_for_scope.command_prefix.clone())
-                    .flatten();
-                let path_to_persist = matches!(scope, ApprovalScopeValue::PathPrefixPersist)
-                    .then(|| {
-                        pending_for_scope.path.as_ref().map(|path| {
-                            (
-                                crate::runtime::session_actor::approval_scope::path_prefix_grant_root(path),
-                                matches!(
-                                    pending_for_scope.resource.as_ref(),
-                                    Some(devo_safety::ResourceKind::FileWrite)
-                                ),
-                            )
-                        })
+            // P3 durable-rule captures (§8) — taken before the pending
+            // value moves into the actor call.
+            let prefix_to_persist = (scope == ApprovalScopeValue::CommandPrefixPersist)
+                .then(|| pending_for_scope.command_prefix.clone())
+                .flatten();
+            let path_to_persist = matches!(scope, ApprovalScopeValue::PathPrefixPersist)
+                .then(|| {
+                    pending_for_scope.path.as_ref().map(|path| {
+                        (
+                            crate::runtime::session_actor::approval_scope::path_prefix_grant_root(
+                                path,
+                            ),
+                            matches!(
+                                pending_for_scope.resource.as_ref(),
+                                Some(devo_safety::ResourceKind::FileWrite)
+                            ),
+                        )
                     })
-                    .flatten();
-                let host_to_persist = matches!(scope, ApprovalScopeValue::HostPersist)
-                    .then(|| pending_for_scope.host.clone())
-                    .flatten();
-                if let Some(session_handle) = self.session(host_session_id).await {
-                    session_handle
-                        .apply_approval_scope(scope, pending_for_scope)
-                        .await;
-                    // P3 durable rules (§8): always-scopes persist at
-                    // resolution time, mirroring CommandPrefixPersist.
-                    if let Some((root, write)) = path_to_persist
-                        && let Err(error) = self.persist_path_prefix_rule(&root, write).await
-                    {
-                        tracing::warn!(
-                            session_id = %host_session_id,
-                            error = %error,
-                            "failed to persist path prefix rule"
-                        );
-                    }
-                    if let Some(host) = host_to_persist
-                        && let Err(error) = self.persist_host_rule(&host).await
-                    {
-                        tracing::warn!(
-                            session_id = %host_session_id,
-                            error = %error,
-                            "failed to persist host rule"
-                        );
-                    }
-                    if let Some(prefix) = prefix_to_persist
-                        && let Err(error) = self.persist_command_prefix_rule(&prefix).await
-                    {
-                        tracing::warn!(
-                            session_id = %host_session_id,
-                            error = %error,
-                            "failed to persist command prefix rule"
-                        );
-                    }
+                })
+                .flatten();
+            let host_to_persist = matches!(scope, ApprovalScopeValue::HostPersist)
+                .then(|| pending_for_scope.host.clone())
+                .flatten();
+            if let Some(session_handle) = self.session(host_session_id).await {
+                session_handle
+                    .apply_approval_scope(scope, pending_for_scope)
+                    .await;
+                // P3 durable rules (§8): always-scopes persist at
+                // resolution time, mirroring CommandPrefixPersist.
+                if let Some((root, write)) = path_to_persist
+                    && let Err(error) = self.persist_path_prefix_rule(&root, write).await
+                {
+                    tracing::warn!(
+                        session_id = %host_session_id,
+                        error = %error,
+                        "failed to persist path prefix rule"
+                    );
+                }
+                if let Some(host) = host_to_persist
+                    && let Err(error) = self.persist_host_rule(&host).await
+                {
+                    tracing::warn!(
+                        session_id = %host_session_id,
+                        error = %error,
+                        "failed to persist host rule"
+                    );
+                }
+                if let Some(prefix) = prefix_to_persist
+                    && let Err(error) = self.persist_command_prefix_rule(&prefix).await
+                {
+                    tracing::warn!(
+                        session_id = %host_session_id,
+                        error = %error,
+                        "failed to persist command prefix rule"
+                    );
                 }
             }
         }
 
-        complete_approval_wait(rx)
-            .await
-            .and_then(|decision| match decision {
-                ApprovalDecisionValue::Approve => Ok(approved_permission_grant(&request)),
-                ApprovalDecisionValue::Deny => Err("rejected by user".to_string()),
-                ApprovalDecisionValue::Cancel => Err("cancelled by user".to_string()),
-            })
+        match decision {
+            ApprovalDecisionValue::Approve => Ok(approved_permission_grant(&request)),
+            ApprovalDecisionValue::Deny => Err("rejected by user".to_string()),
+            ApprovalDecisionValue::Cancel => Err("cancelled by user".to_string()),
+        }
     }
 }
 

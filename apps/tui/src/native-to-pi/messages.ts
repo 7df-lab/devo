@@ -8,6 +8,7 @@
 import {
   IPYTHON_STATE_RESTORED_CUSTOM_TYPE, NATIVE_REFINEMENT_CUSTOM_TYPE, NATIVE_SHELL_COMPLETION_CUSTOM_TYPE, type NativeHostCellDisplay,
 } from "@earendil-works/pi-coding-agent/messages";
+import { skillSelectorFirst } from "../native-skills.js";
 import { childCompletionStatus } from "./agent-display.js";
 import { backgroundShellDisplay, cleanHostDisplayText, hostMessageLabel, hostMessageSender } from "./host-message-display.js";
 import { shapeHostedToolResult, toolResultName } from "./tool-results.js";
@@ -158,7 +159,7 @@ export function nativeItemToAgentMessages(envelope: unknown): AgentMessageLike[]
   }
 
   if (type === "userMessage") {
-    const parts = Array.isArray(item.content) ? item.content : [];
+    const parts = Array.isArray(item.content) ? skillSelectorFirst(item.content) : [];
     const content: Array<Record<string, unknown>> = [];
     for (const c of parts) {
       if (!c || typeof c !== "object") continue;

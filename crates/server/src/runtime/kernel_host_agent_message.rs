@@ -311,7 +311,7 @@ impl ServerRuntime {
             "taskId": target.to_string(),
             "receiverRole": role,
             "targetSessionId": target.to_string(),
-            "queueItemId": accepted.queue_item_id.to_string(),
+            "queueItemId": accepted.queue_item_id,
         });
         if role == "parent" {
             receipt["parentSessionId"] = target.to_string().into();

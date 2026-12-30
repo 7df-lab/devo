@@ -9,11 +9,8 @@ pub(crate) struct ExecuteTurnRequest {
     pub(crate) turn: crate::turn::RuntimeTurn,
     /// Resolved model, provider, reasoning, tool, web, and token-budget settings for this turn.
     pub(crate) turn_config: devo_core::TurnConfig,
-    /// User-facing rendering of the submitted input. Visible turns persist this as the displayed
-    /// user message; hidden continuation turns keep it out of the transcript.
-    pub(crate) display_input: String,
-    /// Stable domain ID for one logical user message, when supplied by the client.
-    pub(crate) client_user_message_id: Option<String>,
+    /// Materialized message to incorporate into the next prompt checkpoint.
+    pub(crate) input_item_id: Option<devo_protocol::ItemId>,
     /// Native resolved prompt text. Visible turns push this as the user-role message when the
     /// input resolver did not return structured `input_messages`.
     pub(crate) input: String,
@@ -22,18 +19,9 @@ pub(crate) struct ExecuteTurnRequest {
     pub(crate) input_messages: Vec<String>,
     /// Base64-encoded image parts resolved from local image inputs.
     pub(crate) input_images: Vec<devo_protocol::PromptImagePart>,
-    /// Filesystem paths for successfully resolved local images (persisted on
-    /// the user-message [`TextItem`] for history rebuild / projection).
-    pub(crate) input_image_paths: Vec<std::path::PathBuf>,
-    /// Collaboration mode to install on the core session for this query; it also drives
-    /// mode-specific stream handling such as proposed-plan parsing.
-    pub(crate) collaboration_mode: devo_protocol::CollaborationMode,
     /// Controls whether this executor emits/pushes a visible user message or runs hidden work such
     /// as goal continuation, and carries the hidden goal context when needed.
     pub(crate) input_mode: super::super::TurnInputMode,
-    /// When true, `prepare_turn_execution_for_actor` skips the transcript UserMessage emit
-    /// because the turn/start handler already projected it (before `TurnStarted`).
-    pub(crate) user_message_already_emitted: bool,
 }
 
 pub(super) struct PendingToolCall {
@@ -107,19 +95,14 @@ impl TurnQueryOutcome {
 }
 
 pub(super) struct QueuedTurnInput {
-    pub(super) claimed_turn_id: NativeTurnId,
+    pub(super) turn_id: NativeTurnId,
     pub(super) original: devo_protocol::PendingInputItem,
-    /// Native queue entry id of the drained entry (`queue/updated`
-    /// `drained` notification, 01 §4.3).
-    pub(super) queued_item_id: devo_protocol::native::ids::QueueItemId,
     pub(super) host_origin: Option<devo_protocol::native::host_message::HostMessageOrigin>,
-    pub(super) client_user_message_id: Option<String>,
+    pub(super) user_message: devo_protocol::native::item::Item,
     pub(super) display_input: String,
     pub(super) input_text: String,
     pub(super) input_messages: Vec<String>,
     pub(super) input_images: Vec<devo_protocol::PromptImagePart>,
-    pub(super) input_image_paths: Vec<std::path::PathBuf>,
-    pub(super) collaboration_mode: devo_protocol::CollaborationMode,
     pub(super) model_selection: Option<String>,
     pub(super) subagent_usage_owner: Option<(devo_core::SessionId, Option<NativeTurnId>)>,
 }

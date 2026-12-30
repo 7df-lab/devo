@@ -6,7 +6,6 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::SessionId;
-use crate::turn::CollaborationMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct SessionStartParams {
@@ -72,8 +71,6 @@ pub enum SessionHistoryEntry {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
-        #[serde(default)]
-        collaboration_mode: CollaborationMode,
     },
     /// Migrate/ACP-only synthetic row (live path uses `Item::Warning`).
     Error {

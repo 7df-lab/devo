@@ -322,7 +322,6 @@ mod tests {
             title: "gpt-5".into(),
             body: String::new(),
             duration_ms: Some(42),
-            collaboration_mode: Default::default(),
         };
 
         let update =

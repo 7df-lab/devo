@@ -20,7 +20,6 @@ pub(super) fn legacy_turn(session: SessionId, turn_id: TurnId, input: u64) -> Ro
                 variant: None,
                 reasoning_effort: None,
             },
-            collaboration_mode: None,
             started_at: now,
             completed_at: Some(now),
             error: None,
@@ -306,9 +305,12 @@ fn resumed_child_attempt_keeps_original_turn_owner_after_new_parent_message() {
     );
     let guard = CallAttemptGuard::new(
         replay,
-        RuntimeCallContext::new(f.session.id, Some(child_turn), UsagePurpose::TurnQuery),
-        "test".into(),
-        request(),
+        RuntimeCallContext::new(MeteredCall::TurnQuery {
+            session_id: f.session.id,
+            turn_id: child_turn,
+        }),
+        "test",
+        &request(),
     );
     assert_eq!(guard.context.parent, Some(original));
     drop(guard);
@@ -322,9 +324,11 @@ fn overhead_only_terminal_summary_is_not_a_second_charge_after_restart() {
     f.ledger
         .record(
             "compact-attempt",
-            &RuntimeCallContext::new(session, Some(turn), UsagePurpose::Compaction),
-            "test",
-            &request(),
+            &RuntimeCallContext::new(MeteredCall::Compaction {
+                session_id: session,
+                turn_id: turn,
+            }),
+            &model_binding("test", &request()),
             UsageCallOutcome::Succeeded,
             Some(&reported(30, 4)),
         )

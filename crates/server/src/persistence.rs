@@ -88,7 +88,6 @@ pub(crate) fn invent_session_persistence_extras() -> SessionPersistenceExtras {
         session_context: None,
         cli_version: env!("CARGO_PKG_VERSION").into(),
         source: "cli".into(),
-        collaboration_mode: None,
         permission_preset: None,
         agent_path: None,
         agent_nickname: None,
@@ -98,6 +97,10 @@ pub(crate) fn invent_session_persistence_extras() -> SessionPersistenceExtras {
 
 /// Owns canonical append-only rollout persistence rooted at the server data directory.
 pub(crate) struct RolloutStore {
+    #[cfg(test)]
+    pub(crate) fail_delivery_write: Arc<StdMutex<Option<devo_protocol::ItemId>>>,
+    #[cfg(test)]
+    pub(crate) fail_next_header: Arc<std::sync::atomic::AtomicBool>,
     /// Root data directory that contains `sessions/` and `session-artifacts/`.
     data_root: PathBuf,
     /// Strong per-store cache of the process-global journal engines. Clones
@@ -399,6 +402,10 @@ impl std::fmt::Debug for RolloutStore {
 impl Clone for RolloutStore {
     fn clone(&self) -> Self {
         Self {
+            #[cfg(test)]
+            fail_delivery_write: Arc::clone(&self.fail_delivery_write),
+            #[cfg(test)]
+            fail_next_header: Arc::clone(&self.fail_next_header),
             data_root: self.data_root.clone(),
             journals: Arc::clone(&self.journals),
             event_log: self.event_log.as_ref().map(Arc::clone),
@@ -410,6 +417,10 @@ impl RolloutStore {
     /// Creates a rollout store rooted at the supplied server home directory.
     pub(crate) fn new(data_root: PathBuf, event_log: Option<Arc<Database>>) -> Self {
         Self {
+            #[cfg(test)]
+            fail_delivery_write: Arc::default(),
+            #[cfg(test)]
+            fail_next_header: Arc::default(),
             data_root,
             journals: Arc::new(StdMutex::new(HashMap::new())),
             event_log,
@@ -635,7 +646,6 @@ impl RolloutStore {
             fork_at_turn_id,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         }
@@ -855,6 +865,13 @@ impl RolloutStore {
         extras: Option<TurnPersistenceExtras>,
         session_context: Option<SessionContext>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_header
+            .swap(/*val*/ false, std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!("injected turn header failure");
+        }
         if let Some(session_context) = session_context
             && !*session_context_recorded
         {
@@ -911,6 +928,7 @@ impl RolloutStore {
         let item_id = item.id;
         let tree_edge_line = devo_core::tree_edge_line(Utc::now(), session_id, item_id, parent_id);
         let item_line = RolloutLine::Item {
+            delivery: None,
             v: ROLLOUT_FORMAT_VERSION,
             timestamp: Utc::now(),
             item,
@@ -1671,6 +1689,7 @@ impl RolloutStore {
         item: devo_protocol::native::item::ItemEnvelope,
     ) -> Result<()> {
         let line = RolloutLine::Item {
+            delivery: None,
             v: 2,
             timestamp: Utc::now(),
             item,
@@ -1845,8 +1864,10 @@ impl RolloutStore {
             Ok(())
         })();
         if let Err(error) = result {
-            if journal_stamp(rollout_path).len > original_len {
-                let _ = truncate_rollout(rollout_path, original_len);
+            if journal_stamp(rollout_path).len > original_len
+                && let Err(rollback) = truncate_rollout(rollout_path, original_len)
+            {
+                return Err(error.context(UncertainAppend(rollback)));
             }
             guard.write = None;
             return Err(error);
@@ -1913,10 +1934,27 @@ impl RolloutStore {
         }
         let first_line_index = state.next_line_index;
         for rollout_line in rollout_lines {
-            serde_json::to_writer(&mut file, rollout_line)
+            let mut encoded = serde_json::to_vec(rollout_line)
                 .with_context(|| format!("serialize rollout line {}", rollout_path.display()))?;
-            file.write_all(b"\n")
-                .with_context(|| format!("write rollout newline {}", rollout_path.display()))?;
+            encoded.push(b'\n');
+            #[cfg(test)]
+            if let RolloutLine::Item {
+                item,
+                delivery: Some(_),
+                ..
+            } = rollout_line
+                && self
+                    .fail_delivery_write
+                    .lock()
+                    .unwrap()
+                    .take_if(|id| *id == item.id)
+                    .is_some()
+            {
+                file.write_all(&encoded[..encoded.len() / 2])?;
+                anyhow::bail!("injected partial inbox write");
+            }
+            file.write_all(&encoded)
+                .with_context(|| format!("write rollout line {}", rollout_path.display()))?;
         }
         file.flush()
             .with_context(|| format!("flush rollout file {}", rollout_path.display()))?;
@@ -2055,9 +2093,6 @@ fn merge_session_extras(
     }
     if !incoming.source.is_empty() {
         merged.source = incoming.source.clone();
-    }
-    if incoming.collaboration_mode.is_some() {
-        merged.collaboration_mode = incoming.collaboration_mode;
     }
     if incoming.permission_preset.is_some() {
         merged.permission_preset = incoming.permission_preset;
@@ -2215,13 +2250,17 @@ fn discard_rollout_crash_tail(rollout_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not establish append rollback: {0}")]
+pub(crate) struct UncertainAppend(anyhow::Error);
+
 fn truncate_rollout(rollout_path: &Path, keep_len: u64) -> Result<()> {
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .open(rollout_path)
-        .with_context(|| format!("open rollout for truncate {}", rollout_path.display()))?
-        .set_len(keep_len)
-        .with_context(|| format!("truncate rollout crash tail {}", rollout_path.display()))
+        .with_context(|| format!("open rollout for truncate {}", rollout_path.display()))?;
+    file.set_len(keep_len)?;
+    file.sync_data().context("synchronize rollout truncation")
 }
 
 /// Builds the write-path state for an existing rollout file by replaying its
@@ -2324,7 +2363,7 @@ struct ReplayState {
     #[serde(skip)]
     summarized_turn_ids: HashSet<TurnId>,
     last_activity_at: Option<chrono::DateTime<Utc>>,
-    /// Field-level session settings accumulated during replay (L2-DES-CONV-002
+    /// Field-level session settings accumulated during replay (
     /// Phase 1). The last line per field wins; a `PermissionPreset` line
     /// clears the explicit `SandboxProfile` override (the preset re-implies
     /// the sandbox), matching the approved patch-interaction rule.
@@ -2611,7 +2650,14 @@ impl ReplayState {
             RolloutLine::Turn { turn, extras, .. } => {
                 self.apply_native_turn(*turn, extras.map(|extras| *extras))
             }
-            RolloutLine::Item { item, .. } => {
+            RolloutLine::Item { item, delivery, .. } => {
+                if let Some(delivery) = delivery {
+                    self.tree_edges.insert(item.id, item.parent_id);
+                    if delivery.leaf_epoch >= self.leaf_epoch {
+                        self.leaf_epoch = delivery.leaf_epoch;
+                        self.transcript_leaf_id = Some(item.id);
+                    }
+                }
                 self.apply_native_item_envelope(item)?;
                 Ok(())
             }
@@ -2806,26 +2852,7 @@ impl ReplayState {
                         .as_deref()
                         .and_then(|selection| selection.parse().ok());
                 }
-                SessionSettingsField::CollaborationMode => {
-                    match serde_json::from_value::<devo_protocol::CollaborationMode>(value) {
-                        Ok(mode) => {
-                            if session.extras.collaboration_mode.is_some_and(|m| m != mode) {
-                                tracing::warn!(
-                                    session_id = %session_id,
-                                    "settings field line disagrees with SessionMeta collaboration_mode; field line wins"
-                                );
-                            }
-                            session.extras.collaboration_mode = Some(mode);
-                            session.native.settings.mode = Some(match mode {
-                                devo_protocol::CollaborationMode::Build => "build".to_string(),
-                                devo_protocol::CollaborationMode::Plan => "plan".to_string(),
-                            });
-                        }
-                        Err(error) => {
-                            tracing::warn!(session_id = %session_id, %error, "ignoring damaged collaborationMode settings line");
-                        }
-                    }
-                }
+                SessionSettingsField::RetiredMode => {}
                 // Applied to `core_session.config` after the preset
                 // derivation, not to the record (the record has no sandbox
                 // profile name field).
@@ -2899,7 +2926,7 @@ impl ReplayState {
             .unwrap_or(replayed.native.last_activity_at);
         replayed.native.last_activity_at = last_activity_at;
         // Field-level settings lines win over the whole-record SessionMeta
-        // values (L2-DES-CONV-002 Phase 1); apply before the derivations below.
+        // values ( Phase 1); apply before the derivations below.
         let has_model_setting = self
             .session_settings
             .contains_key(&SessionSettingsField::Model);
@@ -2964,18 +2991,13 @@ impl ReplayState {
             .or_else(|| replayed.extras.session_context.clone());
         // The next query advertises the live catalog after the locked prefix.
         core_session.latest_turn_context = self.latest_turn_context.clone();
-        if let Some(latest_turn_context) = core_session.latest_turn_context.as_ref() {
-            core_session.collaboration_mode = latest_turn_context.collaboration_mode;
-            if !latest_turn_context.prompt_python_skills.is_empty()
-                && let Some(context) = core_session.session_context.as_mut()
-            {
-                context
-                    .installed_python_skills
-                    .clone_from(&latest_turn_context.prompt_python_skills);
-            }
-        }
-        if let Some(mode) = replayed.extras.collaboration_mode {
-            core_session.collaboration_mode = mode;
+        if let Some(latest_turn_context) = core_session.latest_turn_context.as_ref()
+            && !latest_turn_context.prompt_python_skills.is_empty()
+            && let Some(context) = core_session.session_context.as_mut()
+        {
+            context
+                .installed_python_skills
+                .clone_from(&latest_turn_context.prompt_python_skills);
         }
         if let Some(preset) = replayed.extras.permission_preset {
             let safety_preset = match preset {
@@ -3152,10 +3174,6 @@ impl ReplayState {
         native.model.variant = turn_config.variant.clone();
         native.model.reasoning_effort = summary_reasoning_effort;
         native.settings.reasoning_effort = summary_reasoning_effort_selection.clone();
-        native.settings.mode = Some(match core_session.collaboration_mode {
-            devo_protocol::CollaborationMode::Build => "build".to_string(),
-            devo_protocol::CollaborationMode::Plan => "plan".to_string(),
-        });
         native.settings.effective_context_window = Some(applied_compaction_limit);
         native.usage = SessionUsage {
             total: UsageTotals {
@@ -3189,7 +3207,6 @@ impl ReplayState {
             last_query_usage: self.latest_query_usage.clone(),
             last_query_total_tokens,
             last_context_occupancy: self.latest_context_occupancy.clone(),
-            collaboration_mode: core_session.collaboration_mode,
         };
 
         // Native turn map is the resume/fork source of truth — no TurnRecord bridge.
@@ -3873,6 +3890,7 @@ pub(crate) fn turn_persistence_extras_from_runtime(
     context_occupancy: Option<devo_protocol::native::item::ContextOccupancy>,
 ) -> TurnPersistenceExtras {
     TurnPersistenceExtras {
+        inherited_from_session_id: None,
         session_context,
         turn_context,
         request_thinking: turn.extras.request_thinking.clone(),

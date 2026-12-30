@@ -22,8 +22,18 @@ export function invocableSkills(skills: SkillInfo[]) {
   return skills.filter(skill => skill.enabled !== false && !ambiguous.has(skill.name));
 }
 
+/** Desktop can send the task before its skill. The editable slash command needs the selector first. */
+export function skillSelectorFirst<T extends { type?: unknown }>(input: T[]): T[] {
+  return input.length === 2 && input[0]?.type === "text" && input[1]?.type === "skill"
+    ? [input[1], input[0]]
+    : input;
+}
+
 /** Use the server's explicit selector. A missing or disabled skill must not silently run as ordinary text. */
 export function skillPromptInput(message: string) {
+  const plan = /^\s*\/plan(?:\s+([\s\S]*))?$/iu.exec(message);
+  if (plan && !plan[1]?.trim()) throw new Error("Usage: /plan <task to plan>");
+  if (plan) message = `/skill:plan ${plan[1]}`;
   const match = /^\/skill:(\S+)(?:\s+([\s\S]*))?$/u.exec(message);
   if (!match) {
     if (/^\/skill:(?:\s|$)/u.test(message)) throw new Error("Usage: /skill:<name> <task>. Find a skill with /skills.");

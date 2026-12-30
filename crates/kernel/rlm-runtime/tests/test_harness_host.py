@@ -66,9 +66,9 @@ class HarnessHostTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_host_denial_keeps_last_view_and_never_falls_back(self):
         state = harness.HarnessState()
-        request = AsyncMock(side_effect=RuntimeError("denied: harness.create blocked in Plan mode"))
+        request = AsyncMock(side_effect=RuntimeError("denied: harness.create"))
         with patch.object(rlm, "host_request", request):
-            with self.assertRaisesRegex(RuntimeError, "Plan mode"):
+            with self.assertRaisesRegex(RuntimeError, "denied: harness.create"):
                 await state.create_memory("Note", "text")
         self.assertEqual(state.snapshot()["entries"], snapshot()["entries"])
         self.assertFalse(state._in_memory)

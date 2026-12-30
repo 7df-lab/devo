@@ -14,15 +14,12 @@ use devo_core::event_projection::{session_stream_id, sessions_stream_id};
 use devo_protocol::native::error::AgentError;
 use devo_protocol::native::error::codes;
 use devo_protocol::native::event::{
-    ControlRequestKind, EventCursor, EventEnvelope, PendingControlRequest, SnapshotData,
-    StreamSelector, StreamSnapshot, SubscriptionAckParams, SubscriptionCreateParams,
-    SubscriptionCreateResult, SubscriptionReplay, SubscriptionUnsubscribeParams,
-    SubscriptionUpdateParams,
+    EventCursor, EventEnvelope, PendingControlRequest, SnapshotData, StreamSelector,
+    StreamSnapshot, SubscriptionAckParams, SubscriptionCreateParams, SubscriptionCreateResult,
+    SubscriptionReplay, SubscriptionUnsubscribeParams, SubscriptionUpdateParams,
 };
-use devo_protocol::native::ids::{
-    SessionId as NativeSessionId, SubscriptionId, TurnId as NativeTurnId,
-};
-use devo_protocol::native::item::{ApprovalTarget, Item, ItemEnvelope, ItemState, UserInput};
+use devo_protocol::native::ids::{SessionId as NativeSessionId, SubscriptionId};
+use devo_protocol::native::item::UserInput;
 use devo_protocol::native::queue::QueueEntry;
 use devo_protocol::native::rpc_admin::RuntimePingResult;
 use devo_protocol::native::session::SessionStatus;
@@ -150,7 +147,7 @@ impl ServerRuntime {
                 }
             }
         }
-        result.pending_control_requests = self.pending_control_requests(&params.selectors).await;
+        result.pending_control_requests = self.pending_control_requests(&params.selectors);
 
         // Seed the ack floor with the create-time barriers: create already
         // handed the client everything up to `cursors`, so a later ack below
@@ -674,7 +671,7 @@ impl ServerRuntime {
 
     /// Pending approvals/structured questions of the subscribed sessions
     /// (08 §4: reconnecting clients must be able to answer them).
-    pub(crate) async fn pending_control_requests(
+    pub(crate) fn pending_control_requests(
         &self,
         selectors: &[StreamSelector],
     ) -> Vec<PendingControlRequest> {
@@ -683,97 +680,11 @@ impl ServerRuntime {
             let StreamSelector::Session { session_id } = selector else {
                 continue;
             };
-            let snapshot = self.session_interactive.pending_snapshot(*session_id).await;
-            for approval in snapshot.approvals {
-                let (native_session_id, native_turn_id) = self
-                    .native_session_turn_ids(approval.owner_session_id, approval.turn_id)
-                    .await;
-                let command = approval.command.clone();
-                let kind = if command.is_some() {
-                    ControlRequestKind::ApprovalCommand
-                } else if matches!(
-                    approval.resource,
-                    Some(devo_safety::ResourceKind::FileWrite)
-                ) {
-                    ControlRequestKind::ApprovalFileChange
-                } else {
-                    ControlRequestKind::ApprovalPermission
-                };
-                let target = if let Some(path) = &approval.path {
-                    Some(ApprovalTarget::Path { path: path.clone() })
-                } else if let Some(host) = &approval.host {
-                    Some(ApprovalTarget::Host { host: host.clone() })
-                } else {
-                    command
-                        .clone()
-                        .map(|command| ApprovalTarget::Command { command })
-                };
-                out.push(PendingControlRequest {
-                    request_id: approval.approval_id.clone(),
-                    kind,
-                    item: waiting_item_envelope(
-                        &native_session_id,
-                        native_turn_id,
-                        approval.persisted.as_ref(),
-                        Item::Approval {
-                            approval_id: approval.approval_id.clone(),
-                            target_item_id: None,
-                            action_summary: command.unwrap_or_else(|| approval.tool_name.clone()),
-                            justification: String::new(),
-                            resource: approval.resource.map(|resource| format!("{resource:?}")),
-                            available_scopes: approval.available_scopes.clone(),
-                            command_pattern: approval.command_pattern.clone(),
-                            command_prefix: approval.command_prefix.clone(),
-                            target,
-                            decision: None,
-                        },
-                    ),
-                });
+            for request in self.session_interactive.pending_snapshot(*session_id) {
+                if !out.contains(&request) {
+                    out.push(request);
+                }
             }
-            for user_input in snapshot.user_inputs {
-                let (native_session_id, native_turn_id) = self
-                    .native_session_turn_ids(user_input.owner_session_id, user_input.turn_id)
-                    .await;
-                out.push(PendingControlRequest {
-                    request_id: user_input.request_id.clone(),
-                    kind: ControlRequestKind::UserInput,
-                    item: waiting_item_envelope(
-                        &native_session_id,
-                        native_turn_id,
-                        user_input.persisted.as_ref(),
-                        Item::UserInputRequest {
-                            request_id: user_input.request_id.clone(),
-                            target_item_id: None,
-                            questions: user_input
-                                .questions
-                                .into_iter()
-                                .map(|question| devo_protocol::native::item::UserQuestion {
-                                    id: question.id,
-                                    header: question.header,
-                                    question: question.question,
-                                    is_other: question.is_other,
-                                    is_secret: question.is_secret,
-                                    options: question.options.map(|options| {
-                                        options
-                                            .into_iter()
-                                            .map(|option| {
-                                                devo_protocol::native::item::UserQuestionOption {
-                                                    label: option.label,
-                                                    description: option.description,
-                                                }
-                                            })
-                                            .collect()
-                                    }),
-                                })
-                                .collect(),
-                            answers: None,
-                        },
-                    ),
-                });
-            }
-
-            // Waiting items are restored into live lanes on hydrate so a
-            // reconnecting desktop client can still answer them after restart.
         }
         out
     }
@@ -833,30 +744,6 @@ impl ServerRuntime {
             .count();
         self.sessions_by_cwd_subscriptions
             .store(count, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Builds the waiting-state envelope for a pending control request. The
-fn waiting_item_envelope(
-    session_id: &NativeSessionId,
-    turn_id: NativeTurnId,
-    persisted: Option<&crate::execution::PersistedLivingItem>,
-    item: Item,
-) -> ItemEnvelope {
-    let now = Utc::now();
-    ItemEnvelope {
-        id: persisted
-            .map(|persisted| persisted.item_id)
-            .unwrap_or_default(),
-        session_id: *session_id,
-        turn_id,
-        seq: persisted.map_or(0, |persisted| persisted.seq),
-        revision: 1,
-        created_at: persisted.map_or(now, |persisted| persisted.created_at),
-        updated_at: now,
-        state: ItemState::Waiting,
-        item,
-        parent_id: None,
     }
 }
 

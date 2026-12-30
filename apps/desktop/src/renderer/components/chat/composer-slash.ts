@@ -4,9 +4,12 @@
  * names; each surface decides what it can actually execute.
  */
 
+import { parseSkillPrompt } from "@devo-ai/sdk/v2/skills"
+
 export type ComposerSlashName =
 	| "model"
 	| "compact"
+	| "recover"
 	| "fork"
 	| "side"
 	| "goal"
@@ -22,6 +25,7 @@ export type ParsedComposerSlash = {
 const FIRST_PARTY_NAMES = new Set<string>([
 	"model",
 	"compact",
+	"recover",
 	"fork",
 	"side",
 	"btw",
@@ -49,16 +53,21 @@ export function requiresExistingSession(name: ComposerSlashName): boolean {
 export type GoalTransition = "pause" | "resume" | "cancel" | "complete" | "clear"
 
 type ComposerSubmission = {
-	kind: "command" | "prompt" | "goal" | "plan"
+	kind: "command" | "prompt" | "goal"
 	text: string
-} | { kind: "transition"; action: GoalTransition }
+} | { kind: "skill"; name: string; text: string } | { kind: "transition"; action: GoalTransition }
 
-/** Keep inline command arguments in the same submission as the requested mode. */
+/** A skill applies only to the submission that selected it. */
 export function resolveComposerSubmission(
 	text: string,
 	options: { session: "new" | "existing"; goal?: boolean; hasAttachments?: boolean },
 ): ComposerSubmission {
+	const skill = parseSkillPrompt(text)
+	if (skill) return { kind: "skill", ...skill }
 	const command = options.goal ? null : parseComposerSlash(text)
+	if (command?.name === "recover" && (command.args || options.hasAttachments)) {
+		throw new Error("/recover does not accept arguments or attachments.")
+	}
 	if (options.session === "new" && command && requiresExistingSession(command.name)) {
 		throw new Error(`/${command.name} requires an existing conversation. Open a chat first.`)
 	}
@@ -71,7 +80,6 @@ export function resolveComposerSubmission(
 		}
 		return { kind: "goal", text: command?.args ?? text.trim() }
 	}
-	if (command?.name === "plan" && command.args) return { kind: "plan", text: command.args }
 	if (!command || command.name === "research") return { kind: "prompt", text }
 	if (options.hasAttachments) throw new Error("Send attachments as a message before running this command.")
 	return { kind: "command", text }

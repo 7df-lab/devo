@@ -5,7 +5,31 @@ use super::super::*;
 
 const TURN_INTERRUPT_TERMINAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterruptIntent {
+    PreserveRecovery,
+    Abandon,
+}
+
 impl ServerRuntime {
+    pub(super) async fn stop_live_turn(
+        self: &Arc<Self>,
+        request_id: serde_json::Value,
+        session_id: SessionId,
+        turn_id: TurnId,
+    ) -> serde_json::Value {
+        self.handle_turn_interrupt_translated(
+            request_id,
+            TurnInterruptParams {
+                session_id,
+                turn_id,
+                reason: Some("Stopped by user.".into()),
+            },
+            InterruptIntent::PreserveRecovery,
+        )
+        .await
+    }
+
     pub(crate) async fn interrupt_turn(
         self: &Arc<Self>,
         request_id: serde_json::Value,
@@ -21,7 +45,7 @@ impl ServerRuntime {
                 );
             }
         };
-        self.handle_turn_interrupt_translated(request_id, params)
+        self.handle_turn_interrupt_translated(request_id, params, InterruptIntent::Abandon)
             .await
     }
 
@@ -29,6 +53,7 @@ impl ServerRuntime {
         self: &Arc<Self>,
         request_id: serde_json::Value,
         params: TurnInterruptParams,
+        intent: InterruptIntent,
     ) -> serde_json::Value {
         let session_id = params.session_id;
         let turn_id = params.turn_id;
@@ -45,6 +70,13 @@ impl ServerRuntime {
         // for that terminal status; claiming `active_turn` is only an orphan
         // fallback after the wait times out.
         if self.runtime_active_turn_id(session_id).await != Some(turn_id) {
+            if intent == InterruptIntent::PreserveRecovery {
+                let status = self
+                    .recent_terminal_turn_status(turn_id)
+                    .await
+                    .map_or(TurnStatus::Interrupted, |terminal| terminal.status);
+                return self.turn_interrupt_success(request_id, turn_id, status);
+            }
             match self
                 .cancel_saved_turn(session_id, Some(turn_id), /*expected_revision*/ None)
                 .await
@@ -89,13 +121,14 @@ impl ServerRuntime {
         // `interrupt_child_runtime_work` for why removing here races with
         // `run_turn_model_query` fetching the same token.
         let cancel_token = self.active_turns.cancel_token(session_id).await;
-        if self.runtime_active_turn_id(session_id).await == Some(turn_id)
+        if intent == InterruptIntent::Abandon
+            && self.runtime_active_turn_id(session_id).await == Some(turn_id)
             && let Err(error) = self
                 .persist_recovery_disposition(
                     session_id,
                     turn_id,
                     devo_core::durable_execution::RecoveryDisposition::Canceled,
-                    "Stopped by user.",
+                    "Turn superseded or canceled.",
                 )
                 .await
         {
@@ -120,35 +153,7 @@ impl ServerRuntime {
         crate::runtime::compact_host::clear_pending_compact(&native_id);
         crate::runtime::refine::clear_pending_refine(&native_id);
 
-        let removed = self
-            .session_interactive
-            .drain_pending_user_inputs_for_turn(session_id, turn_id)
-            .await;
-        let removed_len = removed.len();
-        for (request_id, pending) in removed {
-            if let Some(persisted) = &pending.persisted {
-                let (native_session_id, native_turn_id) = self
-                    .native_session_turn_ids(pending.owner_session_id, pending.turn_id)
-                    .await;
-                self.persist_terminal_user_input_item(
-                    native_session_id,
-                    native_turn_id,
-                    request_id,
-                    &pending.questions,
-                    devo_protocol::native::item::ItemState::Interrupted,
-                    persisted,
-                )
-                .await;
-            }
-        }
-        if removed_len > 0 {
-            tracing::info!(
-                session_id = %session_id,
-                turn_id = %turn_id,
-                removed_len,
-                "cleared pending request_user_input requests for interrupted turn"
-            );
-        }
+        self.interrupt_controls(session_id, turn_id).await;
 
         Arc::clone(self)
             .interrupt_all_child_agents(session_id)
@@ -164,6 +169,9 @@ impl ServerRuntime {
                 } else {
                     // Cooperative cancel timed out: hard-abort, then claim
                     // or recover any leftover active_turn without MergeTurn.
+                    // Cancellation was signalled above. A detached handoff must
+                    // settle before orphan cleanup can replace its turn.
+                    let _delivery = session_handle.inbox_delivery.acquire().await;
                     let admission_guard = session_handle.lock_state_change().await;
                     if self.runtime_active_turn_id(session_id).await != Some(turn_id) {
                         if let Some(snapshot) = self.recent_terminal_turn_status(turn_id).await {
@@ -367,12 +375,6 @@ impl ServerRuntime {
             )
             .await;
         }
-        self.broadcast_notification(
-            devo_protocol::native::event::ServerNotification::TurnCompleted {
-                turn: Box::new(interrupted_turn.native.clone()),
-            },
-        )
-        .await;
         self.broadcast_notification(
             devo_protocol::native::event::ServerNotification::TurnCompleted {
                 turn: Box::new(interrupted_turn.native.clone()),

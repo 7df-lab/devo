@@ -591,9 +591,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_invokes_configured_policy_and_respects_denial() {
-        let mut bridge = HostBridge::for_tests("ses_shell_plan_denied");
-        bridge.collaboration_mode = CollaborationMode::Plan;
+    async fn shell_invokes_configured_policy_and_respects_denial() {
+        let mut bridge = HostBridge::for_tests("ses_shell_denied");
         bridge.sandbox_profile = Some("off".to_string());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&calls);
@@ -617,9 +616,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_allow_starts_normal_host_execution() {
-        let mut bridge = HostBridge::for_tests("ses_shell_plan_allow");
-        bridge.collaboration_mode = CollaborationMode::Plan;
+    async fn shell_allow_starts_normal_host_execution() {
+        let mut bridge = HostBridge::for_tests("ses_shell_allow");
         bridge.sandbox_profile = Some("off".to_string());
         bridge.permission = PermissionChecker::always_allow();
         let started = handle_bash_start(&bridge, &json!({"command":"echo PLAN_ALLOW_OK"})).await;
@@ -645,14 +643,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_auto_allow_keeps_configured_sandbox_profile() {
-        let mut bridge = HostBridge::for_tests("ses_shell_plan_sandbox");
-        bridge.collaboration_mode = CollaborationMode::Plan;
+    async fn shell_auto_allow_keeps_configured_sandbox_profile() {
+        let mut bridge = HostBridge::for_tests("ses_shell_sandbox");
         bridge.sandbox_profile = Some("workspace".to_string());
         bridge.permission = PermissionChecker::always_allow();
         let (ctx, _input, _retry) = prepare_bash(&bridge, &json!({"command":"echo sandbox"}))
             .await
-            .expect("prepared Plan shell");
+            .expect("prepared shell");
         assert_eq!(ctx.sandbox_profile, Some("workspace".to_string()));
     }
 

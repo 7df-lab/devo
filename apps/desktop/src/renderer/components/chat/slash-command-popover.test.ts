@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { describe, expect, test } from "bun:test"
 
 const popoverSource = readFileSync(new URL("./slash-command-popover.tsx", import.meta.url), "utf8")
-const chipSource = readFileSync(new URL("./composer-mode-chip.tsx", import.meta.url), "utf8")
+const chipSource = readFileSync(new URL("./composer-goal-chip.tsx", import.meta.url), "utf8")
 const composerPopoverSource = readFileSync(
 	new URL("./composer-popover.tsx", import.meta.url),
 	"utf8",
@@ -47,25 +47,15 @@ describe("Desktop slash command composer", () => {
 		})
 	})
 
-	test("turns goal into a footer trigger chip and plan into plan mode", () => {
+	test("uses a goal chip and leaves the planning prompt editable", () => {
 		expect({
 			requirementComment: chatViewSource.includes(
 				"Desktop slash commands are limited to first-party",
 			),
-			chipComponent: chipSource.includes("export function ComposerModeChip"),
-			goalFooterChip:
-				chatViewSource.includes('variant="goal"') &&
-				chatViewSource.includes("ComposerModeChip"),
-			newChatGoalChip:
-				newChatSource.includes('variant="goal"') &&
-				newChatSource.includes("ComposerModeChip"),
-			newChatPlanChip: newChatSource.includes('variant="plan"'),
-			planModeBadge:
-				chatViewSource.includes('variant="plan"') &&
-				chatViewSource.includes("ComposerModeChip"),
-			planTint: chipSource.includes("bg-amber-500/12"),
+			chipComponent: chipSource.includes("export function ComposerGoalChip"),
+			goalFooterChip: chatViewSource.includes("<ComposerGoalChip"),
+			newChatGoalChip: newChatSource.includes("<ComposerGoalChip"),
 			goalIcon: chipSource.includes("GoalIcon"),
-			planIcon: chipSource.includes("ListTodoIcon"),
 			researchIcon: popoverSource.includes("MicroscopeIcon"),
 			goalInsertText: popoverSource.includes('insertText: "/goal "'),
 			planInsertText: popoverSource.includes('insertText: "/plan "'),
@@ -91,11 +81,7 @@ describe("Desktop slash command composer", () => {
 			chipComponent: true,
 			goalFooterChip: true,
 			newChatGoalChip: true,
-			newChatPlanChip: true,
-			planModeBadge: true,
-			planTint: true,
 			goalIcon: true,
-			planIcon: true,
 			researchIcon: true,
 			goalInsertText: true,
 			planInsertText: true,
@@ -104,7 +90,7 @@ describe("Desktop slash command composer", () => {
 			closeOnlyOnHover: true,
 			closeReplacesIconInPlace: true,
 			hoverBackground: true,
-			shiftTabToggle: true,
+			shiftTabToggle: false,
 			nativeGoal: true,
 			iconStrokeMatchesSidebar: true,
 		})

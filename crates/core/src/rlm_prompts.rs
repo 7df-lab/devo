@@ -43,7 +43,7 @@ pub(crate) const LANGUAGE_PREFERENCE_PROMPT: &str = concat!(
     "primary natural language of their latest message. Apply this to replies and progress ",
     "updates, including plans and goals. Apply project language conventions to project artifacts. ",
     "Preserve technical terms, code identifiers, file paths, commands, API names, and quoted text ",
-    "unless the user explicitly asks to translate them. Keep <proposed_plan> and <objective> tags ",
+    "unless the user explicitly asks to translate them. Keep <objective> tags ",
     "unchanged while writing their content in the chosen language."
 );
 
@@ -195,7 +195,7 @@ pub fn build_rlm_base_prompt(options: &RlmPromptOptions) -> String {
     if has_ipython {
         parts.push(String::new());
         parts.push(
-            "The Python kernel is a trusted orchestration process with user-level OS access, not a sandbox for untrusted code. Plan mode does not OS-confine Python; respect its no-mutation policy. Use host-mediated APIs for shell execution and approval requests. Never use direct Python process or filesystem APIs to bypass a denied host operation."
+            "The Python kernel is a trusted orchestration process with user-level OS access, not a sandbox for untrusted code. Use host-mediated APIs for shell execution and approval requests. Never use direct Python process or filesystem APIs to bypass a denied host operation."
                 .to_string(),
         );
         parts.push(
@@ -277,7 +277,7 @@ pub fn build_rlm_base_prompt(options: &RlmPromptOptions) -> String {
     if has_ipython {
         parts.push(String::new());
         parts.push(if options.depth == 0 {
-            "Durable Build roots may call `await rlm.create_session('task', name='independent')` to create a separately visible root in the same workspace. It inherits safety and model settings but has its own journal, no parent linkage, and no collect/child lifecycle. Plan and ephemeral callers are rejected."
+            "Durable root sessions may call `await rlm.create_session('task', name='independent')` to create a separately visible root in the same workspace. It inherits safety and model settings but has its own journal, no parent linkage, and no collect/child lifecycle. Ephemeral sessions cannot create new sessions."
         } else {
             "Child sessions cannot call `rlm.create_session`; use `await rlm.spawn(...)` for direct descendants."
         }.to_string());
@@ -476,7 +476,7 @@ mod tests {
         assert!(prompt.contains("rlm.spawn"));
         assert!(prompt.contains("rlm.harness"));
         assert!(prompt.contains("rlm.create_session"));
-        assert!(prompt.contains("Durable Build roots"));
+        assert!(prompt.contains("Durable root sessions"));
         assert!(prompt.contains("rlm.collect"));
         assert!(prompt.contains("rlm.progress_note"));
         assert!(prompt.contains("rlm.end_turn"));

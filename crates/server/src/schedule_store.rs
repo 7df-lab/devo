@@ -2,7 +2,7 @@
 //! in the compatible `schedule-outbox.json` sidecar.
 //!
 //! The store is shared across runtime tasks via mutexes; wake/dispatch runs
-//! outside the session actor mailbox (L2-DES-SERVER-002).
+//! outside the session actor mailbox.
 
 use std::collections::HashMap;
 use std::fs;

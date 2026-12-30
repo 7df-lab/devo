@@ -4,7 +4,7 @@ use ts_rs::TS;
 
 use crate::{RequestContent, RequestMessage, Usage};
 
-pub use crate::native::ids::{ItemId, OpaqueId, QueueItemId, SessionId, TurnId};
+pub use crate::native::ids::{ItemId, OpaqueId, SessionId, TurnId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

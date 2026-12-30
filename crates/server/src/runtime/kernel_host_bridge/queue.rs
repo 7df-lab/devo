@@ -1,12 +1,12 @@
 //! Session-local queue API. Pending input has no instruction or approval authority.
 
-use devo_protocol::native::ids::QueueItemId;
+use devo_protocol::native::ids::ItemId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    HostBridge, ResourceKind, check_or_error, deny_plan_mutation, error_reply, permission_request,
-    plan_mode_denies_mutation, synthetic_tool_call_id,
+    HostBridge, ResourceKind, check_or_error, error_reply, permission_request,
+    synthetic_tool_call_id,
 };
 use crate::runtime::handlers::queue::native_queue_entry;
 use crate::runtime::handlers::queue_remove::{QueueRemovalAuthority, check_agent_queue_removal};
@@ -50,7 +50,7 @@ pub(crate) async fn handle_queue_list(bridge: &HostBridge, params: &Value) -> Va
             .pending_turn_queue
             .lock()
             .expect("pending turn queue mutex should not be poisoned");
-        let can_mutate = !plan_mode_denies_mutation(bridge) && !bridge.cancel_token.is_cancelled();
+        let can_mutate = !bridge.cancel_token.is_cancelled();
         let waiting = queue.iter().filter(|item| !is_parked_input(item));
         let count = waiting.clone().count();
         let entries = waiting
@@ -100,9 +100,6 @@ pub(crate) async fn handle_queue_remove(bridge: &HostBridge, params: &Value) -> 
     if params.queue_item_id.trim().is_empty() {
         return error_reply("queue_item_id must not be blank; get an ID from rlm.queue.list()");
     }
-    if plan_mode_denies_mutation(bridge) {
-        return deny_plan_mutation(REMOVE_ACTION);
-    }
     if bridge.cancel_token.is_cancelled() {
         return error_reply("queue removal was interrupted");
     }
@@ -115,7 +112,7 @@ pub(crate) async fn handle_queue_remove(bridge: &HostBridge, params: &Value) -> 
     else {
         return error_reply("the current session queue is unavailable");
     };
-    let queue_item_id = QueueItemId::from_string(params.queue_item_id);
+    let queue_item_id = ItemId::from_string(params.queue_item_id);
     {
         // Never ask for approval to remove protected input. Do not hold queue
         // locks across the permission check, which can wait for human input.

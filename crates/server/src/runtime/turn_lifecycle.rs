@@ -85,10 +85,56 @@ impl ServerRuntime {
         );
     }
 
+    /// Serialize launch with the timeout path that takes an orphaned turn.
+    /// The journal owns the input either way. Only a still-active owner may
+    /// publish TurnStarted and install the task's abort handle.
+    pub(super) async fn launch_materialized_turn(
+        self: &Arc<Self>,
+        handle: &super::session_actor::SessionHandle,
+        request: super::turn_exec::ExecuteTurnRequest,
+    ) {
+        use devo_protocol::native::event::ServerNotification;
+
+        let session_id = request.session_id;
+        let turn_id = request.turn.turn_id();
+        let gate = handle.lock_state_change().await;
+        if self.runtime_active_turn_id(session_id).await != Some(turn_id)
+            || handle
+                .turn_reservation_snapshot()
+                .await
+                .and_then(|snapshot| snapshot.active_turn)
+                .is_none_or(|turn| turn.turn_id() != turn_id)
+        {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        let (published, ready) = tokio::sync::oneshot::channel();
+        drop(
+            self.spawn_registered_active_turn_task(session_id, async move {
+                runtime
+                    .broadcast_notification(ServerNotification::session_status_changed(
+                        session_id,
+                        super::SessionStatus::Active,
+                        Some(turn_id),
+                    ))
+                    .await;
+                runtime
+                    .broadcast_notification(ServerNotification::TurnStarted {
+                        turn: Box::new(request.turn.native.clone()),
+                    })
+                    .await;
+                let _ = published.send(());
+                runtime.execute_turn(request).await;
+            })
+            .await,
+        );
+        drop(gate);
+        let _ = ready.await;
+    }
+
     /// Spawns work after its cancellation token and turn metadata are registered.
     /// Queued turns register during admission, before publishing `turn/started`.
-    /// The returned handle lets a post-turn chain wait without losing the
-    /// dedicated abort handle required by interrupt timeout recovery.
+    /// The registry retains the abort handle for interrupt timeout recovery.
     pub(crate) async fn spawn_registered_active_turn_task<F>(
         self: &Arc<Self>,
         session_id: SessionId,

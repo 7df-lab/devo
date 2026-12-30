@@ -13,7 +13,6 @@ const eventProcessorSource = readFileSync(
 	new URL("../../atoms/actions/event-processor.ts", import.meta.url),
 	"utf8",
 )
-const chipSource = readFileSync(new URL("./composer-mode-chip.tsx", import.meta.url), "utf8")
 const userMessageBlockSource = readFileSync(
 	new URL("./user-message-block.tsx", import.meta.url),
 	"utf8",
@@ -107,16 +106,9 @@ describe("ChatTurnComponent Native transcript", () => {
 		})
 	})
 
-	test("keeps plan and skills entry points in chat view", () => {
-		expect({
-			modeToggle: chipSource.includes("Shift + Tab to toggle"),
-			skillsSlash: chatViewSource.includes('case "skills":'),
-			collaborationModeImport: chatViewSource.includes("collaborationModeFamily"),
-		}).toEqual({
-			modeToggle: true,
-			skillsSlash: true,
-			collaborationModeImport: true,
-		})
+	test("keeps the skill picker and forwards the selected skill with the submission", () => {
+		expect(chatViewSource).toContain('case "skills":')
+		expect(chatViewSource).toContain('const skill = submission.kind === "skill" ? submission.name : undefined')
 	})
 })
 

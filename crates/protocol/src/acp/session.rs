@@ -235,7 +235,6 @@ mod tests {
             settings: SessionSettings {
                 permission_profile: PermissionProfile::Default,
                 reasoning_effort: None,
-                mode: None,
                 sandbox_profile: None,
                 effective_context_window: None,
                 auto_refine_enabled: None,

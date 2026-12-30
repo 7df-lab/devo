@@ -21,6 +21,7 @@ fn write_history(path: &Path, session_id: SessionId, count: usize, text_bytes: u
     let turn_id = TurnId::new();
     for index in 0..count {
         let line = RolloutLine::Item {
+            delivery: None,
             v: devo_core::ROLLOUT_FORMAT_VERSION,
             timestamp: now,
             item: ItemEnvelope {
@@ -118,6 +119,7 @@ async fn large_execution_journal_keeps_a_small_scoped_projection() -> anyhow::Re
                 items: vec![devo_core::ResponseItem::Reason {
                     text: "x".repeat(MAX_TOTAL_CACHE_BYTES as usize),
                 }],
+                incorporated_input_ids: Vec::new(),
                 turn_input_indices: vec![],
                 counters: None,
             },

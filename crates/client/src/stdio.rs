@@ -151,7 +151,6 @@ impl StdioServerClient {
         model: Option<String>,
         model_binding_id: Option<String>,
         reasoning_effort_selection: Option<String>,
-        collaboration_mode: Option<devo_protocol::CollaborationMode>,
     ) -> Result<devo_protocol::native::rpc_session::SessionMetadataUpdateResult> {
         self.core
             .session_model_update(
@@ -159,7 +158,6 @@ impl StdioServerClient {
                 model,
                 model_binding_id,
                 reasoning_effort_selection,
-                collaboration_mode,
             )
             .await
     }
@@ -429,7 +427,15 @@ impl StdioServerClient {
         self.core.session_delete_native(session_id).await
     }
 
-    /// Continue an interrupted turn without materializing another user message.
+    /// Recover a turn when possible, otherwise continue eligible inbox work.
+    pub async fn session_recover_native(
+        &mut self,
+        params: devo_protocol::native::rpc_turn::SessionRecoverParams,
+    ) -> Result<devo_protocol::native::rpc_turn::SessionRecoverResult> {
+        self.core.request("session/recover", params).await
+    }
+
+    /// Resume only the specified turn and recovery revision.
     pub async fn turn_resume_native(
         &mut self,
         params: devo_protocol::native::rpc_turn::TurnResumeParams,

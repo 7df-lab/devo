@@ -10,7 +10,6 @@ pub use protocol::{KernelEvent, KernelRequest, PROTOCOL_VERSION, ReadyEvent, Rep
 pub use session::{
     ATTACHMENT_DISPLAY_MIME, CellAttachment, CellDiffDisplay, CellOutput, CellWaitOutcome,
     DIFF_DISPLAY_MIME, ExecutionSurface, HostRequestHandler, InFlightCell, KernelSession,
-    KernelSessionConfig, MAX_ATTACHMENT_DATA_CHARS, SpawnError, WorkspaceAccess,
-    default_runtime_pythonpath, deny_host_handler, parse_attachment_display, parse_diff_display,
-    parse_host_request_data,
+    KernelSessionConfig, MAX_ATTACHMENT_DATA_CHARS, SpawnError, default_runtime_pythonpath,
+    deny_host_handler, parse_attachment_display, parse_diff_display, parse_host_request_data,
 };

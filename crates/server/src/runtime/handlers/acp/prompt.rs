@@ -44,7 +44,8 @@ impl ServerRuntime {
         self.subscribe_connection_to_session(connection_id, params.session_id, None)
             .await;
         // --- Slash commands embedded in the prompt ----------------------------
-        match self
+        let session_id = params.session_id;
+        let input = match self
             .handle_acp_slash_command_prompt(
                 connection_id,
                 request_id.clone(),
@@ -53,15 +54,13 @@ impl ServerRuntime {
             )
             .await
         {
-            AcpSlashCommandPromptResult::NotCommand => {}
+            AcpSlashCommandPromptResult::NotCommand => user_inputs_from_acp_prompt(params.prompt),
+            AcpSlashCommandPromptResult::Input(input) => input,
             AcpSlashCommandPromptResult::Response(response) => {
                 return Some(response);
             }
-            AcpSlashCommandPromptResult::Pending => return None,
-        }
-        // --- Start a regular turn from ACP prompt content ---------------------
-        let session_id = params.session_id;
-        let input = match user_inputs_from_acp_prompt(params.prompt) {
+        };
+        let input = match input {
             Ok(input) => input,
             Err(error) => {
                 return Some(acp_error_response(
@@ -86,7 +85,6 @@ impl ServerRuntime {
                     sandbox: None,
                     approval_policy: None,
                     cwd: None,
-                    collaboration_mode: CollaborationMode::Build,
                     execution_mode: TurnExecutionMode::Regular,
                 },
                 TurnStartQueuePolicy::RejectActive,

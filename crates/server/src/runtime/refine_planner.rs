@@ -24,6 +24,7 @@ use super::refine::{
 };
 use super::*;
 use crate::json_extract::extract_json_object;
+use crate::usage_ledger::MeteredCall;
 use completion::{PlanReplyError, complete_plan};
 use devo_core::TurnConfig;
 use devo_harness::{
@@ -329,11 +330,9 @@ impl ServerRuntime {
             .map_err(
                 |_| "the selected session model is unavailable. Check the provider binding.",
             )?;
-        let provider = self.usage_ledger.instrumented_provider(
-            runtime_context.provider_for_route(turn_config.provider_route.clone()),
-            session_id,
-            None,
-            devo_protocol::native::usage::UsagePurpose::Refine,
+        let provider = self.usage_ledger.metered_provider(
+            runtime_context.raw_provider_for_route(turn_config.provider_route.clone()),
+            MeteredCall::Refine { session_id },
         );
         let baseline = HarnessState::load(harness_path)
             .map_err(|_| "could not read the target harness state")?;

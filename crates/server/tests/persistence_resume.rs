@@ -347,7 +347,7 @@ async fn runtime_rebuilds_sessions_from_rollout_and_resume_works() -> Result<()>
 }
 
 #[tokio::test]
-async fn resume_restores_plan_collaboration_mode_from_latest_turn() -> Result<()> {
+async fn resume_ignores_retired_settings_in_older_journals() -> Result<()> {
     let data_root = TempDir::new()?;
     let runtime = build_runtime(data_root.path())?;
     let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
@@ -358,33 +358,51 @@ async fn resume_restores_plan_collaboration_mode_from_latest_turn() -> Result<()
         1,
         data_root.path(),
         "persistence-plan-session",
-        Some("Plan mode session"),
+        Some("Older session"),
         None,
     )
     .await?;
     let session_id = session.id;
 
-    let mode_response = metadata_update(
-        &runtime,
-        connection_id,
-        2,
-        &session_id,
-        serde_json::json!({ "settings": { "mode": "plan" } }),
-    )
-    .await?;
-    assert!(mode_response.get("error").is_none(), "{mode_response}");
-
-    start_turn_and_wait_with(
+    start_turn_and_wait(
         &runtime,
         connection_id,
         2,
         &session_id,
         "draft a plan",
-        serde_json::json!({ "collaboration_mode": "plan" }),
         &mut notifications_rx,
     )
     .await?;
 
+    drop(runtime);
+    let path = data_root
+        .path()
+        .join("sessions")
+        .join(format!("{session_id}.jsonl"));
+    let mut journal = String::new();
+    for raw in std::fs::read_to_string(&path)?.lines() {
+        let mut line: serde_json::Value = serde_json::from_str(raw)?;
+        if line["kind"] == "sessionMeta" {
+            line["session"]["settings"]["mode"] = serde_json::json!("plan");
+            line["extras"]["collaboration_mode"] = serde_json::json!("plan");
+        } else if line["kind"] == "turn" {
+            line["turn"]["collaborationMode"] = serde_json::json!("plan");
+        }
+        journal.push_str(&line.to_string());
+        journal.push('\n');
+        if line["kind"] == "sessionMeta" {
+            let retired = serde_json::json!({
+                "v": line["v"], "kind": "internal", "sessionId": session_id,
+                "timestamp": line["timestamp"], "seq": 0,
+                "entry": {"type": "sessionSettings", "schemaVersion": 1,
+                          "field": "collaborationMode", "value": "plan", "epoch": 1}
+            });
+            journal.push_str(&retired.to_string());
+            journal.push('\n');
+        }
+    }
+    assert!(journal.contains("collaborationMode"));
+    std::fs::write(path, journal)?;
     let rebuilt_runtime = build_runtime(data_root.path())?;
     rebuilt_runtime.load_persisted_sessions().await?;
     let (rebuilt_connection_id, _rebuilt_notifications_rx) =
@@ -393,12 +411,37 @@ async fn resume_restores_plan_collaboration_mode_from_latest_turn() -> Result<()
     let resume_result =
         resume_session(&rebuilt_runtime, rebuilt_connection_id, 3, &session_id).await?;
 
-    assert_eq!(resume_result.session.settings.mode.as_deref(), Some("plan"));
+    assert_eq!(resume_result.session.settings, session.settings);
+    let turns = rpc(
+        &rebuilt_runtime,
+        rebuilt_connection_id,
+        4,
+        "session/turns/list",
+        serde_json::json!({ "sessionId": session_id }),
+    )
+    .await?;
+    let turn = &turns["result"]["data"][0];
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn.get("collaborationMode"), None);
+
+    let rejected = metadata_update(
+        &rebuilt_runtime,
+        rebuilt_connection_id,
+        5,
+        &session_id,
+        serde_json::json!({ "settings": { "mode": "plan" } }),
+    )
+    .await?;
+    let error = serde_json::from_value::<devo_server::ErrorResponse>(rejected)?;
+    assert_eq!(
+        error.error.code,
+        devo_server::ProtocolErrorCode::InvalidParams
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn resume_restores_session_permission_preset_and_plan_mode_without_turn() -> Result<()> {
+async fn resume_restores_session_permission_preset_without_turn() -> Result<()> {
     let data_root = TempDir::new()?;
     let runtime = build_runtime(data_root.path())?;
     let (connection_id, _notifications_rx) = initialize_connection(&runtime).await?;
@@ -434,31 +477,7 @@ async fn resume_restores_session_permission_preset_and_plan_mode_without_turn() 
         permissions_result.session.settings.permission_profile,
         devo_protocol::native::model::PermissionProfile::FullAccess
     );
-
-    let metadata_result = serde_json::from_value::<
-        devo_server::SuccessResponse<
-            devo_protocol::native::rpc_session::SessionMetadataUpdateResult,
-        >,
-    >(
-        metadata_update(
-            &runtime,
-            connection_id,
-            3,
-            &session_id,
-            serde_json::json!({ "settings": { "mode": "plan" } }),
-        )
-        .await?,
-    )?
-    .result;
-    assert_eq!(
-        metadata_result.session.settings.mode.as_deref(),
-        Some("plan")
-    );
-    assert_eq!(
-        metadata_result.session.settings.permission_profile,
-        devo_protocol::native::model::PermissionProfile::FullAccess
-    );
-    assert_eq!(metadata_result.session.model.model, started_model);
+    assert_eq!(permissions_result.session.model.model, started_model);
 
     drop(runtime);
     let rebuilt_runtime = build_runtime(data_root.path())?;
@@ -467,7 +486,6 @@ async fn resume_restores_session_permission_preset_and_plan_mode_without_turn() 
 
     let resume_result = resume_session(&rebuilt_runtime, connection_id, 4, &session_id).await?;
 
-    assert_eq!(resume_result.session.settings.mode.as_deref(), Some("plan"));
     assert_eq!(
         resume_result.session.settings.permission_profile,
         devo_protocol::native::model::PermissionProfile::FullAccess
@@ -674,7 +692,6 @@ async fn resume_normalizes_historical_default_reasoning_effort() -> Result<()> {
             fork_at_turn_id: None,
             session_context: None,
             latest_turn_context: None,
-            collaboration_mode: None,
             permission_preset: None,
             schema_version: 2,
         };
@@ -795,7 +812,6 @@ async fn failed_turn_resume_restores_terminal_history_without_prompt_contaminati
         fork_at_turn_id: None,
         session_context: None,
         latest_turn_context: None,
-        collaboration_mode: None,
         permission_preset: None,
         schema_version: 2,
     };
@@ -851,6 +867,7 @@ async fn failed_turn_resume_restores_terminal_history_without_prompt_contaminati
                      timestamp: chrono::DateTime<chrono::Utc>,
                      item: Item| {
         RolloutLine::Item {
+            delivery: None,
             v: devo_core::ROLLOUT_FORMAT_VERSION,
             timestamp,
             item: ItemEnvelope {
@@ -1677,29 +1694,15 @@ async fn start_turn_and_wait(
     text: &str,
     notifications_rx: &mut mpsc::Receiver<serde_json::Value>,
 ) -> Result<()> {
-    start_turn_and_wait_with(
+    let response = start_turn_with(
         runtime,
         connection_id,
         request_id,
         session_id,
         text,
         serde_json::json!({}),
-        notifications_rx,
     )
-    .await
-}
-
-async fn start_turn_and_wait_with(
-    runtime: &Arc<ServerRuntime>,
-    connection_id: u64,
-    request_id: u64,
-    session_id: &devo_protocol::native::ids::SessionId,
-    text: &str,
-    extra: serde_json::Value,
-    notifications_rx: &mut mpsc::Receiver<serde_json::Value>,
-) -> Result<()> {
-    let response =
-        start_turn_with(runtime, connection_id, request_id, session_id, text, extra).await?;
+    .await?;
     let _: devo_server::SuccessResponse<devo_protocol::native::rpc_turn::TurnStartResult> =
         serde_json::from_value(response)?;
     wait_for_turn_completed(notifications_rx).await
@@ -2387,7 +2390,7 @@ async fn metadata_update_renames_cold_session_by_id_without_resume() -> Result<(
             &session_id,
             serde_json::json!({
                 "model": { "provider": "", "model": "cold-model" },
-                "settings": { "reasoningEffort": "high", "mode": "plan" }
+                "settings": { "reasoningEffort": "high" }
             }),
         )
         .await?,
@@ -2398,7 +2401,6 @@ async fn metadata_update_renames_cold_session_by_id_without_resume() -> Result<(
         updated.session.settings.reasoning_effort.as_deref(),
         Some("high")
     );
-    assert_eq!(updated.session.settings.mode.as_deref(), Some("plan"));
 
     let renamed = serde_json::from_value::<
         devo_server::SuccessResponse<
@@ -2446,7 +2448,6 @@ async fn metadata_update_renames_cold_session_by_id_without_resume() -> Result<(
         read.session.settings.reasoning_effort.as_deref(),
         Some("high")
     );
-    assert_eq!(read.session.settings.mode.as_deref(), Some("plan"));
     Ok(())
 }
 
@@ -2501,8 +2502,8 @@ async fn lazy_resume_loads_parent_session_from_rollout_on_map_miss() -> Result<(
     )
     .await?;
     assert_eq!(
-        turns_response["result"]["data"][0]["collaborationMode"],
-        "build"
+        turns_response["result"]["data"][0].get("collaborationMode"),
+        None
     );
 
     let rebuilt_runtime = build_runtime(data_root.path())?;

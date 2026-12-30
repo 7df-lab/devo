@@ -51,7 +51,7 @@ Explain this repository's structure. Do not edit files yet.
 | Set a task objective | `/goal <objective>` |
 | Ask a side question | `/btw <question>` |
 | Control command and edit permissions | `/permissions` |
-| Start a planning pass | plan mode |
+| Start a planning pass | `/plan <task>` |
 | Search for files while prompting | `@` |
 | Run shell commands from the composer | `!` |
 | Resume previous work | `devo resume` or `/resume` |
@@ -76,9 +76,8 @@ See [Permissions](../using-devo/permissions).
 
 ## Planning And Side Questions
 
-Use plan mode when you want Devo to reason about the approach before editing.
-Plan mode is useful for tasks with uncertain scope, risky migrations, or
-ambiguous requirements.
+Use the bundled [/plan skill](../using-devo/plan) to review an approach before
+editing. It helps when a migration is risky or the scope is still unclear.
 
 Use `/btw` when you want a side answer without interrupting the main session:
 

@@ -1,5 +1,4 @@
-//! Identity-based queue transfer. Admission is single-use, not exactly-once
-//! execution: a crash can leave an uncertain claim that must not replay.
+//! Waiting eligibility and compatibility rejections for retired queue RPCs.
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ pub(crate) fn requires_queue_review(item: &PendingInputItem) -> bool {
         .is_some_and(|metadata| metadata["queueSteerRecoveryRequired"] == true)
 }
 
-/// Uncertain claims are not waiting work and must not replay.
+/// Legacy holds are outside the waiting FIFO and must never replay.
 pub(in crate::runtime) fn is_parked_input(item: &PendingInputItem) -> bool {
     requires_queue_review(item)
 }
@@ -54,7 +53,7 @@ impl ServerRuntime {
         self.error_response(
             request_id,
             ProtocolErrorCode::InvalidParams,
-            "queue delivery mode is fixed at admission; strict FIFO does not permit promotion",
+            "use session/queue/update to change delivery without reordering the FIFO",
         )
     }
 
@@ -73,7 +72,7 @@ impl ServerRuntime {
         self.error_response(
             request_id,
             ProtocolErrorCode::InvalidParams,
-            "queue retry is no longer supported; waiting input dispatches automatically",
+            "queue retry is no longer supported. Use session/recover for waiting work",
         )
     }
 }

@@ -37,9 +37,6 @@ pub struct SessionPersistenceExtras {
     pub cli_version: String,
     /// The session source kind, such as `cli` or `api` (audit field).
     pub source: String,
-    /// Session-level collaboration mode override (Build/Plan), when set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collaboration_mode: Option<crate::CollaborationMode>,
     /// Session-level permission preset override, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_preset: Option<crate::PermissionPreset>,
@@ -58,6 +55,10 @@ pub struct SessionPersistenceExtras {
 /// [`SessionPersistenceExtras`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnPersistenceExtras {
+    /// A user fork copies the turn as history only. Its original execution
+    /// remains owned by the source, even when both journals retain its ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from_session_id: Option<SessionId>,
     /// The locked session context used to build the stable request prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_context: Option<SessionContext>,
@@ -83,6 +84,17 @@ pub struct TurnPersistenceExtras {
     /// The typed terminal failure reason, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<crate::TurnFailureReason>,
+}
+
+/// Private evidence attached to the very same JSON value as a UserMessage.
+/// The envelope's parent_id is its tree edge, and its ID is the new leaf.
+/// Fork copies omit this field so execution ownership never crosses sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxDelivery {
+    pub admission_key: String,
+    pub leaf_epoch: u64,
+    pub input: crate::durable_execution::RecoveryInput,
 }
 
 /// The v2 whole-line rollout envelope. Every line kind carries the format
@@ -119,6 +131,8 @@ pub enum RolloutLine {
         v: u32,
         timestamp: DateTime<Utc>,
         item: ItemEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<Box<InboxDelivery>>,
     },
     /// Rollout-only records that are not public items; see
     /// [`InternalRecord`]. Identity and position travel on the line so
@@ -236,7 +250,7 @@ pub enum InternalRecord {
     /// One append-only model-call accounting entry. Unlike turn summary usage,
     /// this preserves failed attempts and non-turn overhead calls.
     UsageRecord { record: UsageRecord },
-    /// One field-level session settings change (L2-DES-CONV-002 DD-4). The
+    /// One field-level session settings change ( DD-4). The
     /// last line per field wins during replay; line position provides the
     /// total order, and `epoch` annotates the settings-write sequence for
     /// cross-path writes and traces.
@@ -363,6 +377,21 @@ pub fn parse_rollout_line(line: &str) -> Result<RolloutLine, RolloutLineReadErro
                     reason: error.to_string(),
                 }
             })?;
+            if let RolloutLine::Item {
+                item,
+                delivery: Some(delivery),
+                ..
+            } = &line
+                && (item.id != delivery.input.item_id
+                    || delivery.admission_key.is_empty()
+                    || delivery.input.receipt_key.is_some()
+                    || !matches!(&item.item, devo_protocol::native::item::Item::UserMessage { content, .. } if *content == delivery.input.content)
+                    || item.state != devo_protocol::native::item::ItemState::Completed)
+            {
+                return Err(RolloutLineReadError::Damaged {
+                    reason: "inconsistent inbox delivery".into(),
+                });
+            }
             Ok(line)
         }
         other => Err(RolloutLineReadError::RolloutVersionUnsupported {
@@ -386,6 +415,7 @@ mod tests {
 
     fn sample_item_line() -> RolloutLine {
         RolloutLine::Item {
+            delivery: None,
             v: ROLLOUT_FORMAT_VERSION,
             timestamp: fixed_ts(),
             item: ItemEnvelope {

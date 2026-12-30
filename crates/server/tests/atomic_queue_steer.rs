@@ -31,6 +31,7 @@ enum ProviderBehavior {
     #[default]
     Succeed,
     FailThenRecover,
+    FailRecovery,
     GateFirstTwo,
 }
 
@@ -65,6 +66,7 @@ impl ModelProviderSDK for GatedProvider {
             requests.len()
         };
         let fail_then_recover = matches!(self.behavior, ProviderBehavior::FailThenRecover);
+        let fail_recovery = matches!(self.behavior, ProviderBehavior::FailRecovery);
         let gate_second =
             fail_then_recover || matches!(self.behavior, ProviderBehavior::GateFirstTwo);
         let release = Arc::clone(&self.release);
@@ -73,7 +75,8 @@ impl ModelProviderSDK for GatedProvider {
             if request_number == 1 || (gate_second && request_number == 2) {
                 release.notified().await;
             }
-            if fail_then_recover && request_number == 1 {
+            if (fail_then_recover && request_number == 1) || (fail_recovery && request_number == 2)
+            {
                 return Err(devo_provider::error::ProviderError::InvalidRequestError {
                     message: "synthetic failure before explicit recovery".into(),
                     details: None,
@@ -157,9 +160,16 @@ impl Fixture {
     }
 
     async fn with_provider(provider: Arc<GatedProvider>) -> Result<Self> {
+        Self::using(provider, runtime).await
+    }
+
+    async fn using(
+        provider: Arc<GatedProvider>,
+        build: fn(&Path, Arc<Database>, Arc<GatedProvider>) -> Arc<ServerRuntime>,
+    ) -> Result<Self> {
         let temp = TempDir::new()?;
         let db = Arc::new(Database::open(temp.path().join("atomic_queue.db"))?);
-        let runtime = runtime(temp.path(), Arc::clone(&db), Arc::clone(&provider));
+        let runtime = build(temp.path(), Arc::clone(&db), Arc::clone(&provider));
         let (connection, notifications) = connect(&runtime).await;
         let created = rpc(
             &runtime,
@@ -408,6 +418,24 @@ async fn terminal_race_never_duplicates_the_original() -> Result<()> {
     Ok(())
 }
 
+// Deliberately seed the old schema. Production code cannot create claims.
+fn legacy_steer(
+    home: &Path,
+    session: SessionId,
+    item: &PendingInputItem,
+    turn: TurnId,
+) -> Result<()> {
+    let mut connection = rusqlite::Connection::open(home.join("atomic_queue.db"))?;
+    let tx = connection.transaction()?;
+    assert_eq!(tx.execute("UPDATE pending_messages SET queue_type='steer' WHERE session_id=?1 AND pending_input_id=?2", rusqlite::params![session.as_str(),item.id.as_str()])?,1);
+    tx.execute(
+        "INSERT INTO queue_steer_receipts(session_id,pending_input_id,turn_id) VALUES (?1,?2,?3)",
+        rusqlite::params![session.as_str(), item.id.as_str(), turn.as_str()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 enum RecoveryQueue {
     ArchiveOnly,
     WithFollowup,
@@ -447,7 +475,7 @@ async fn recovered_fixture(
         chrono::Utc::now(),
     );
     db.push_pending(&session, QueueType::Turn, &item)?;
-    assert!(db.claim_queue_steer(&session, &item, &TurnId::from("old-turn"))?);
+    legacy_steer(temp.path(), session, &item, TurnId::from("old-turn"))?;
     drop(first);
     if !matches!(mode, RecoveryQueue::ArchiveOnly) {
         let next = PendingInputItem::new(
@@ -496,9 +524,29 @@ async fn recovered_fixture(
     .await;
     assert!(reply.get("error").is_none(), "{reply}");
     if !matches!(mode, RecoveryQueue::ArchiveOnly) {
+        let before = rpc(
+            &resumed,
+            connection,
+            "session/queue/list",
+            json!({"sessionId":session}),
+        )
+        .await;
+        assert_eq!(
+            before["result"]["entries"][0]["preview"],
+            "ordinary follower"
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        let wake = rpc(
+            &resumed,
+            connection,
+            "session/recover",
+            json!({"sessionId":session,"idempotencyKey":"wake-followers"}),
+        )
+        .await;
+        assert_eq!(wake["result"]["disposition"], "queued", "{wake}");
         timeout(Duration::from_secs(10), provider.started.notified())
             .await
-            .context("waiting follower did not reach the provider after resume")?;
+            .context("waiting follower did not reach the provider after explicit recovery")?;
     }
     Ok((
         temp,
@@ -586,10 +634,7 @@ async fn restart_archives_uncertain_input_without_allowing_mutation_or_retry() -
         assert_eq!(reply["error"]["code"], code, "{reply}");
     }
     assert_eq!(archived_queue_payloads(temp.path(), session)?, archived);
-    assert_eq!(
-        db.queue_steer_receipt(&session, &item.id)?,
-        Some(TurnId::from("old-turn"))
-    );
+    assert_eq!(db.delivery_turn(&session, &item.id)?, None);
     assert!(db.list_pending(&session, QueueType::Turn)?.is_empty());
     assert!(db.list_pending(&session, QueueType::Steer)?.is_empty());
     assert!(provider.requests.lock().unwrap().is_empty());
@@ -597,7 +642,8 @@ async fn restart_archives_uncertain_input_without_allowing_mutation_or_retry() -
 }
 
 #[tokio::test]
-async fn restart_dispatches_ordinary_follower_without_replaying_archived_head() -> Result<()> {
+async fn explicit_recovery_dispatches_ordinary_follower_without_replaying_archived_head()
+-> Result<()> {
     let (temp, db, provider, runtime, connection, mut notifications, session, item) =
         recovered_fixture(RecoveryQueue::WithFollowup).await?;
     let listed = rpc(
@@ -774,7 +820,7 @@ enum RestartQueue {
 }
 
 #[tokio::test]
-async fn restart_runs_waiting_inputs_without_replaying_the_interrupted_turn() -> Result<()> {
+async fn restart_waits_for_explicit_recovery_before_running_waiting_inputs() -> Result<()> {
     restart_drains_waiting_inputs(RestartQueue::Waiting).await
 }
 
@@ -800,10 +846,8 @@ async fn restart_drains_waiting_inputs(scenario: RestartQueue) -> Result<()> {
         .and_then(|record| record.rollout_path)
         .context("missing rollout")?;
     let history = devo_core::read_canonical_history_for_session(&path, &session)?;
-    let first_id: devo_protocol::QueueItemId =
-        serde_json::from_value(first["queueItemId"].clone())?;
-    let second_id: devo_protocol::QueueItemId =
-        serde_json::from_value(second["queueItemId"].clone())?;
+    let first_id: devo_protocol::ItemId = serde_json::from_value(first["queueItemId"].clone())?;
+    let second_id: devo_protocol::ItemId = serde_json::from_value(second["queueItemId"].clone())?;
     let storage = rusqlite::Connection::open(temp.path().join("atomic_queue.db"))?;
     let mut interrupted_turn = turn;
     match scenario {
@@ -870,7 +914,7 @@ async fn restart_drains_waiting_inputs(scenario: RestartQueue) -> Result<()> {
                 .into_iter()
                 .find(|item| item.id == first_id)
                 .context("missing first waiting input")?;
-            assert!(db.claim_queue_steer(&session, &first_pending, &turn)?);
+            legacy_steer(temp.path(), session, &first_pending, turn)?;
             assert_eq!(storage.execute(
                 "UPDATE pending_messages SET metadata = json_remove(metadata, '$.clientUserMessageId')
                  WHERE session_id = ?1 AND pending_input_id = ?2",
@@ -904,6 +948,39 @@ async fn restart_drains_waiting_inputs(scenario: RestartQueue) -> Result<()> {
     )
     .await;
     assert!(reply.get("error").is_none(), "{reply}");
+    let waiting = rpc(
+        &resumed,
+        connection,
+        "session/queue/list",
+        json!({"sessionId":session}),
+    )
+    .await;
+    let ids: Vec<_> = waiting["result"]["entries"]
+        .as_array()
+        .context("waiting entries")?
+        .iter()
+        .map(|entry| entry["queueItemId"].clone())
+        .collect();
+    let expected = if archived {
+        vec![json!(second_id)]
+    } else {
+        vec![json!(first_id), json!(second_id)]
+    };
+    assert_eq!(ids, expected);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let wake = rpc(
+        &resumed,
+        connection,
+        "session/recover",
+        json!({"sessionId":session,"idempotencyKey":"resume-queue"}),
+    )
+    .await;
+    let resumes_turn = matches!(scenario, RestartQueue::Waiting | RestartQueue::LegacyClaim);
+    if resumes_turn {
+        assert_eq!(wake["result"]["turn"]["id"], json!(turn), "{wake}");
+    } else {
+        assert_eq!(wake["result"]["disposition"], "queued", "{wake}");
+    }
     if timeout(Duration::from_secs(3), provider.started.notified())
         .await
         .is_err()
@@ -918,13 +995,7 @@ async fn restart_drains_waiting_inputs(scenario: RestartQueue) -> Result<()> {
         anyhow::bail!("waiting input never reached provider: {reply}; queue: {listed}");
     }
     provider.release.notify_one();
-    // Resume terminalizes an interrupted attempt before running the waiting
-    // rows. An already durably canceled attempt does not emit a new terminal.
-    let expected_completions = match scenario {
-        RestartQueue::Waiting | RestartQueue::ClaimedWithHeader => 3,
-        RestartQueue::LegacyClaim => 2,
-        RestartQueue::CanceledWithHeader => 1,
-    };
+    let expected_completions = expected.len() + usize::from(resumes_turn);
     completed(&mut notifications, expected_completions).await?;
     let requests = provider.requests.lock().unwrap();
     let markers = ["first waiting after crash", "second waiting after crash"];
@@ -933,8 +1004,12 @@ async fn restart_drains_waiting_inputs(scenario: RestartQueue) -> Result<()> {
     } else {
         &markers[..]
     };
-    assert_eq!(requests.len(), expected.len());
-    for (request, &text) in requests.iter().zip(expected) {
+    assert_eq!(requests.len(), expected_completions);
+    for (request, &text) in requests
+        .iter()
+        .skip(usize::from(resumes_turn))
+        .zip(expected)
+    {
         assert_eq!(latest_provider_fixture_input(request, &markers), Some(text));
         if archived {
             assert!(
@@ -950,19 +1025,14 @@ async fn restart_drains_waiting_inputs(scenario: RestartQueue) -> Result<()> {
         archived_queue_payloads(temp.path(), session)?,
         expected_archive
     );
-    let first_turn = db
-        .queue_steer_receipt(&session, &first_id)?
-        .context("first receipt")?;
+    let first_turn = db.delivery_turn(&session, &first_id)?;
     let second_turn = db
-        .queue_steer_receipt(&session, &second_id)?
+        .delivery_turn(&session, &second_id)?
         .context("second receipt")?;
-    if archived {
-        assert_eq!(first_turn, interrupted_turn);
-    } else {
-        assert_ne!(first_turn, interrupted_turn);
-    }
+    assert_eq!(first_turn.is_none(), archived);
+    assert_ne!(first_turn, Some(interrupted_turn));
     assert_ne!(second_turn, interrupted_turn);
-    assert_ne!(first_turn, second_turn);
+    assert_ne!(first_turn, Some(second_turn));
     Ok(())
 }
 
@@ -972,3 +1042,9 @@ mod delivery_update;
 mod stop_followups;
 #[path = "atomic_queue_steer/usage_recovery.rs"]
 mod usage_recovery;
+
+#[path = "atomic_queue_steer/recover.rs"]
+mod recover;
+
+#[path = "atomic_queue_steer/handoff.rs"]
+mod handoff;

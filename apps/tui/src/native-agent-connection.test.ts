@@ -679,6 +679,49 @@ test("explicit skill commands use Native structured input for turns and queued f
   }
 });
 
+test("/plan uses explicit skill input without changing session settings", async () => {
+  const plan = { name: "plan", scope: "system", enabled: false };
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method !== "skill/list") return false;
+    respond({ skills: [plan] });
+    return true;
+  }]);
+  try {
+    assert.ok(!(await conn.getCommands()).some(command => command.name === "plan"));
+    plan.enabled = true;
+    const commands = (await conn.getCommands()).map(command => command.name);
+    assert.ok(commands.includes("plan"));
+    assert.ok(commands.includes("skill:plan"));
+    assert.ok(!commands.includes("build"));
+    const requests = fake.requests.length;
+    await assert.rejects(conn.prompt("/plan "), /Usage: \/plan/);
+    await assert.rejects(conn.followUp("/plan"), /Usage: \/plan/);
+    assert.equal(fake.requests.length, requests);
+    assert.equal((await conn.getState()).isStreaming, false);
+    await conn.prompt("/plan Inspect this\nthen propose a migration", {
+      images: [{ type: "image", data: "AA==", mimeType: "image/png" }],
+    });
+    await conn.waitForIdle();
+    const input = [
+      { type: "skill", name: "plan" },
+      { type: "text", text: "Inspect this\nthen propose a migration" },
+      { type: "image", uri: "data:image/png;base64,AA==", mimeType: "image/png" },
+    ];
+    assert.deepEqual(fake.requests.find(r => r.method === "turn/start")?.params.input, input);
+    await conn.followUp("/plan Revise it");
+    assert.deepEqual(fake.requests.find(r => r.method === "session/queue/push")?.params.input, [
+      { type: "skill", name: "plan" }, { type: "text", text: "Revise it" },
+    ]);
+    await conn.prompt("Implement it");
+    assert.deepEqual(fake.requests.filter(r => r.method === "turn/start").at(-1)?.params.input, [
+      { type: "text", text: "Implement it" },
+    ]);
+    assert.ok(!fake.requests.slice(requests).some(r => r.method === "session/metadata/update"));
+  } finally {
+    await conn.dispose();
+  }
+});
+
 test("getWebStatus reads session-scoped Native web status", async () => {
   const { conn, fake } = await bootConnection([
     (method, params, respond) => {
@@ -1034,57 +1077,118 @@ test("idle prompt with streamingBehavior steer uses turn/start (resumeIfIdle)", 
   await conn.dispose();
 });
 
-test("turn/start reconciles paused recovery and resumes with the draft", async () => {
+test("ordinary sends enqueue rather than recover, even when recovery is discovered during start", async () => {
   const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
-  const { conn, fake } = await bootConnection([(method, _params, respond, respondError) => {
-    if (method === "turn/start") {
-      respondError("previous turn is paused", "TurnRecoveryRequired");
-    } else if (method === "turn/recovery/read") {
-      respond({ recovery });
-    } else if (method === "turn/resume") {
-      respond({ turn: { id: "paused" }, attempt: 2 });
-    } else return false;
+  const { conn, fake } = await bootConnection([(method, _params, _respond, respondError) => {
+    if (method !== "turn/start") return false;
+    respondError("previous turn is paused", "TurnRecoveryRequired");
     return true;
   }]);
   try {
-    await conn.prompt("Apply my new direction", { streamingBehavior: "steer" });
-    const resumed = fake.requests.find(({ method }) => method === "turn/resume");
-    assert.deepEqual(resumed?.params, {
-      sessionId: "sess_test",
-      expectedTurnId: "paused",
-      recoveryRevision: 3,
-      idempotencyKey: resumed?.params.idempotencyKey,
-      input: [{ type: "text", text: "Apply my new direction" }],
-    });
-    assert.equal(fake.requests.some(({ method }) => method === "session/queue/push"), false);
+    await conn.prompt("Fresh request", { streamingBehavior: "steer" });
+    conn.pushChunk(JSON.stringify({
+      jsonrpc: "2.0", method: "turn/recoveryUpdated", params: { sessionId: "sess_test", recovery },
+    }) + "\n");
+    await conn.prompt("Fresh request 2");
+    assert.deepEqual(fake.requests.filter(({ method }) =>
+      ["turn/start", "turn/resume", "session/recover", "session/queue/push"].includes(method)
+    ).map(({ method, params }) => [method, params.input]), [
+      ["turn/start", [{ type: "text", text: "Fresh request" }]],
+      ["session/queue/push", [{ type: "text", text: "Fresh request" }]],
+      ["session/queue/push", [{ type: "text", text: "Fresh request 2" }]],
+    ]);
+    assert.equal((await conn.getState()).turnRecovery, undefined);
   } finally {
     await conn.dispose();
   }
 });
 
-test("/continue resumes without input and recoverable state is cleared", async () => {
+test("/recover rejects a quoted file argument even on text-only models", async () => {
+  const { InteractiveMode } = await import("../lib/coding-agent/src/modes/interactive/interactive-mode.js");
+  const mode = Object.create(InteractiveMode.prototype) as {
+    extractLocalImagePathsFromText(text: string): { text: string };
+  };
+  const command = `/recover "${path.resolve("example.png")}"`;
+  const { text } = mode.extractLocalImagePathsFromText(command);
+  const { conn, fake } = await bootConnection();
+  try {
+    await assert.rejects(conn.prompt(text), /does not accept arguments/);
+    assert.equal(fake.requests.some(({ method }) => method === "session/recover"), false);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("/recover rejects arguments and attachments without submitting or abandoning recovery", async () => {
   const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
   const { conn, fake } = await bootConnection([(method, _params, respond) => {
-    if (method === "turn/recovery/read") respond({ recovery });
-    else if (method === "turn/resume") respond({ turn: { id: "paused" }, attempt: 2 });
-    else return false;
+    if (method !== "session/recover") return false;
+    respond({ disposition: "nothing" });
     return true;
   }]);
   try {
     conn.pushChunk(JSON.stringify({
       jsonrpc: "2.0", method: "turn/recoveryUpdated", params: { sessionId: "sess_test", recovery },
     }) + "\n");
+    for (const message of ["/recover inspect", "/RECOVER\n/plan verify"]) {
+      await assert.rejects(conn.prompt(message), /does not accept arguments/);
+    }
+    await assert.rejects(conn.prompt("/recover", {
+      images: [{ type: "image", mimeType: "image/png", data: "AA==" }],
+    }), /does not accept arguments/);
+    assert.deepEqual(fake.requests.filter(({ method }) =>
+      ["session/recover", "turn/resume", "turn/start", "turn/steer", "session/queue/push"].includes(method)
+    ), []);
     assert.deepEqual((await conn.getState()).turnRecovery, recovery);
-    await conn.prompt("/continue");
-    const resumed = fake.requests.find(({ method }) => method === "turn/resume");
-    assert.deepEqual(resumed?.params, {
-      sessionId: "sess_test",
-      expectedTurnId: "paused",
-      recoveryRevision: 3,
-      idempotencyKey: resumed?.params.idempotencyKey,
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("/recover supports saved turns, queue-only continuation and empty sessions", async () => {
+  const recovery = { turnId: "paused", revision: 3, attempt: 1, reason: "Provider unavailable" };
+  const outcomes = ["resumed", "queued", "nothing"];
+  const { conn, fake } = await bootConnection([(method, _params, respond) => {
+    if (method !== "session/recover") return false;
+    respond({ disposition: outcomes.shift() });
+    return true;
+  }]);
+  try {
+    const messages: string[] = [];
+    conn.subscribe(event => {
+      if (event.type === "extension_ui_request") messages.push(String(event.request.payload.message));
     });
+    conn.pushChunk(JSON.stringify({
+      jsonrpc: "2.0", method: "turn/recoveryUpdated", params: { sessionId: "sess_test", recovery },
+    }) + "\n");
+    await conn.prompt("/recover");
     assert.equal((await conn.getState()).turnRecovery, undefined);
-    assert.equal(fake.requests.some(({ method }) => method === "turn/start"), false);
+    await conn.prompt(" /RECOVER ");
+    await conn.prompt("/recover");
+    const calls = fake.requests.filter(({ method }) =>
+      ["turn/start", "turn/resume", "session/recover", "session/queue/push"].includes(method)
+    );
+    assert.deepEqual(calls.map(({ method, params }) => [method, params.sessionId, Object.keys(params).sort()]),
+      Array(3).fill(["session/recover", "sess_test", ["idempotencyKey", "sessionId"]]));
+    assert.equal(new Set(calls.map(({ params }) => params.idempotencyKey)).size, 3);
+    assert.deepEqual(messages.filter(m => m.includes("Nothing to recover")), ["Nothing to recover"]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("/recover retries a lost response with the same identity and never submits a second prompt", async () => {
+  const { conn, fake } = await bootConnection([(method, _params, _respond, respondError) => {
+    if (method !== "session/recover") return false;
+    respondError("lost response");
+    return true;
+  }]);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) await assert.rejects(conn.prompt("/recover"), /lost response/);
+    const calls = fake.requests.filter(({ method }) => method === "session/recover");
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].params, calls[1].params);
+    assert.equal(fake.requests.some(({ method }) => method === "session/queue/push"), false);
   } finally {
     await conn.dispose();
   }
@@ -1130,6 +1234,25 @@ test("busy steer uses turn/steer with raw input", async () => {
   const queue = await conn.getQueue();
   assert.deepEqual(queue.steering, []);
   await conn.dispose();
+});
+
+test("a lost agent steering reply never resubmits the message as a separate follow-up", async () => {
+  const { conn, fake } = await bootConnection([(method, _params, _respond, respondError) => {
+    if (method !== "turn/steer") return false;
+    respondError("lost response");
+    return true;
+  }]);
+  try {
+    conn.pushChunk(JSON.stringify({
+      jsonrpc: "2.0", method: "turn/started", params: { turn: { id: "turn_busy" } },
+    }) + "\n");
+    await assert.rejects(conn.sendAgentMessage("sess_test", "Inspect"), /lost response/);
+    assert.deepEqual(fake.requests.filter(({ method }) =>
+      ["turn/steer", "session/queue/push"].includes(method)
+    ).map(({ method }) => method), ["turn/steer"]);
+  } finally {
+    await conn.dispose();
+  }
 });
 
 test("steer rejected by non-regular turn degrades to follow-up queue", async () => {
@@ -2336,6 +2459,77 @@ test("decided approval item emits approval_resolved and request carries approval
   await conn.dispose();
 });
 
+test("interrupted controls dismiss dialogs and can no longer answer on their original RPC", async () => {
+  const { conn, fake } = await bootConnection();
+  const closed: string[] = [];
+  conn.subscribe(event => {
+    if (event.type === "approval_resolved") closed.push(event.approvalId);
+    if (event.type === "server_request_resolved") closed.push(event.requestId);
+  });
+  try {
+    for (const [id, method, item] of [
+      [77, "approval/command/request", { type: "approval", approvalId: "permission" }],
+      [78, "userInput/request", { type: "userInputRequest", requestId: "question", questions: [] }],
+    ] as const) {
+      conn.pushChunk(JSON.stringify({ jsonrpc: "2.0", id, method, params: item }) + "\n");
+      conn.pushChunk(JSON.stringify({
+        jsonrpc: "2.0", method: "item/completed", params: { item: { id: "item_" + id, state: "interrupted", item } },
+      }) + "\n");
+      const sent = fake.lines.length;
+      await conn.respondToExtensionUiRequest(String(id), { confirmed: true });
+      assert.equal(fake.lines.length, sent);
+    }
+    assert.deepEqual(closed, ["permission", "question"]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("session switches detach dialogs without cancelling their live server execution", async () => {
+  const { conn, fake } = await bootConnection();
+  const wireResponses = () => fake.lines.map(line => JSON.parse(line)).filter(frame => frame.method == null);
+  const seen: string[] = [];
+  conn.subscribe(event => {
+    if (event.type === "extension_ui_request") seen.push(event.request.id);
+  });
+  conn.onBeforeSessionInvalidate(() => {
+    for (const id of seen) void conn.respondToExtensionUiRequest(id, { cancelled: true });
+  });
+  const approval = (id: number) => conn.pushChunk(JSON.stringify({
+    jsonrpc: "2.0", id, method: "approval/command/request", params: { approvalId: "live-approval" },
+  }) + "\n");
+  try {
+    approval(71);
+    await conn.switchSession("other");
+    await conn.respondToExtensionUiRequest("71", { confirmed: true });
+    assert.deepEqual(wireResponses(), []);
+    await conn.switchSession("sess_test");
+    approval(72);
+    assert.deepEqual(seen, ["71", "72"]);
+    await conn.respondToExtensionUiRequest("72", { confirmed: true });
+    assert.deepEqual(wireResponses().map(frame => [frame.id, frame.result.requestId]), [[72, "live-approval"]]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
+test("a generic resolution also closes the matching live approval", async () => {
+  const { conn, fake } = await bootConnection();
+  const closed: string[] = [];
+  conn.subscribe(event => {
+    if (event.type === "approval_resolved") closed.push(event.approvalId);
+  });
+  try {
+    conn.pushChunk(JSON.stringify({ jsonrpc: "2.0", id: 73, method: "approval/command/request", params: { approvalId: "approval" } }) + "\n");
+    conn.pushChunk(JSON.stringify({ jsonrpc: "2.0", method: "serverRequest/resolved", params: { requestId: "approval" } }) + "\n");
+    const sent = fake.lines.length;
+    await conn.respondToExtensionUiRequest("73", { confirmed: true });
+    assert.deepEqual([closed, fake.lines.length], [["approval"], sent]);
+  } finally {
+    await conn.dispose();
+  }
+});
+
 test("approval item without decision does not emit approval_resolved", async () => {
   const { conn } = await bootConnection();
   const events: string[] = [];
@@ -2915,9 +3109,14 @@ test("a late context read cannot overwrite a newer live model request", async ()
 
 test("reload refreshes canonical session totals and a new session does not inherit spend", async () => {
   let totals = meteredTotals(100, 20, 1);
+  let created = 0;
   const { conn } = await bootConnection([(method, params, respond) => {
+    if (method === "session/new" && ++created > 1) {
+      respond({ session: { id: "sess_empty", cwd: process.cwd() } });
+      return true;
+    }
     if (method !== "session/read") return false;
-    respond({ session: { id: params.sessionId, usage: { total: totals } } });
+    respond({ session: { id: params.sessionId, ...(params.sessionId === "sess_test" ? { usage: { total: totals } } : {}) } });
     return true;
   }]);
   assert.equal((await conn.getSessionStats()).tokens.total, 120);

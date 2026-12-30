@@ -3,7 +3,6 @@ use std::sync::Arc;
 use devo_core::SessionTitleState;
 use devo_core::TurnId;
 use devo_protocol::ApprovalScopeValue;
-use devo_protocol::CollaborationMode;
 #[cfg(test)]
 use devo_protocol::PendingInputItem;
 use devo_protocol::ThreadGoal;
@@ -28,7 +27,6 @@ use super::turn_working::TurnWorkingSet;
 pub(crate) struct ApprovalCheckpointSnapshot {
     pub(crate) messages: Vec<devo_protocol::Message>,
     pub(crate) turn_config: TurnConfig,
-    pub(crate) collaboration_mode: devo_protocol::CollaborationMode,
 }
 
 pub(crate) enum SessionCommand {
@@ -66,11 +64,12 @@ pub(crate) enum SessionCommand {
     GetApprovalCacheSnapshot {
         reply: oneshot::Sender<ApprovalCacheSnapshot>,
     },
-    GetCollaborationMode {
-        reply: oneshot::Sender<CollaborationMode>,
-    },
     GetParentSessionId {
         reply: oneshot::Sender<Option<devo_protocol::SessionId>>,
+    },
+    GetLocalTurnStatus {
+        turn_id: TurnId,
+        reply: oneshot::Sender<Option<devo_protocol::native::turn::TurnStatus>>,
     },
     GetTurnReservationSnapshot {
         reply: oneshot::Sender<TurnReservationSnapshot>,
@@ -118,6 +117,16 @@ pub(crate) enum SessionCommand {
     },
     TakeShutdownDeferredSnapshot {
         reply: oneshot::Sender<ShutdownDeferredSnapshot>,
+    },
+    // Allocate sequence space only. The visible count changes on commit.
+    PrepareInboxDelivery {
+        turn_id: TurnId,
+        reply: oneshot::Sender<Option<(u64, PersistItemPrep)>>,
+    },
+    PublishInboxDelivery {
+        item: PersistedTurnItem,
+        history: Option<SessionHistoryEntry>,
+        epoch: u64,
     },
     AllocateItemSeq {
         reply: oneshot::Sender<u64>,
@@ -206,7 +215,6 @@ pub(crate) enum SessionCommand {
         model: Option<String>,
         model_binding_id: Option<String>,
         reasoning_effort_selection: Option<String>,
-        collaboration_mode: Option<CollaborationMode>,
         reply: oneshot::Sender<RuntimeSessionSummary>,
     },
     /// Native-session settings that live outside model selection (auto-refine
@@ -254,7 +262,6 @@ pub(crate) enum SessionCommand {
         reply: oneshot::Sender<super::snapshots::SessionResumeSnapshot>,
     },
     TryBeginActiveTurn {
-        resume_existing: bool,
         turn: RuntimeTurn,
         turn_config: TurnConfig,
         reply: oneshot::Sender<bool>,
@@ -264,10 +271,11 @@ pub(crate) enum SessionCommand {
         kernel_policy: super::KernelReplacementPolicy,
         reply: oneshot::Sender<()>,
     },
+    SessionContextRecorded,
     PersistTurnLine {
         runtime: Arc<crate::runtime::ServerRuntime>,
         turn: RuntimeTurn,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply: oneshot::Sender<anyhow::Result<bool>>,
     },
     Shutdown {
         reply: oneshot::Sender<Option<Arc<devo_kernel::KernelSession>>>,

@@ -63,13 +63,14 @@ const entry = {
 }
 class QueueTransport implements DevoNativeTransport {
 	requests: Array<{ method: string; params: unknown }> = []
+	duplicate = false
 	failSteer = false
 	keptQueued = false
 	keptEntry: typeof entry & { recoveryRequired?: boolean } = { ...entry, recoveryRequired: true }
-	retried = false
 	held = false
 	steerGate?: Promise<void>
 	failList = false
+	listRevision?: number
 	listGate?: Promise<void>
 	onList?: () => void
 	mutationGate?: Promise<void>
@@ -96,13 +97,17 @@ class QueueTransport implements DevoNativeTransport {
 			case "subscription/ack": return { serverTimeMs: 1 }
 			case "session/queue/list": {
 				if (this.failList) throw new Error("Queue refresh unavailable")
-				const entries = [{ ...entry, ...(this.held ? { recoveryRequired: true } : {}), queueItemId: this.retried ? "queue-fresh" : entry.queueItemId }]
+				const entries = [{ ...entry, ...(this.held ? { recoveryRequired: true } : {}) }]
+				const revision = this.listRevision
 				this.onList?.()
 				await this.listGate
-				return { entries }
+				return { entries, revision }
 			}
 			case "session/queue/update":
 			case "session/queue/push":
+				if (method === "session/queue/push" && this.duplicate) {
+					return { outcome: "alreadyAccepted", queueItemId: entry.queueItemId, turnId: "turn-1" }
+				}
 				this.onMutation?.()
 				await this.mutationGate
 				return method === "session/queue/push" ? { outcome: "queued", entry } : { entry }
@@ -110,7 +115,7 @@ class QueueTransport implements DevoNativeTransport {
 				await this.steerGate
 				if (this.failSteer) throw new Error("Unsupported or response lost")
 				return this.keptQueued ? { outcome: "keptQueued", entry: this.keptEntry } : { outcome: "accepted", queueItemId: entry.queueItemId, turnId: "turn-1" }
-			case "session/queue/retry": this.retried = true; return {}
+			case "session/queue/retry": throw new Error("Queue retry is no longer supported")
 			case "turn/steer": return { outcome: "injected", itemId: "steered-1" }
 			default: throw new Error(`Unexpected method: ${method}`)
 		}
@@ -131,6 +136,38 @@ async function setup(active = true) {
 }
 
 describe("Native queued steering", () => {
+	test("a duplicate receipt cannot start a new turn, mark it busy or resurrect a waiting message", async () => {
+		const { client, transport } = await setup(false)
+		const { stream } = await client.event.subscribe()
+		try {
+			transport.duplicate = true
+			expect((await client.session.queue.push({
+				sessionId: nativeSession.id, parts: [{ type: "text", text: "retry" }],
+			})).data).toEqual({ outcome: "alreadyAccepted", queueItemId: entry.queueItemId, turnId: "turn-1" })
+			client.dispose()
+			const changes = []
+			for await (const event of stream) {
+				if (["session.status", "session.activeTurn", "session.queue.updated"].includes(event.payload.type)) changes.push(event.payload)
+			}
+			expect(changes).toEqual([])
+		} finally { client.dispose() }
+	})
+
+	test("the same human admission can be retried across push and steering without changing its identity", async () => {
+		const { client, transport } = await setup()
+		try {
+			const input = {
+				sessionId: nativeSession.id, parts: [{ type: "text", text: "retry" }], clientUserMessageId: "client-id",
+			}
+			await client.session.promptAsync(input)
+			await client.session.queue.push(input)
+			await client.session.steer(input)
+			expect(transport.requests.filter(({ method }) => ["session/queue/push", "turn/steer"].includes(method))
+				.map(({ method, params }) => [method, (params as { clientUserMessageId?: string }).clientUserMessageId]))
+				.toEqual([["session/queue/push", "client-id"], ["session/queue/push", "client-id"], ["turn/steer", "client-id"]])
+		} finally { client.dispose() }
+	})
+
 	test("enabled personal agents and commands carry structured skills to the queue", async () => {
 		const { client, transport } = await setup()
 		expect((await client.app.agents()).data.map(a => a.name)).toEqual(["build", "delegate-check"])
@@ -271,6 +308,46 @@ describe("Native queued steering", () => {
 		} finally { client.dispose() }
 	})
 
+	test("older server snapshots cannot resurrect an already dequeued item", async () => {
+		const { client, transport } = await setup()
+		const { stream } = await client.event.subscribe()
+		try {
+			const owner = { sessionId: nativeSession.id, queueItemId: entry.queueItemId }
+			transport.listener?.({ type: "notification", method: "queue/updated", params: {
+				...owner, revision: 10, change: "dequeued", queue: [],
+			} })
+			transport.listener?.({ type: "notification", method: "queue/updated", params: {
+				...owner, revision: 9, change: "updated", queue: [entry],
+			} })
+			transport.listRevision = 8
+			await client.session.queue.list({ sessionId: nativeSession.id })
+			client.dispose()
+			const queues = []
+			for await (const event of stream) {
+				if (event.payload.type === "session.queue.updated") queues.push(event.payload.properties.entries)
+			}
+			expect(queues).toEqual([[]])
+		} finally { client.dispose() }
+	})
+
+	test("a later server revision wins even when an older notification arrives during the read", async () => {
+		const { client, transport } = await setup()
+		const { stream } = await client.event.subscribe()
+		try {
+			transport.listRevision = 12
+			transport.onList = () => transport.listener?.({ type: "notification", method: "queue/updated", params: {
+				sessionId: nativeSession.id, queueItemId: "previous", revision: 11, change: "removed", queue: [],
+			} })
+			await client.session.queue.list({ sessionId: nativeSession.id })
+			client.dispose()
+			const queues = []
+			for await (const event of stream) {
+				if (event.payload.type === "session.queue.updated") queues.push(event.payload.properties.entries)
+			}
+			expect(queues).toEqual([[], [entry]])
+		} finally { client.dispose() }
+	})
+
 	test("an older list cannot overwrite a newer completed list", async () => {
 		const { client, transport } = await setup()
 		const { stream } = await client.event.subscribe()
@@ -295,7 +372,7 @@ describe("Native queued steering", () => {
 	})
 
 	for (const operation of ["update", "push"] as const) {
-		for (const change of ["promoted", "drained", "removed", "updated"] as const) {
+		for (const change of ["added", "dequeued", "removed", "updated"] as const) {
 			test(`a delayed queue ${operation} response preserves newer ${change} state`, async () => {
 				const { client, transport } = await setup()
 				const { stream } = await client.event.subscribe()
@@ -307,7 +384,7 @@ describe("Native queued steering", () => {
 						? client.session.queue.update({ sessionId: nativeSession.id, queueItemId: "queue-1", parts: [{ type: "text", text: "edited" }] })
 						: client.session.queue.push({ sessionId: nativeSession.id, parts: [{ type: "text", text: "queued" }] })
 					await started
-					const authoritative = change === "updated" ? [{ ...entry, recoveryRequired: true }] : []
+					const authoritative = change === "updated" ? [{ ...entry, recoveryRequired: true }] : change === "added" ? [entry] : []
 					transport.listener?.({ type: "notification", method: "queue/updated", params: {
 						sessionId: nativeSession.id, change, queueItemId: entry.queueItemId, queue: authoritative,
 					} })
@@ -336,14 +413,16 @@ describe("Native queued steering", () => {
 		} finally { client.dispose() }
 	})
 
-	test("keptQueued preserves recovery state and explicit retry uses a fresh identity", async () => {
+	test("a rejected legacy retry leaves the held identity intact without resubmission", async () => {
 		const { client, transport } = await setup()
 		try {
 			transport.keptQueued = true
 			const result = await client.session.queue.steer({ sessionId: nativeSession.id, queueItemId: "queue-1", expectedTurnId: "stale-turn" })
 			expect(result.data).toEqual({ outcome: "keptQueued", entry: { ...entry, recoveryRequired: true } })
-			await client.session.queue.retry({ sessionId: nativeSession.id, queueItemId: "queue-1" })
-			expect((await client.session.queue.list({ sessionId: nativeSession.id })).data.entries[0].queueItemId).toBe("queue-fresh")
+			transport.held = true
+			await expect(client.session.queue.retry({ sessionId: nativeSession.id, queueItemId: "queue-1" })).rejects.toThrow("no longer supported")
+			expect((await client.session.queue.list({ sessionId: nativeSession.id })).data.entries).toEqual([{ ...entry, recoveryRequired: true }])
+			expect(transport.requests.filter(({ method }) => ["session/queue/push", "turn/steer"].includes(method))).toEqual([])
 			expect(transport.requests.find(({ method }) => method === "session/queue/retry")).toEqual({ method: "session/queue/retry", params: { sessionId: nativeSession.id, queueItemId: "queue-1" } })
 		} finally { client.dispose() }
 	})

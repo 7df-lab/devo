@@ -155,6 +155,29 @@ async fn session_fork_reports_fork_from_id_and_replays_self_contained_history() 
         item_payloads_for_compare(&source_items)
     );
 
+    // Tip forks have no explicit atTurnId. The copied history still belongs
+    // to the source for execution purposes, including after a full reload.
+    let stale = rebuilt_runtime
+        .handle_incoming(
+            rebuilt_connection_id,
+            serde_json::json!({
+                "id": 51,
+                "method": "turn/steer",
+                "params": {
+                    "sessionId": fork_session_id,
+                    "expectedTurnId": source_items[0].turn_id,
+                    "input": [{"type":"text","text":"late source steering"}],
+                    "idempotencyKey": "inherited-turn"
+                }
+            }),
+        )
+        .await
+        .context("turn/steer response")?;
+    assert_eq!(stale["error"]["code"], "ExpectedTurnMismatch", "{stale}");
+    assert_eq!(
+        list_session_items(&rebuilt_runtime, rebuilt_connection_id, fork_session_id).await?,
+        resumed_items
+    );
     Ok(())
 }
 

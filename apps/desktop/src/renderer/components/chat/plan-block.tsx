@@ -1,5 +1,3 @@
-import { Message, MessageContent, MessageResponse } from "@devo/ui/components/ai-elements/message"
-import { Button } from "@devo/ui/components/button"
 import { cn } from "@devo/ui/lib/utils"
 import {
 	CheckCircle2Icon,
@@ -15,21 +13,10 @@ import {
 } from "./transcript-disclosure"
 
 export const DEVO_PLAN_ITEM_KIND = "plan"
-export const DEVO_PROPOSED_PLAN_ITEM_KIND = "proposed_plan"
 
 export interface PlanEntry {
 	content: string
 	status: string
-}
-
-export function isPlanTextPart(metadata: Record<string, unknown> | undefined): boolean {
-	const kind = metadata?.["devo/itemKind"]
-	return kind === DEVO_PLAN_ITEM_KIND || kind === DEVO_PROPOSED_PLAN_ITEM_KIND
-}
-
-/** Plan-mode markdown long-form proposal (Implement / Revise actions). */
-export function isProposedPlanPart(metadata: Record<string, unknown> | undefined): boolean {
-	return metadata?.["devo/itemKind"] === DEVO_PROPOSED_PLAN_ITEM_KIND
 }
 
 /** `update_plan` checklist — process-timeline tool cell, not final answer text. */
@@ -145,48 +132,5 @@ export function PlanChecklistRow({
 				</TranscriptDisclosureContent>
 			) : null}
 		</TranscriptDisclosure>
-	)
-}
-
-interface PlanBlockProps {
-	item: {
-		text: string
-		metadata?: Record<string, unknown>
-	}
-	showActions?: boolean
-	onImplementPlan?: () => void
-	onRevisePlan?: () => void
-}
-
-/** Plan-mode Proposed Plan card (markdown + optional Implement/Revise). */
-export function PlanBlock({ item, showActions = false, onImplementPlan, onRevisePlan }: PlanBlockProps) {
-	return (
-		<div className="overflow-hidden rounded-lg border border-border bg-muted/20">
-			<div className="flex items-center gap-1.5 border-b border-border/70 px-3 py-2 text-[11px] font-medium text-muted-foreground">
-				<ListTodoIcon className="size-3.5 stroke-[1.5]" aria-hidden="true" />
-				<span>Proposed Plan</span>
-			</div>
-			<div className="px-3 py-2">
-				<Message from="assistant">
-					<MessageContent>
-						<MessageResponse>{item.text}</MessageResponse>
-					</MessageContent>
-				</Message>
-			</div>
-			{showActions && (onImplementPlan || onRevisePlan) && (
-				<div className="flex flex-wrap gap-2 border-t border-border/70 px-3 py-2">
-					{onImplementPlan && (
-						<Button size="sm" onClick={onImplementPlan}>
-							Implement Plan
-						</Button>
-					)}
-					{onRevisePlan && (
-						<Button size="sm" variant="outline" onClick={onRevisePlan}>
-							Revise Plan
-						</Button>
-					)}
-				</div>
-			)}
-		</div>
 	)
 }

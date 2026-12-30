@@ -66,7 +66,6 @@ use crate::approval_reviewer::build_approval_review_request;
 use crate::approval_reviewer::extend_approval_review_request;
 use crate::approval_reviewer::parse_reviewer_decision;
 use crate::db::QueueType;
-use crate::execution::PendingUserInput;
 use crate::execution::RuntimeSession;
 use crate::execution::ServerRuntimeDependencies;
 use crate::goal::Goal;
@@ -120,6 +119,7 @@ mod history_cache;
 mod hooks;
 mod host_messages;
 mod inbox;
+mod inbox_delivery;
 mod inbox_session_command;
 #[cfg(test)]
 mod inbox_tests;
@@ -145,7 +145,6 @@ mod model_api;
 mod model_catalog_projection;
 mod outbound;
 mod permission_decision;
-mod proposed_plan;
 mod provider_api;
 mod provider_discovery;
 #[cfg(test)]
@@ -257,12 +256,10 @@ pub struct ServerRuntime {
     /// (`(session, idempotencyKey) -> turn`). Retry-safe within the process;
     /// cross-restart dedup is a documented follow-up (L2-DES-APP-008 Phase B).
     recovery_idempotency: Mutex<HashMap<(SessionId, String), turn_exec::RecoveryAdmission>>,
-    recovery_gates: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
+    recovery_gates: Mutex<HashMap<SessionId, Arc<Mutex<turn_exec::EphemeralRecoveries>>>>,
     queue_snapshot_revision: std::sync::atomic::AtomicU64,
-    ephemeral_inbox_claimed:
-        std::sync::Mutex<std::collections::HashSet<(SessionId, devo_protocol::QueueItemId)>>,
     ephemeral_inbox_consumed: std::sync::Mutex<std::collections::HashSet<(SessionId, String)>>,
-    ephemeral_inbox_receipts: std::sync::Mutex<std::collections::HashSet<(SessionId, String)>>,
+    ephemeral_inbox_receipts: std::sync::Mutex<HashMap<(SessionId, String), devo_protocol::ItemId>>,
     #[cfg(test)]
     turn_admission_response_gate:
         std::sync::Mutex<Option<turn_admission_response_tests::ResponseGate>>,
@@ -322,9 +319,7 @@ pub(crate) enum TurnInputMode {
     HiddenGoalContinuation {
         goal: devo_protocol::ThreadGoal,
     },
-    /// Resume a turn after interactive approval without emitting a user message.
-    ApprovalResume,
-    /// Continue a saved turn with any newly resolved human input.
+    /// Restore the saved turn and committed inputs missing from its checkpoint.
     Recovery {
         input_start: usize,
         input_ids: Vec<devo_protocol::native::ids::ItemId>,
@@ -366,7 +361,7 @@ impl TerminalTurnSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnStartQueuePolicy {
     RejectActive,
-    /// A direct Native start also requires any saved recovery to be resolved.
+    /// A direct Native start rejects an older waiting predecessor.
     NativeStart,
     /// Accept a busy session by materializing the input into its Native
     /// session queue. This is used only by `session/queue/push` after the
@@ -531,7 +526,6 @@ impl ServerRuntime {
             queue_snapshot_revision: std::sync::atomic::AtomicU64::new(0),
             ephemeral_inbox_receipts: std::sync::Mutex::default(),
             ephemeral_inbox_consumed: std::sync::Mutex::default(),
-            ephemeral_inbox_claimed: std::sync::Mutex::default(),
             turn_start_idempotency: Mutex::new(HashMap::new()),
             #[cfg(test)]
             turn_admission_response_gate: std::sync::Mutex::new(None),

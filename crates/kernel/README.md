@@ -61,10 +61,9 @@ namespace stays warm.
   processes. They share no Python state.
 - A subagent is a separate session, so each running subagent also gets its own
   kernel. A parent and its child never share one.
-- Within a session, the trusted kernel is reused while the workspace root and
-  collaboration mode stay the same. Changing either shuts the old kernel down
-  and starts a new one, restoring the session namespace from its snapshot when
-  one exists. Plan mode does not make native Python read-only.
+- Within a session, the trusted kernel is reused while the workspace root
+  stays the same. Changing the workspace shuts the old kernel down and starts a
+  new one, restoring the session namespace from its snapshot when one exists.
 - `Discrete` execution starts no kernel. `devo prompt` starts one temporary
   kernel and shuts it down after the query.
 - Deleting a session terminates its kernel and discards its namespace; other
@@ -101,12 +100,11 @@ count grows with the number of sessions that actively use Python.
 
 ## Trust boundary
 
-Product Python is trusted code running with the user's OS privileges in both
-Build and Plan. The kernel launcher does not apply an OS sandbox.
-Native Python can read or write files,
-use the network, and create subprocesses with those privileges. Plan is not an
-OS read-only guarantee for Python. Host-mediated actions still use their host
-policy checks, including Plan guards and configured shell sandbox policy.
+Product Python is trusted code running with the user's OS privileges.
+The kernel launcher does not apply an OS sandbox. Native Python can read or
+write files, use the network, and create subprocesses with those privileges.
+Host-mediated actions use their own policy checks, including the configured
+shell sandbox policy.
 
 Provider credential environment stripping remains in the kernel launcher. This
 reduces accidental inheritance; it does not isolate trusted Python from files
@@ -219,5 +217,5 @@ may still be sent.
 The one-shot `devo prompt` command starts a temporary kernel for `ipython` and
 shuts it down after the query. Its host bridge supports configured local web
 search/fetch and validates `await rlm.update_plan(...)` with the registered
-plan handler. Python receives the validated plan for the current invocation.
-There is no persistent plan panel or interactive question dialog in this mode.
+plan handler. Python receives the validated checklist for the current invocation.
+The one-shot command has no persistent progress panel or interactive question dialog.

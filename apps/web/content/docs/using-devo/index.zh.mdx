@@ -14,7 +14,7 @@ description: 在终端 UI 中使用 Devo。
 3. [Model Picker](./model-picker)：`/model` 和 reasoning effort selection。
 4. [模糊文件搜索](./fuzzy-file-search)：用 `@` 搜索 file、skill 和 MCP reference。
 5. [Shell 模式](./shell-mode)：用 `!` 运行本地 shell 命令。
-6. [Plan Mode](./plan-mode)：编辑文件前让 Devo 探索并提出计划。
+6. [/plan](/zh/docs/using-devo/plan) 介绍如何在编辑文件前审阅方案。
 7. [/goal](./goal)：长任务的持续目标。
 8. [/btw 和 Subagents](./btw-and-subagents)：旁路问题和 child agents。
 9. [Permissions](./permissions)：approval prompts 和 permission presets。
@@ -28,9 +28,9 @@ description: 在终端 UI 中使用 Devo。
 2. 在 composer 中输入请求。
 3. 在 transcript 中审阅 Devo 的计划、工具活动或问题。
 4. Devo 请求时，批准或拒绝 tool requests。
-5. 继续输入 prompt、切换模式，或退出后稍后恢复。
+5. 继续输入 prompt，或退出后稍后恢复。
 
-Composer 同时承担聊天输入、slash commands、model selection、file references、shell mode 和 plan-mode toggling。
+Composer 同时承担聊天输入、slash commands、model selection、file references、skills 和 shell mode。
 
 ## 常用入口
 
@@ -46,11 +46,12 @@ Composer 同时承担聊天输入、slash commands、model selection、file refe
 | 修改权限 | `/permissions` |
 | 列出 MCP servers | `/mcps` |
 | 列出 skills | `/skills` |
+| 拟订方案 | `/plan <任务>` |
 | 退出 | `/exit` |
 
-## 模式和触发器
+## 常用输入方式
 
-`Shift+Tab` 在 Build mode 和 Plan Mode 之间切换。Build mode 允许 Devo 在权限约束下修改文件。Plan Mode 用于调查并提出计划，不先编辑文件。
+用 `/plan <任务>` 让 devo 拟订方案。审阅后，可以直接回复“按这个方案实现”。
 
 在 composer 中使用 `@` 搜索 files、skills 和 MCP resources。使用开头的 `!` 通过 Devo 的 shell surface 运行 shell 命令。
 

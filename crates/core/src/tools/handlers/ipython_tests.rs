@@ -24,7 +24,6 @@ fn ctx_with_kernel(kernel: std::sync::Arc<devo_kernel::KernelSession>) -> ToolCo
         },
         cancel_token: CancellationToken::new(),
         agent_scope: ToolAgentScope::Parent,
-        collaboration_mode: devo_protocol::CollaborationMode::Build,
         agent_coordinator: None,
         client_filesystem: None,
         file_read_ledger: None,
@@ -43,14 +42,7 @@ fn ctx_with_kernel(kernel: std::sync::Arc<devo_kernel::KernelSession>) -> ToolCo
 /// Verifies: IpythonHandler executes code and returns the kernel details JSON shape.
 #[tokio::test]
 async fn ipython_handler_executes_and_returns_details() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: no kernel ({e})");
@@ -94,15 +86,10 @@ async fn ipython_projects_only_successful_agent_message_receipts() {
     )
     .python_skills(Some(workspace.path()))
     .expect("bundled skill catalog");
-    let (kernel, _, _) = ensure_kernel_with_skills(
-        &None,
-        workspace.path(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-        &skills,
-    )
-    .await
-    .expect("kernel with the bundled skill");
+    let (kernel, _, _) =
+        ensure_kernel_with_skills(&None, workspace.path(), /*session_dir*/ None, &skills)
+            .await
+            .expect("kernel with the bundled skill");
     kernel
         .set_host_handler(Some(std::sync::Arc::new(|_, request| {
             Box::pin(async move {
@@ -190,14 +177,7 @@ async fn ipython_projects_only_successful_agent_message_receipts() {
 /// Verifies: namespace survives across two IpythonHandler invocations (cross-turn).
 #[tokio::test]
 async fn ipython_handler_namespace_survives_two_calls() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: no kernel ({e})");
@@ -232,14 +212,7 @@ async fn ipython_handler_namespace_survives_two_calls() {
 /// Verifies: ensure_kernel reuses an existing Arc and two executes share namespace.
 #[tokio::test]
 async fn ensure_kernel_reuses_arc_across_two_executes() {
-    let first = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let first = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: no kernel ({e})");
@@ -249,8 +222,7 @@ async fn ensure_kernel_reuses_arc_across_two_executes() {
     let second = ensure_kernel(
         &Some(std::sync::Arc::clone(&first)),
         &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
+        /*session_dir*/ None,
     )
     .await
     .expect("reuse");
@@ -273,14 +245,7 @@ async fn ensure_kernel_reuses_arc_across_two_executes() {
 #[tokio::test]
 async fn ipython_handler_cancel_interrupts_long_cell() {
     let workspace = tempfile::tempdir().expect("workspace");
-    let kernel = match ensure_kernel(
-        &None,
-        workspace.path(),
-        /*session_dir*/ None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, workspace.path(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: kernel unavailable: {e}");
@@ -347,14 +312,7 @@ impl devo_tools::PythonCellWatch for FixedWatch {
 /// Verifies: first-wait expiry + continue_fg eventually completes the cell in foreground.
 #[tokio::test]
 async fn ipython_wait_budget_continue_fg_completes() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: kernel unavailable: {e}");
@@ -398,14 +356,7 @@ async fn ipython_wait_budget_continue_fg_completes() {
 /// Verifies: wait policy cancel interrupts the cell.
 #[tokio::test]
 async fn ipython_wait_budget_cancel_interrupts() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: kernel unavailable: {e}");
@@ -458,14 +409,7 @@ async fn ipython_wait_budget_cancel_interrupts() {
 /// Verifies: background parks the cell and returns provisional status.
 #[tokio::test]
 async fn ipython_wait_budget_background_parks() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: kernel unavailable: {e}");
@@ -503,14 +447,7 @@ async fn ipython_wait_budget_background_parks() {
 /// Verifies: exhausted continue renewals force background.
 #[tokio::test]
 async fn ipython_wait_budget_max_renewals_force_background() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(k) => k,
         Err(e) => {
             eprintln!("skip: kernel unavailable: {e}");
@@ -560,7 +497,6 @@ async fn ensure_kernel_restores_namespace_from_session_dir() {
         &None,
         &std::env::temp_dir(),
         Some(session_dir.path()),
-        devo_protocol::CollaborationMode::Build,
     )
     .await
     {
@@ -591,14 +527,10 @@ async fn ensure_kernel_restores_namespace_from_session_dir() {
     }
     drop(first);
 
-    let (second, second_restore_state) = ensure_kernel_with_restore_state(
-        &None,
-        &std::env::temp_dir(),
-        Some(session_dir.path()),
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    .expect("respawn+restore");
+    let (second, second_restore_state) =
+        ensure_kernel_with_restore_state(&None, &std::env::temp_dir(), Some(session_dir.path()))
+            .await
+            .expect("respawn+restore");
     assert_eq!(
         second_restore_state,
         Some(KernelNamespaceRestoreState::Restored)
@@ -634,8 +566,7 @@ async fn rlm_bootstrap_imports_core_python_skill_modules() {
     let kernel = match super::ipython::ensure_kernel_with_skills(
         &None,
         workspace.path(),
-        None,
-        devo_protocol::CollaborationMode::Build,
+        /*session_dir*/ None,
         &skills,
     )
     .await
@@ -674,14 +605,7 @@ async fn rlm_bootstrap_imports_core_python_skill_modules() {
 
 #[tokio::test]
 async fn rlm_bootstrap_exposes_generic_mcp_module() {
-    let kernel = match ensure_kernel(
-        &None,
-        &std::env::temp_dir(),
-        None,
-        devo_protocol::CollaborationMode::Build,
-    )
-    .await
-    {
+    let kernel = match ensure_kernel(&None, &std::env::temp_dir(), /*session_dir*/ None).await {
         Ok(kernel) => kernel,
         Err(error) => {
             eprintln!("skip: no kernel ({error})");

@@ -133,7 +133,7 @@ pub struct ProviderRetryStatus {
     pub message: String,
 }
 
-/// Host callback that claims eligible input only at safe model-request boundaries.
+/// Host callback that hands off eligible input at safe model-request boundaries.
 pub type InboxBoundary = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -141,12 +141,15 @@ pub struct QueryOptions {
     /// Optional, single review pass after tool work in a one-shot request.
     /// The host supplies the review instructions. Normal interactive turns omit this.
     pub completion_review: Option<&'static str>,
-    /// Claim the FIFO steer prefix at a safe model boundary; never waits for tools.
+    /// Deliver the FIFO steer prefix at a safe model boundary.
     pub inbox_boundary: Option<InboxBoundary>,
     /// Human-authored prompt parts for the running turn, as resolved by the host.
     pub turn_user_inputs: Vec<crate::Message>,
-    /// Newly accepted recovery directions to protect alongside checkpointed inputs.
-    pub recovery_user_inputs: Vec<crate::Message>,
+    /// Input identities newly added to the prompt, beyond any restored checkpoint.
+    /// A single input can contribute several prompt parts (text, images, etc.).
+    pub incorporated_input_ids: Vec<devo_protocol::native::ids::ItemId>,
+    /// Resolved input parts appended during recovery, protected from compaction.
+    pub uncheckpointed_user_inputs: Vec<crate::Message>,
     /// Host-derived ancestry for this turn; never copy the parent's prompt identity.
     pub agent_identity: crate::AgentPromptIdentity,
     pub output_store: Option<Arc<devo_tools::output_store::OutputStore>>,
@@ -159,7 +162,7 @@ pub struct QueryOptions {
     /// seam to attach Compaction metering without misclassifying the main
     /// streaming query as compaction overhead.
     pub compaction_provider: Option<Arc<dyn ModelProviderSDK>>,
-    /// Live settings override channel for the running turn (L2-DES-CONV-002
+    /// Live settings override channel for the running turn (
     /// Phase 4). The query loop re-reads it once per iteration so a mid-turn
     /// settings change applies at the next model call or compaction check.
     pub live_settings: Option<SharedLiveTurnSettings>,
@@ -194,7 +197,7 @@ pub struct LiveTurnSettings {
     /// semantics: both the context window and the compact limit move).
     pub auto_compact_token_limit: Option<usize>,
     /// Python cell first-wait override (ms). Decision point: next `ipython`
-    /// cell wait after the patch applies (L2-DES-CONV-002 DD-6).
+    /// cell wait after the patch applies ( DD-6).
     pub python_cell_first_wait_ms: Option<u64>,
     /// Bumped by the writer on every change; the loop re-applies only when
     /// the generation advances.

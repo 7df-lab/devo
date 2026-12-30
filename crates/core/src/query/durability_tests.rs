@@ -6,6 +6,7 @@ use pretty_assertions::assert_eq;
 
 #[derive(Clone, Copy)]
 enum Fault {
+    Checkpoint,
     Intent,
     Outcome,
 }
@@ -20,7 +21,10 @@ impl ToolIntentJournal for Journal {
     async fn commit(&self, record: ExecutionRecord) -> Result<()> {
         if matches!(
             (&self.fault, &record),
-            (Some(Fault::Intent), ExecutionRecord::IntentBatch { .. })
+            (
+                Some(Fault::Checkpoint),
+                ExecutionRecord::PromptCheckpoint { .. }
+            ) | (Some(Fault::Intent), ExecutionRecord::IntentBatch { .. })
                 | (Some(Fault::Outcome), ExecutionRecord::Outcomes { .. })
         ) {
             anyhow::bail!("injected durable write failure");
@@ -160,7 +164,7 @@ async fn acknowledged_final_response_only_finishes_bookkeeping() {
 }
 
 #[tokio::test]
-async fn resumed_compaction_protects_checkpointed_and_new_recovery_inputs() {
+async fn resumed_compaction_protects_checkpointed_and_uncheckpointed_inputs() {
     let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
     session.config.token_budget = crate::context::TokenBudget::new(24_000, 1024);
     let inputs = [
@@ -190,7 +194,13 @@ async fn resumed_compaction_protects_checkpointed_and_new_recovery_inputs() {
         .cloned()
         .flat_map(crate::message_to_response_items)
         .collect();
-    let checkpoint = super::super::context_recovery::prompt_checkpoint(&session, items, &pins);
+    let ids = [
+        devo_protocol::native::ids::ItemId::new(),
+        devo_protocol::native::ids::ItemId::new(),
+        devo_protocol::native::ids::ItemId::new(),
+    ];
+    let checkpoint =
+        super::super::context_recovery::prompt_checkpoint(&session, items, &pins, &ids[..2]);
     let mut replay = ExecutionReplay::default();
     replay.apply(&checkpoint).unwrap();
     assert_eq!(replay.turn_input_indices, vec![0, 1, 2, 4]);
@@ -243,7 +253,8 @@ async fn resumed_compaction_protects_checkpointed_and_new_recovery_inputs() {
                 Message::user("Inspect the attached graph. Preserve its labels."),
                 inputs[3].clone(),
             ],
-            recovery_user_inputs: vec![recovery_input.clone()],
+            incorporated_input_ids: vec![ids[2]],
+            uncheckpointed_user_inputs: vec![recovery_input.clone()],
             journal: Some(journal.clone()),
             compaction_provider: Some(summary),
             ..Default::default()
@@ -266,4 +277,124 @@ async fn resumed_compaction_protects_checkpointed_and_new_recovery_inputs() {
         .map(|&index| replay.items[index].clone())
         .collect();
     assert_eq!(retained, expected);
+    assert_eq!(replay.incorporated_input_ids, ids.to_vec());
+}
+
+#[tokio::test]
+async fn steering_and_initial_input_share_the_first_checkpoint_or_neither_is_acknowledged() {
+    for fault in [Some(Fault::Checkpoint), None] {
+        let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
+        session.push_message(Message::user("same"));
+        let initial_id = devo_protocol::ItemId::new();
+        let steer = devo_protocol::PendingInputItem::new(
+            devo_protocol::PendingInputKind::UserText {
+                text: "same".into(),
+            },
+            /*metadata*/ None,
+            chrono::Utc::now(),
+        );
+        let steer_id = steer.id;
+        session.steer_input_queue.lock().unwrap().push_back(steer);
+        let provider = Arc::new(ScriptedProvider::scripted(
+            "test-provider",
+            StreamScript::AlwaysDone,
+        ));
+        let journal = Arc::new(Journal {
+            state: Mutex::new(ExecutionReplay::default()),
+            fault,
+        });
+        let registry = Arc::new(ToolRegistry::new());
+        let runtime = ToolRuntime::new_without_permissions(registry.clone());
+        let result = query(
+            &mut session,
+            &TurnConfig::new(Model::default(), /*reasoning_effort_selection*/ None),
+            provider.clone(),
+            registry,
+            &runtime,
+            /*on_event*/ None,
+            QueryOptions {
+                journal: Some(journal.clone()),
+                incorporated_input_ids: vec![initial_id],
+                turn_user_inputs: vec![Message::user("same")],
+                ..Default::default()
+            },
+        )
+        .await;
+        let replay = journal.replay().await.unwrap();
+        if fault.is_some() {
+            assert!(result.is_err());
+            assert_eq!(provider.attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(replay, ExecutionReplay::default());
+        } else {
+            result.unwrap();
+            assert_eq!(provider.attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(replay.incorporated_input_ids, vec![initial_id, steer_id]);
+            assert_eq!(replay.turn_input_indices, vec![0, 1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_never_executes_an_interrupted_tool_id_repeated_by_the_provider() {
+    let mut replay = ExecutionReplay::default();
+    replay
+        .apply(&ExecutionRecord::IntentBatch {
+            calls: vec![crate::ResponseItem::ToolCall {
+                id: "tool-1".into(),
+                name: "mutating_tool".into(),
+                input: serde_json::json!({"value": 1}),
+            }],
+        })
+        .unwrap();
+    // Recovery reports uncertainty for an intent whose outcome may have
+    // been lost after an external side effect. The provider repeats its ID.
+    replay
+        .apply(&ExecutionRecord::Outcomes {
+            results: replay.interrupted_outcomes(),
+        })
+        .unwrap();
+    let journal = Arc::new(Journal {
+        state: Mutex::new(replay.clone()),
+        fault: None,
+    });
+    let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
+    session.set_prompt_messages(crate::history::response_items_to_messages(&replay.items));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut builder = ToolRegistryBuilder::new();
+    builder.register_handler(
+        "mutating_tool",
+        Arc::new(CountedTool {
+            inner: mutating_tool(),
+            calls: calls.clone(),
+        }),
+    );
+    builder.push_spec(ToolSpec::new(
+        "mutating_tool",
+        "test mutation",
+        JsonSchema::object(
+            Default::default(),
+            /*required*/ None,
+            /*additional_properties*/ None,
+        ),
+    ));
+    let registry = Arc::new(builder.build());
+    let runtime = ToolRuntime::new_without_permissions(registry.clone());
+    let result = query(
+        &mut session,
+        &TurnConfig::new(Model::default(), /*reasoning_effort_selection*/ None),
+        Arc::new(ScriptedProvider::scripted(
+            "repeated-id",
+            StreamScript::SingleMutating,
+        )),
+        registry,
+        &runtime,
+        /*on_event*/ None,
+        QueryOptions {
+            journal: Some(journal),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(result.is_err());
 }

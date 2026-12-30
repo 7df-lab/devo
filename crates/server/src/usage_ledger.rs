@@ -1,3 +1,7 @@
+//! Session-scoped model-call accounting. Administrative connection validation
+//! and hosted web capability probes have no session owner and are intentionally
+//! outside this ledger.
+
 mod journal;
 mod projection;
 mod summary;
@@ -12,8 +16,8 @@ use devo_protocol::StreamEvent;
 use devo_protocol::Usage;
 use devo_protocol::native::model::ModelBinding;
 use devo_protocol::native::usage::{
-    CallContext, SessionUsage, TokenUsage, TurnUsage, UsageAttribution, UsageCallOutcome,
-    UsagePurpose, UsageRecord,
+    SessionUsage, TokenUsage, TurnUsage, UsageAttribution, UsageCallOutcome, UsagePurpose,
+    UsageRecord,
 };
 use std::pin::Pin;
 use std::sync::Arc;
@@ -46,6 +50,68 @@ struct LedgerState {
     loaded_paths: std::collections::HashMap<std::path::PathBuf, journal::JournalCursor>,
 }
 
+/// A session-owned model call, with purpose and attribution scope encoded
+/// together so callers cannot pass an ambiguous optional turn id.
+#[derive(Clone)]
+pub(crate) enum MeteredCall {
+    TurnQuery {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    AutoReview {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    Compaction {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    TitleGeneration {
+        session_id: SessionId,
+    },
+    Refine {
+        session_id: SessionId,
+    },
+    PythonCellWatch {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+}
+
+impl MeteredCall {
+    fn session_id(&self) -> SessionId {
+        match self {
+            Self::TurnQuery { session_id, .. }
+            | Self::AutoReview { session_id, .. }
+            | Self::Compaction { session_id, .. }
+            | Self::TitleGeneration { session_id }
+            | Self::Refine { session_id }
+            | Self::PythonCellWatch { session_id, .. } => *session_id,
+        }
+    }
+
+    fn turn_id(&self) -> Option<TurnId> {
+        match self {
+            Self::TurnQuery { turn_id, .. }
+            | Self::AutoReview { turn_id, .. }
+            | Self::Compaction { turn_id, .. }
+            | Self::PythonCellWatch { turn_id, .. } => Some(*turn_id),
+            Self::TitleGeneration { .. } | Self::Refine { .. } => None,
+        }
+    }
+
+    fn purpose(&self) -> UsagePurpose {
+        match self {
+            Self::TurnQuery { .. } => UsagePurpose::TurnQuery,
+            Self::AutoReview { .. } => UsagePurpose::AutoReview,
+            Self::Compaction { .. } => UsagePurpose::Compaction,
+            Self::TitleGeneration { .. } => UsagePurpose::TitleGeneration,
+            Self::Refine { .. } => UsagePurpose::Refine,
+            Self::PythonCellWatch { .. } => UsagePurpose::PythonCellWatch,
+        }
+    }
+}
+
 impl UsageLedger {
     pub(crate) fn new(rollout_store: RolloutStore, db: Arc<Database>) -> Self {
         Self {
@@ -56,17 +122,15 @@ impl UsageLedger {
         }
     }
 
-    pub(crate) fn instrumented_provider(
+    pub(crate) fn metered_provider(
         &self,
         provider: Arc<dyn ModelProviderSDK>,
-        session_id: SessionId,
-        turn_id: Option<TurnId>,
-        purpose: UsagePurpose,
-    ) -> Arc<dyn ModelProviderSDK> {
-        Arc::new(InstrumentedProvider {
+        call: MeteredCall,
+    ) -> Arc<MeteredProvider> {
+        Arc::new(MeteredProvider {
             provider,
             ledger: self.clone(),
-            context: RuntimeCallContext::new(session_id, turn_id, purpose),
+            context: RuntimeCallContext::new(call),
         })
     }
 
@@ -180,45 +244,37 @@ impl UsageLedger {
         &self,
         call_id: &str,
         context: &RuntimeCallContext,
-        provider: &str,
-        request: &ModelRequest,
+        model: &ModelBinding,
         outcome: UsageCallOutcome,
         usage: Option<&Usage>,
     ) -> Result<()> {
-        self.load_session(context.session_id)?;
+        let session_id = context.call.session_id();
+        self.load_session(session_id)?;
         let record = UsageRecord {
             call_id: call_id.to_owned(),
-            session_id: context.call.session_id,
-            turn_id: context.call.turn_id,
+            session_id,
+            turn_id: context.call.turn_id(),
             parent: context.parent.clone(),
-            purpose: context.call.purpose,
-            model: ModelBinding {
-                provider: provider.to_owned(),
-                model: request.model.clone(),
-                variant: None,
-                reasoning_effort: request.reasoning_effort,
-            },
+            purpose: context.call.purpose(),
+            model: model.clone(),
             outcome,
             usage: usage.filter(|usage| usage.is_reported()).map(token_usage),
             estimated_cost: None,
             recorded_at: Utc::now(),
         };
-        let index = self.db.get_session_index(&context.session_id)?;
+        let index = self.db.get_session_index(&session_id)?;
         if let Some(path) = index.as_ref().and_then(|index| index.rollout_path.as_ref()) {
             self.rollout_store
-                .append_usage_record(path, context.session_id, record.clone())?;
+                .append_usage_record(path, session_id, record.clone())?;
         } else if !index.is_some_and(|index| index.session.ephemeral)
             && !self
                 .state
                 .lock()
                 .expect("usage ledger lock")
                 .ephemeral
-                .contains(&context.session_id)
+                .contains(&session_id)
         {
-            anyhow::bail!(
-                "cannot persist model-call usage: session {} has no journal",
-                context.session_id
-            );
+            anyhow::bail!("cannot persist model-call usage: session {session_id} has no journal");
         }
         self.state
             .lock()
@@ -226,7 +282,7 @@ impl UsageLedger {
             .projection
             .record(record);
         if let Some(sender) = self.updates.lock().expect("usage updates lock").as_ref() {
-            let _ = sender.send(context.session_id);
+            let _ = sender.send(session_id);
         }
         Ok(())
     }
@@ -234,22 +290,22 @@ impl UsageLedger {
 
 #[derive(Clone)]
 struct RuntimeCallContext {
-    session_id: SessionId,
-    call: CallContext,
+    call: MeteredCall,
     parent: Option<UsageAttribution>,
 }
 
 impl RuntimeCallContext {
-    fn new(session_id: SessionId, turn_id: Option<TurnId>, purpose: UsagePurpose) -> Self {
-        Self {
-            session_id,
-            parent: None,
-            call: CallContext {
-                session_id,
-                turn_id,
-                purpose,
-            },
-        }
+    fn new(call: MeteredCall) -> Self {
+        Self { parent: None, call }
+    }
+}
+
+fn model_binding(provider_name: &str, request: &ModelRequest) -> ModelBinding {
+    ModelBinding {
+        provider: provider_name.to_owned(),
+        model: request.model.clone(),
+        variant: None,
+        reasoning_effort: request.reasoning_effort,
     }
 }
 
@@ -265,14 +321,14 @@ fn token_usage(usage: &Usage) -> TokenUsage {
     }
 }
 
-struct InstrumentedProvider {
+pub(crate) struct MeteredProvider {
     provider: Arc<dyn ModelProviderSDK>,
     ledger: UsageLedger,
     context: RuntimeCallContext,
 }
 
 #[async_trait]
-impl ModelProviderSDK for InstrumentedProvider {
+impl ModelProviderSDK for MeteredProvider {
     fn prompt_cache_backend(&self) -> Option<&Arc<dyn ModelProviderSDK>> {
         Some(
             self.provider
@@ -285,8 +341,8 @@ impl ModelProviderSDK for InstrumentedProvider {
         let mut attempt = CallAttemptGuard::new(
             self.ledger.clone(),
             self.context.clone(),
-            self.provider.name().to_owned(),
-            request.clone(),
+            self.provider.name(),
+            &request,
         );
         let samples = attempt.last_usage.clone();
         let observer = Arc::new(move |usage: &Usage| {
@@ -301,28 +357,11 @@ impl ModelProviderSDK for InstrumentedProvider {
             .await
         {
             Ok(mut response) => {
-                let usage = if response.usage.is_reported() {
-                    Some(response.usage.clone())
-                } else {
-                    attempt
-                        .last_usage
-                        .lock()
-                        .expect("usage sample lock")
-                        .clone()
-                };
-                attempt.finish(UsageCallOutcome::Succeeded, usage.as_ref())?;
-                if let Some(usage) = usage {
-                    response.usage = usage;
-                }
+                attempt.finish(AttemptEnd::Succeeded(&mut response.usage))?;
                 Ok(response)
             }
             Err(error) => {
-                let usage = attempt
-                    .last_usage
-                    .lock()
-                    .expect("usage sample lock")
-                    .clone();
-                attempt.finish(UsageCallOutcome::Failed, usage.as_ref())?;
+                attempt.finish(AttemptEnd::Failed)?;
                 Err(error)
             }
         }
@@ -335,18 +374,18 @@ impl ModelProviderSDK for InstrumentedProvider {
         let mut attempt = CallAttemptGuard::new(
             self.ledger.clone(),
             self.context.clone(),
-            self.provider.name().to_owned(),
-            request.clone(),
+            self.provider.name(),
+            &request,
         );
         match self
             .provider
-            .completion_stream(request.clone())
+            .completion_stream(request)
             .instrument(attempt.span.clone())
             .await
         {
             Ok(inner) => Ok(Box::pin(MeteredStream { inner, attempt })),
             Err(error) => {
-                attempt.finish(UsageCallOutcome::Failed, None)?;
+                attempt.finish(AttemptEnd::Failed)?;
                 Err(error)
             }
         }
@@ -357,11 +396,16 @@ impl ModelProviderSDK for InstrumentedProvider {
     }
 }
 
+enum AttemptEnd<'a> {
+    Succeeded(&'a mut Usage),
+    Failed,
+    Cancelled,
+}
+
 struct CallAttemptGuard {
     ledger: UsageLedger,
     context: RuntimeCallContext,
-    provider_name: String,
-    request: ModelRequest,
+    model: ModelBinding,
     terminal: bool,
     call_id: String,
     span: tracing::Span,
@@ -372,8 +416,8 @@ impl CallAttemptGuard {
     fn new(
         ledger: UsageLedger,
         context: RuntimeCallContext,
-        provider_name: String,
-        request: ModelRequest,
+        provider_name: &str,
+        request: &ModelRequest,
     ) -> Self {
         let mut context = context;
         context.parent = ledger
@@ -381,28 +425,27 @@ impl CallAttemptGuard {
             .lock()
             .expect("usage ledger lock")
             .projection
-            .owner_for_call(context.session_id, context.call.turn_id);
+            .owner_for_call(context.call.session_id(), context.call.turn_id());
         let call_id = Uuid::now_v7().to_string();
         // Reuse the journal's identity; never attach request/response bodies or
         // provider configuration (which can contain credentials) to diagnostics.
         let span = tracing::info_span!(
             "model_call",
             %call_id,
-            session_id = %context.call.session_id,
+            session_id = %context.call.session_id(),
             turn_id = tracing::field::Empty,
-            purpose = ?context.call.purpose,
+            purpose = ?context.call.purpose(),
             provider = %provider_name,
             model = %request.model,
         );
-        if let Some(turn_id) = context.call.turn_id {
+        if let Some(turn_id) = context.call.turn_id() {
             span.record("turn_id", tracing::field::display(turn_id));
         }
         tracing::debug!(parent: &span, "model call started");
         Self {
             ledger,
             context,
-            provider_name,
-            request,
+            model: model_binding(provider_name, request),
             terminal: false,
             call_id,
             span,
@@ -410,21 +453,29 @@ impl CallAttemptGuard {
         }
     }
 
-    fn finish(&mut self, outcome: UsageCallOutcome, usage: Option<&Usage>) -> Result<()> {
+    fn finish(&mut self, end: AttemptEnd<'_>) -> Result<()> {
         if self.terminal {
             return Ok(());
         }
         self.terminal = true;
+        let sample = self.last_usage.lock().expect("usage sample lock").take();
+        let (outcome, usage) = match end {
+            AttemptEnd::Succeeded(final_usage) => {
+                // Keep the terminal response and the journal in sync. Even a
+                // reported zero takes precedence over an earlier sample.
+                if !final_usage.is_reported()
+                    && let Some(sample) = sample
+                {
+                    *final_usage = sample;
+                }
+                (UsageCallOutcome::Succeeded, Some(&*final_usage))
+            }
+            AttemptEnd::Failed => (UsageCallOutcome::Failed, sample.as_ref()),
+            AttemptEnd::Cancelled => (UsageCallOutcome::Cancelled, sample.as_ref()),
+        };
         tracing::debug!(parent: &self.span, ?outcome, "model call finished");
         self.ledger
-            .record(
-                &self.call_id,
-                &self.context,
-                &self.provider_name,
-                &self.request,
-                outcome,
-                usage,
-            )
+            .record(&self.call_id, &self.context, &self.model, outcome, usage)
             .map_err(|error| {
                 anyhow::Error::new(devo_core::durable_execution::ModelCallPersistenceError(
                     error,
@@ -435,8 +486,7 @@ impl CallAttemptGuard {
 
 impl Drop for CallAttemptGuard {
     fn drop(&mut self) {
-        let usage = self.last_usage.lock().expect("usage sample lock").take();
-        if let Err(error) = self.finish(UsageCallOutcome::Cancelled, usage.as_ref()) {
+        if let Err(error) = self.finish(AttemptEnd::Cancelled) {
             warn!(parent: &self.span, %error, "failed to persist cancelled model-call usage");
         }
     }
@@ -454,20 +504,7 @@ impl Stream for MeteredStream {
         // Enter only for this synchronous poll, never across an await/yield.
         let _guard = self.attempt.span.clone().entered();
         let mut item = self.inner.as_mut().poll_next(context);
-        if let Poll::Ready(Some(Ok(StreamEvent::MessageDone { response }))) = &mut item
-            && !response.usage.is_reported()
-            && let Some(usage) = self
-                .attempt
-                .last_usage
-                .lock()
-                .expect("usage sample lock")
-                .clone()
-        {
-            // The reliable terminal event must carry the last real sample too;
-            // otherwise losing its best-effort delta loses the context anchor.
-            response.usage = usage;
-        }
-        let result = match &item {
+        let result = match &mut item {
             Poll::Ready(Some(Ok(StreamEvent::UsageDelta(usage))))
                 if usage.is_trusted_stream_sample() =>
             {
@@ -478,28 +515,11 @@ impl Stream for MeteredStream {
                 *self.attempt.last_usage.lock().expect("usage sample lock") = Some(usage.clone());
                 Ok(())
             }
-            Poll::Ready(Some(Ok(StreamEvent::MessageDone { response }))) => {
-                let usage = if response.usage.is_reported() {
-                    Some(response.usage.clone())
-                } else {
-                    self.attempt
-                        .last_usage
-                        .lock()
-                        .expect("usage sample lock")
-                        .clone()
-                };
-                self.attempt
-                    .finish(UsageCallOutcome::Succeeded, usage.as_ref())
-            }
+            Poll::Ready(Some(Ok(StreamEvent::MessageDone { response }))) => self
+                .attempt
+                .finish(AttemptEnd::Succeeded(&mut response.usage)),
             Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
-                let usage = self
-                    .attempt
-                    .last_usage
-                    .lock()
-                    .expect("usage sample lock")
-                    .take();
-                self.attempt
-                    .finish(UsageCallOutcome::Failed, usage.as_ref())
+                self.attempt.finish(AttemptEnd::Failed)
             }
             Poll::Pending | Poll::Ready(Some(Ok(_))) => Ok(()),
         };

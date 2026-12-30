@@ -1,7 +1,7 @@
 //! Reproduction audit for the reported UX bug: a message queued while a turn
 //! is running must NOT leak into the in-flight turn's model requests, and
 //! once the running turn ends and the entry drains into the follow-up turn,
-//! a subscribed connection must receive `queue/updated` (`drained`) carrying
+//! a subscribed connection must receive `queue/updated` (`dequeued`) carrying
 //! an empty queue — otherwise clients keep rendering the stale entry.
 
 use std::path::Path;
@@ -418,29 +418,29 @@ async fn queued_input_drains_into_followup_turn_and_broadcasts_empty_queue() -> 
         &mut collected,
     )
     .await?;
-    let drained = recv_until(
+    let dequeued = recv_until(
         &mut notifications_rx,
-        "queue/updated(drained)",
-        |value| queue_updated_change(value) == Some("drained"),
+        "queue/updated(dequeued)",
+        |value| queue_updated_change(value) == Some("dequeued"),
         &mut collected,
     )
     .await?;
     assert_eq!(
-        drained["params"]["queueItemId"].as_str(),
+        dequeued["params"]["queueItemId"].as_str(),
         Some(queue_item_id.as_str()),
-        "drained notification should name the drained entry: {drained}"
+        "dequeued notification should name the dequeued entry: {dequeued}"
     );
     assert_eq!(
-        drained["params"]["queue"].as_array().map(Vec::len),
+        dequeued["params"]["queue"].as_array().map(Vec::len),
         Some(0),
-        "drained notification must carry the empty queue, otherwise clients \
-         keep rendering the stale entry: {drained}"
+        "dequeued notification must carry the empty queue, otherwise clients \
+         keep rendering the stale entry: {dequeued}"
     );
     assert!(
-        drained["params"]["startedTurnId"].as_str().is_some(),
-        "drained notification should carry the follow-up turn id: {drained}"
+        dequeued["params"]["startedTurnId"].as_str().is_some(),
+        "dequeued notification should carry the follow-up turn id: {dequeued}"
     );
-    let followup_id = drained["params"]["startedTurnId"]
+    let followup_id = dequeued["params"]["startedTurnId"]
         .as_str()
         .context("follow-up id")?;
     let mut roster_events = Vec::new();
@@ -485,7 +485,7 @@ async fn queued_input_drains_into_followup_turn_and_broadcasts_empty_queue() -> 
 
     // Queued input must NOT steer the in-flight turn: the first turn's
     // post-tool request (request 2) never sees the queued text; only the
-    // drained follow-up turn (request 3) does.
+    // dequeued follow-up turn (request 3) does.
     let requests = provider
         .stream_requests
         .lock()
@@ -501,7 +501,7 @@ async fn queued_input_drains_into_followup_turn_and_broadcasts_empty_queue() -> 
     let followup_texts = all_user_request_texts(&requests[2]);
     assert!(
         followup_texts.iter().any(|text| text.contains(QUEUED_TEXT)),
-        "drained input should appear in the follow-up turn: {followup_texts:?}"
+        "dequeued input should appear in the follow-up turn: {followup_texts:?}"
     );
     Ok(())
 }
@@ -656,7 +656,7 @@ async fn steering_during_final_response_stays_in_the_active_turn() -> Result<()>
             .iter()
             .filter_map(queue_updated_change)
             .collect::<Vec<_>>(),
-        vec!["added", "drained"],
+        vec!["added", "dequeued"],
     );
     let requests = provider
         .stream_requests

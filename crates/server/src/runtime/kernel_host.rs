@@ -446,7 +446,6 @@ mod tests {
     use super::*;
     use crate::runtime::kernel_host_bridge::HostBridge;
     use devo_core::tools::PermissionChecker;
-    use devo_protocol::CollaborationMode;
 
     /// Invalid root creation fails before side effects.
     #[tokio::test]
@@ -584,7 +583,6 @@ mod tests {
             history_events: None,
             cwd,
             session_dir: None,
-            collaboration_mode: CollaborationMode::Build,
             permission: PermissionChecker::always_allow(),
             client_filesystem: None,
             file_read_ledger: Arc::new(FileReadLedger::new()),
@@ -829,18 +827,16 @@ mod tests {
         );
     }
 
-    /// Verifies: Plan mode bash follows the configured policy and reaches normal execution.
     #[tokio::test]
-    async fn plan_mode_bash_follows_normal_policy() {
+    async fn bash_follows_configured_policy() {
         let mut bridge = HostBridge::for_tests(format!("ses_{}", Uuid::new_v4()));
-        bridge.collaboration_mode = CollaborationMode::Plan;
         bridge.sandbox_profile = Some("off".to_string());
         bridge.permission = PermissionChecker::always_allow();
         let reply = dispatch_host_request_with_bridge(
             &bridge,
             json!({
                 "type": "bash",
-                "params": { "command": "echo PLAN_DISPATCH_OK" }
+                "params": { "command": "echo DISPATCH_OK" }
             }),
         )
         .await;
@@ -849,7 +845,7 @@ mod tests {
             reply["stdout"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("PLAN_DISPATCH_OK"),
+                .contains("DISPATCH_OK"),
             "{reply}"
         );
     }

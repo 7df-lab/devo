@@ -23,7 +23,7 @@ import {
 } from "@devo/ui/components/ai-elements/prompt-input"
 import { cn } from "@devo/ui/lib/utils"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { useAtom, useAtomValue, useSetAtom } from "jotai"
+import { useAtomValue, useSetAtom } from "jotai"
 import {
 	GitForkIcon,
 	Loader2Icon,
@@ -46,7 +46,6 @@ import {
 	useRef,
 	useState,
 } from "react"
-import { collaborationModeFamily, type CollaborationMode } from "../../atoms/collaboration-mode"
 import { itemsFamily } from "../../atoms/messages"
 import { projectModelsAtom, setProjectModelAtom } from "../../atoms/preferences"
 import {
@@ -101,10 +100,7 @@ import { getBaseClient, getProjectClient } from "../../services/connection-manag
 
 const log = createLogger("chat-view")
 
-/** Session ids whose collaboration mode was already seeded from persisted settings this run. */
-const seededCollaborationModes = new Set<string>()
-
-/** Debounce for persist-on-selection: coalesces rapid model/effort/mode changes. */
+/** Debounce for persist-on-selection: coalesces rapid model, effort and permission changes. */
 const SELECTION_PERSIST_DEBOUNCE_MS = 500
 
 const VIRTUALIZE_TURN_THRESHOLD = 30
@@ -131,7 +127,6 @@ import {
 	ComposerStatusStack,
 	type ComposerGoal,
 	type ComposerGoalStatus,
-	type ComposerQueueItem,
 } from "./composer-status-stack"
 import { useComposerQueue } from "../../hooks/use-composer-queue"
 import { ContextItems } from "./context-items"
@@ -146,7 +141,7 @@ import {
 	type PromptMention,
 	reconcileMentions,
 } from "./prompt-mentions"
-import { ComposerModeChip } from "./composer-mode-chip"
+import { ComposerGoalChip } from "./composer-goal-chip"
 import { ComposerPermissionPicker } from "./composer-permission-picker"
 import {
 	DEFAULT_COMPOSER_PERMISSION_PROFILE,
@@ -663,7 +658,7 @@ interface ChatViewProps {
 	onSendMessage?: (
 		agent: Agent,
 		message: string,
-		options?: { model?: ModelRef; agentName?: string; variant?: string; files?: FileAttachment[]; collaborationMode?: string },
+		options?: { model?: ModelRef; agentName?: string; variant?: string; files?: FileAttachment[]; skill?: string },
 	) => Promise<void>
 	/** Callback to stop/abort the running session */
 	onStop?: (agent: Agent) => Promise<void>
@@ -729,7 +724,6 @@ type SideCard = {
 type SelectionPersistPatch = {
 	modelID?: string
 	reasoningEffort?: string
-	mode?: string
 	permissionProfile?: string
 }
 
@@ -1323,17 +1317,10 @@ export function ChatInputSection({
 	const [skillPickerOpen, setSkillPickerOpen] = useState(false)
 	const {
 		queueItems,
-		draggingId: draggingQueueItemId,
-		setDraggingId: setDraggingQueueItemId,
 		steerQueueItem,
-		retryQueueItem,
 		removeQueueItem,
 		editQueueItem,
-		reorderQueueItem,
 	} = useComposerQueue(agent.sessionId, agent.directory ?? null)
-	const [collaborationMode, setCollaborationModeAtom] = useAtom(
-		collaborationModeFamily(agent.sessionId),
-	)
 	const [permissionProfile, setPermissionProfile] =
 		useState<ComposerPermissionProfile>(DEFAULT_COMPOSER_PERMISSION_PROFILE)
 
@@ -1472,7 +1459,6 @@ export function ChatInputSection({
 				reasoning_effort?: string
 			}
 			settings?: {
-				mode?: string
 				reasoningEffort?: string
 				reasoning_effort?: string
 				permissionProfile?: string
@@ -1490,9 +1476,7 @@ export function ChatInputSection({
 		const messageKey = `${agent.sessionId}:${sessionMessages.length}:${
 			wireSession?.model?.provider ??
 			""
-		}|${wireSession?.model?.model ?? ""}|${persistedReasoningEffort ?? ""}|${
-			wireSession?.settings?.mode ?? ""
-		}|${wireSession?.settings?.permissionProfile ?? wireSession?.settings?.permission_profile ?? ""}`
+		}|${wireSession?.model?.model ?? ""}|${persistedReasoningEffort ?? ""}|${wireSession?.settings?.permissionProfile ?? wireSession?.settings?.permission_profile ?? ""}`
 		if (hydratedForMessagesRef.current === messageKey) return
 		const projectDefault = agent.directory ? projectModels[agent.directory] : undefined
 		// Persisted per-session turn settings survive restarts (the server
@@ -1543,16 +1527,6 @@ export function ChatInputSection({
 		// so retries are driven purely by dep changes and cannot loop.
 		if (next.model || !wireSession?.model?.model || composerState.hasUserOverride) {
 			hydratedForMessagesRef.current = messageKey
-		}
-		// Seed the collaboration mode (build/plan) once per session per run so
-		// restarts restore it without fighting in-run user toggles.
-		const wireMode = wireSession?.settings?.mode
-		if (
-			(wireMode === "plan" || wireMode === "build") &&
-			!seededCollaborationModes.has(agent.sessionId)
-		) {
-			seededCollaborationModes.add(agent.sessionId)
-			appStore.set(collaborationModeFamily(agent.sessionId), wireMode)
 		}
 		const wirePermission =
 			wireSession?.settings?.permissionProfile ?? wireSession?.settings?.permission_profile
@@ -1644,7 +1618,7 @@ export function ChatInputSection({
 	)
 
 	// ── Persist-on-selection ─────────────────────────────────────────────
-	// Composer selections (model / reasoning effort / mode) are persisted to
+	// Composer selections (model / reasoning effort / permissions) are persisted to
 	// the session record the moment they change, debounced and coalesced into
 	// one session/metadata/update per burst, so they survive a restart even
 	// if no message is ever sent. The send path still passes them per turn
@@ -1744,15 +1718,6 @@ export function ChatInputSection({
 		[scheduleSelectionPersist, setSelectedVariant],
 	)
 
-	/** Mode toggle that also persists the choice to the session record. */
-	const changeCollaborationMode = useCallback(
-		(next: CollaborationMode) => {
-			setCollaborationModeAtom(next)
-			scheduleSelectionPersist({ mode: next })
-		},
-		[scheduleSelectionPersist, setCollaborationModeAtom],
-	)
-
 	const handlePermissionProfileChange = useCallback(
 		(profile: ComposerPermissionProfile) => {
 			setPermissionProfile(profile)
@@ -1818,8 +1783,19 @@ export function ChatInputSection({
 
 			// Product requirement: Desktop slash commands are limited to first-party
 			// entries. Compact executes immediately; Goal becomes a footer trigger
-			// chip; /plan switches collaboration mode; Research stays as slash text.
+			// chip. Leave /plan and /research in the composer for the task.
 			switch (name) {
+				case "recover": {
+					try {
+						if (!recoveryState) throw new Error("Recovery is unavailable")
+						const result = await recoveryState.recover()
+						if (result === "nothing") toast.info("Nothing to recover")
+						return true
+					} catch (error) {
+						toast.error("Could not recover this session", { description: String(error) })
+						throw error
+					}
+				}
 				case "compact":
 					try {
 						const client = agent.directory && getProjectClient(agent.directory)
@@ -1850,15 +1826,13 @@ export function ChatInputSection({
 				case "goal":
 					setActiveTrigger({ kind: "goal" })
 					return true
-				case "plan":
-					changeCollaborationMode("plan")
-					return true
 				case "model":
 					setModelPickerOpen(true)
 					return true
 				case "skills":
 					setSkillPickerOpen(true)
 					return true
+				case "plan":
 				case "research":
 					return false
 			}
@@ -1866,9 +1840,9 @@ export function ChatInputSection({
 		[
 			agent.directory,
 			agent.sessionId,
-			changeCollaborationMode,
 			onForkFromTurn,
 			onStartSideQuestion,
+			recoveryState,
 		],
 	)
 
@@ -1893,18 +1867,6 @@ export function ChatInputSection({
 		[agent.directory, agent.sessionId, activeTrigger, flushSelectionPersist, goalRequests],
 	)
 
-	const handleEditQueueItem = useCallback(
-		async (item: ComposerQueueItem) => {
-			try {
-				const text = await editQueueItem(item)
-				if (text) slashCommandRef.current?.setText(text)
-			} catch (err) {
-				log.error("edit queue item failed", { sessionId: agent.sessionId, queueItemId: item.id }, err)
-			}
-		},
-		[agent.sessionId, editQueueItem],
-	)
-
 	const handleSend = useCallback(
 		async (text: string, files?: FileAttachment[]) => {
 			log.debug("handleSend called", {
@@ -1913,7 +1875,7 @@ export function ChatInputSection({
 				sending,
 				sessionId: agent.sessionId,
 			})
-			if (recoveryState?.pending || !text.trim() || (!recoveryState?.recovery && !onSendMessage && !activeTrigger) || sending) {
+			if (recoveryState?.pending || !text.trim() || (!onSendMessage && !activeTrigger) || sending) {
 				log.warn("handleSend bailed", {
 					emptyText: !text.trim(),
 					noOnSendMessage: !onSendMessage,
@@ -1922,16 +1884,13 @@ export function ChatInputSection({
 				throw new Error("Composer is not ready")
 			}
 
-			// Recovery text is forwarded verbatim to the interrupted turn.
 			let submission
 			try {
-				submission = recoveryState?.recovery
-					? { kind: "prompt", text } as const
-					: resolveComposerSubmission(text, {
-						session: "existing",
-						goal: activeTrigger?.kind === "goal",
-						hasAttachments: !!files?.length,
-					})
+				submission = resolveComposerSubmission(text, {
+					session: "existing",
+					goal: activeTrigger?.kind === "goal",
+					hasAttachments: !!files?.length,
+				})
 			} catch (err) {
 				toast.error(err instanceof Error ? err.message : "Cannot submit command")
 				throw err
@@ -1941,7 +1900,6 @@ export function ChatInputSection({
 				return
 			}
 			if (submission.kind === "command" && await handleSlashCommand(submission.text)) return
-			if (submission.kind === "plan") changeCollaborationMode("plan")
 
 			setSending(true)
 			try {
@@ -1972,18 +1930,9 @@ export function ChatInputSection({
 				// Prepend diff comments as structured context if any exist
 				const commentPrefix = serializeCommentsForChat(diffComments)
 				const finalText = commentPrefix + submission.text.trim()
+				const skill = submission.kind === "skill" ? submission.name : undefined
 
-				if (recoveryState?.recovery) {
-					await recoveryState.resolve("continue", [
-						{ type: "text", text: finalText },
-						...(files ?? []).map(file => ({
-							type: "file" as const,
-							mime: file.mediaType ?? "application/octet-stream",
-							filename: file.filename,
-							url: file.url,
-						})),
-					])
-				} else if (submission.kind === "goal") {
+				if (submission.kind === "goal") {
 					await submitGoal(finalText)
 				} else {
 					// Land any still-debounced selection before the turn, and
@@ -1995,7 +1944,7 @@ export function ChatInputSection({
 						agentName: selectedAgent || undefined,
 						variant: selectedVariant,
 						files,
-						collaborationMode: submission.kind === "plan" ? "plan" : collaborationMode,
+						skill,
 					})
 					log.debug("handleSend onSendMessage completed", { sessionId: agent.sessionId })
 				}
@@ -2029,17 +1978,15 @@ export function ChatInputSection({
 			activeTrigger,
 			submitGoal,
 			transitionGoal,
-			changeCollaborationMode,
 			handleSlashCommand,
 			scrollRef,
 			diffComments,
 			setDiffComments,
-			collaborationMode,
 		],
 	)
 
-	const queuePlaceholder = recoveryState?.recovery
-		? "Add instructions to the paused turn…"
+	const queuePlaceholder = !isWorking && (recoveryState?.recovery || queueItems.length > 0)
+		? "Send a new message or type /recover…"
 		: isWorking
 		? queueItems.length > 0
 			? "Add to queue…"
@@ -2105,6 +2052,10 @@ export function ChatInputSection({
 		(command: string) => {
 			handleSlashClose()
 			const ctrl = slashCommandRef.current
+			if (command === "/recover") {
+				ctrl?.setText(command)
+				return
+			}
 			// Use the command string directly instead of setText + getText round-trip,
 			// which races with React's asynchronous state batching and sometimes reads
 			// stale text (e.g. "/un" instead of "/undo").
@@ -2181,14 +2132,6 @@ export function ChatInputSection({
 
 	const handleTextareaKeyDown = useCallback(
 		(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-			if (e.key === "Tab" && e.shiftKey) {
-				e.preventDefault()
-				handleSlashClose()
-				handleMentionClose()
-				changeCollaborationMode(collaborationMode === "plan" ? "build" : "plan")
-				return
-			}
-
 			// Always delegate to popovers first — they guard on their own `open` prop
 			// internally, so we don't need to check slashOpen/mentionOpen here.
 			// This avoids stale-closure issues where the parent's boolean lags behind
@@ -2200,7 +2143,7 @@ export function ChatInputSection({
 				handleEscapeAbort()
 			}
 		},
-		[handleEscapeAbort, handleSlashClose, handleMentionClose, changeCollaborationMode, collaborationMode],
+		[handleEscapeAbort],
 	)
 
 	// Width constraint class: remove max-w when review panel is open
@@ -2268,6 +2211,7 @@ export function ChatInputSection({
 									{/* Popovers render above the card via bottom-full */}
 									<SlashCommandPopover
 										session="existing"
+										directory={agent.directory}
 										ref={slashPopoverRef}
 										query={slashQuery}
 										open={slashOpen}
@@ -2302,21 +2246,17 @@ export function ChatInputSection({
 											/>
 										)}
 										<ComposerStatusStack
+											key={agent.sessionId}
 											goal={activeGoal}
 											goalAction={goalAction}
 											queueItems={queueItems}
-											draggingQueueItemId={draggingQueueItemId}
 											onEditGoal={handleEditGoal}
 											onPauseGoal={() => void transitionGoal("pause")}
 											onResumeGoal={() => void transitionGoal("resume")}
 											onClearGoal={() => void transitionGoal("clear")}
-											onRetryQueueItem={retryQueueItem}
 											onSteerQueueItem={steerQueueItem}
-											onEditQueueItem={handleEditQueueItem}
+											onEditQueueItem={editQueueItem}
 											onRemoveQueueItem={removeQueueItem}
-											onReorderQueueItem={reorderQueueItem}
-											onQueueDragStart={setDraggingQueueItemId}
-											onQueueDragEnd={() => setDraggingQueueItemId(null)}
 										/>
 										<ComposerFollowUp
 											sessionId={agent.sessionId}
@@ -2354,16 +2294,8 @@ export function ChatInputSection({
 														disabled={!isConnected}
 													/>
 												)}
-												{collaborationMode === "plan" && (
-													<ComposerModeChip
-														variant="plan"
-														disabled={!isConnected}
-														onRemove={() => changeCollaborationMode("build")}
-													/>
-												)}
 												{activeTrigger?.kind === "goal" && (
-													<ComposerModeChip
-														variant="goal"
+													<ComposerGoalChip
 														disabled={!isConnected}
 														onRemove={() => setActiveTrigger(null)}
 													/>
@@ -2386,7 +2318,7 @@ export function ChatInputSection({
 													onSelectVariant={handleVariantSelect}
 													disabled={!isConnected}
 												/>
-												<ComposerSubmitControls isWorking={isWorking} isConnected={isConnected} canSend={canSend} isRecovering={Boolean(recoveryState?.recovery)} onStop={handleStop} />
+												<ComposerSubmitControls isWorking={isWorking} isConnected={isConnected} canSend={canSend} onStop={handleStop} />
 											</div>
 										</PromptInputFooter>
 									</PromptInput>

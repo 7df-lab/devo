@@ -6,8 +6,8 @@ use devo_core::{McpManager, McpStartupState};
 use serde_json::{Value, json};
 
 use super::{
-    HostBridge, ResourceKind, check_or_error, deny_plan_mutation, error_reply, permission_request,
-    plan_mode_denies_mutation, synthetic_tool_call_id,
+    HostBridge, ResourceKind, check_or_error, error_reply, permission_request,
+    synthetic_tool_call_id,
 };
 
 pub(super) async fn live_manager(bridge: &HostBridge) -> Option<Arc<dyn McpManager>> {
@@ -42,9 +42,6 @@ pub(crate) async fn handle_mcp_list_servers(bridge: &HostBridge) -> Value {
 }
 
 pub(crate) async fn handle_mcp_call(bridge: &HostBridge, params: &Value) -> Value {
-    if plan_mode_denies_mutation(bridge) {
-        return deny_plan_mutation("mcp.call");
-    }
     let Some(manager) = live_manager(bridge).await else {
         return error_reply("mcp manager not available on this host bridge");
     };

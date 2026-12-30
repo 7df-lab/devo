@@ -944,7 +944,12 @@ async fn completed_child_at_turn_limit_keeps_result_waiting_without_restart() ->
         let queued = snapshot.pending_turn_queue.lock().expect("queue");
         let item = queued
             .iter()
-            .find(|item| item.id == receipt.queue_item_id)
+            .find(|item| {
+                item.id
+                    == receipt
+                        .queue_item_id
+                        .expect("admitted message has an identity")
+            })
             .context("durable result")?;
         assert!(!crate::runtime::handlers::queue_steer::requires_queue_review(item));
     }
@@ -952,7 +957,7 @@ async fn completed_child_at_turn_limit_keeps_result_waiting_without_restart() ->
         .handle_incoming(
             connection,
             json!({"id":3,"method":"session/queue/retry",
-        "params":{"sessionId":child,"queueItemId":receipt.queue_item_id}}),
+        "params":{"sessionId":child,"queueItemId":receipt.queue_item_id.expect("admitted message has an identity")}}),
         )
         .await
         .context("retry")?;

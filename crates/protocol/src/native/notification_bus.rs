@@ -55,8 +55,7 @@ pub fn notification_native_session_id(notification: &ServerNotification) -> Opti
         ServerNotification::ItemAssistantMessageDelta(delta)
         | ServerNotification::ItemReasoningDelta(delta)
         | ServerNotification::ItemCommandExecutionOutputDelta(delta)
-        | ServerNotification::ItemToolCallInputDelta(delta)
-        | ServerNotification::ItemPlanDelta(delta) => Some(delta.session_id),
+        | ServerNotification::ItemToolCallInputDelta(delta) => Some(delta.session_id),
         ServerNotification::GoalCreated { goal } | ServerNotification::GoalUpdated { goal } => {
             Some(goal.session_id)
         }

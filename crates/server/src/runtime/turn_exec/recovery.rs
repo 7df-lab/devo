@@ -1,11 +1,14 @@
 //! Explicit same-turn recovery; durable history is not evidence of live execution.
 
+mod session;
+
+use devo_protocol::native::rpc_turn::SessionRecoverResult;
+use session::RecoveryCommand;
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use devo_core::durable_execution::{
-    ExecutionRecord, ExecutionReplay, RecoveryDisposition, RecoveryInput, RecoveryState,
-    ToolIntentJournal,
+    ExecutionRecord, ExecutionReplay, RecoveryDisposition, RecoveryState, ToolIntentJournal,
 };
 use devo_protocol::native::rpc_turn::{
     TurnRecovery, TurnRecoveryReadParams, TurnRecoveryReadResult, TurnResumeParams,
@@ -15,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::*;
 use super::journal::RolloutToolJournal;
+use super::recovery_input::RecoveryInputs;
 
 pub(crate) struct SavedTurn {
     pub(crate) recovery: TurnRecovery,
@@ -22,6 +26,9 @@ pub(crate) struct SavedTurn {
     rollout_path: std::path::PathBuf,
     pub(crate) execution: ExecutionReplay,
 }
+
+pub(in crate::runtime) type EphemeralRecoveries =
+    std::collections::HashMap<String, ([u8; 32], SessionRecoverResult)>;
 
 pub(in crate::runtime) struct RecoveryAdmission {
     request_hash: [u8; 32],
@@ -51,7 +58,6 @@ impl ServerRuntime {
         if matches!(
             turn.native.status,
             devo_protocol::native::turn::TurnStatus::Completed
-                | devo_protocol::native::turn::TurnStatus::WaitingApproval
         ) || turn.native.kind == devo_protocol::native::turn::TurnKind::Compaction
             || matches!(
                 turn.extras.failure_reason,
@@ -68,6 +74,15 @@ impl ServerRuntime {
             return Ok(None);
         };
         let turn_id = turn.turn_id();
+        // Forked history retains the source IDs but never its execution.
+        if snapshot.summary.fork_from_id.is_some()
+            && handle.local_turn_status(turn_id).await.is_none()
+        {
+            return Ok(None);
+        }
+        if self.deps.db.recovery_superseded(session_id, turn_id)? {
+            return Ok(None);
+        }
         let path_for_read = path.clone();
         let store = self.rollout_store();
         let execution = tokio::task::spawn_blocking(move || {
@@ -83,8 +98,31 @@ impl ServerRuntime {
         }
         if turn.native.status == devo_protocol::native::turn::TurnStatus::Interrupted
             && execution.recovery.is_none()
+            && !self.deps.db.stopped_turn(session_id, turn_id)?
         {
             return Ok(None);
+        }
+        // A header alone cannot authorize replay of the previous prompt.
+        // Without a committed user message the Inbox still owns the input.
+        if !execution.has_checkpoint && execution.items.is_empty() {
+            let path_for_read = path.clone();
+            let has_input = tokio::task::spawn_blocking(move || {
+                devo_core::read_canonical_history_for_session(&path_for_read, &session_id).map(
+                    |history| {
+                        history.items.iter().any(|entry| {
+                            entry.turn_id == turn_id
+                                && matches!(
+                                    entry.item,
+                                    devo_protocol::native::item::Item::UserMessage { .. }
+                                )
+                        })
+                    },
+                )
+            })
+            .await??;
+            if !has_input {
+                return Ok(None);
+            }
         }
         let (revision, attempt, reason) = execution.recovery.as_ref().map_or_else(
             || (1, 0, "Execution ended unexpectedly.".to_string()),
@@ -136,7 +174,10 @@ impl ServerRuntime {
         }
     }
 
-    pub(crate) async fn recovery_gate(&self, session_id: SessionId) -> Arc<tokio::sync::Mutex<()>> {
+    async fn recovery_gate(
+        &self,
+        session_id: SessionId,
+    ) -> Arc<tokio::sync::Mutex<EphemeralRecoveries>> {
         Arc::clone(
             self.recovery_gates
                 .lock()
@@ -173,58 +214,6 @@ impl ServerRuntime {
         Ok(true)
     }
 
-    /// On explicit session resume, let waiting input supersede a turn left
-    /// behind by the process. Do not replay that turn or override a live turn,
-    /// a pending approval, a provider failure, or an explicit cancellation.
-    pub(in crate::runtime) async fn advance_queue_past_crashed_turn(
-        self: &Arc<Self>,
-        session_id: SessionId,
-    ) -> anyhow::Result<()> {
-        let gate = self.recovery_gate(session_id).await;
-        let _recovery_guard = gate.lock().await;
-        let Some(handle) = self.session(session_id).await else {
-            return Ok(());
-        };
-        let _admission_guard = handle.lock_state_change().await;
-        let Some(snapshot) = handle.turn_reservation_snapshot().await else {
-            return Ok(());
-        };
-        if snapshot.active_turn.is_some() || snapshot.parent_session_id.is_some() {
-            return Ok(());
-        }
-        {
-            use super::super::handlers::queue_steer::{inbox_head_index, requires_queue_review};
-            let queue = snapshot
-                .pending_turn_queue
-                .lock()
-                .expect("pending queue mutex poisoned");
-            if inbox_head_index(&queue).is_none_or(|index| requires_queue_review(&queue[index])) {
-                return Ok(());
-            }
-        }
-        let Some(saved) = self.saved_turn(session_id).await? else {
-            return Ok(());
-        };
-        if saved.turn.native.status == devo_protocol::native::turn::TurnStatus::InProgress
-            || saved.execution.recovery.as_ref().is_some_and(|state| {
-                state.disposition == RecoveryDisposition::Available
-                    && matches!(
-                        state.reason.as_str(),
-                        super::super::lifecycle::PROCESS_EXITED_DURING_TURN
-                            | super::super::lifecycle::PROCESS_LOST_DURING_TURN
-                    )
-            })
-        {
-            self.close_saved_turn(
-                session_id,
-                saved,
-                "Continued with waiting input after restart.",
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     async fn close_saved_turn(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -254,9 +243,20 @@ impl ServerRuntime {
         self.persist_runtime_turn_line_deduped(session_id, &saved.turn)
             .await?;
         if let Some(handle) = self.session(session_id).await {
-            handle
-                .set_runtime_session_idle(Some(saved.turn.clone()))
-                .await;
+            // A new human admission may have won during the journal append.
+            // Never reset a successor's active slot or replace newer history.
+            let _guard = handle.lock_state_change().await;
+            if !self.active_turns.has_session(session_id).await
+                && let Some(current) = handle.turn_reservation_snapshot().await
+                && current.active_turn.is_none()
+                && current
+                    .latest_turn
+                    .is_some_and(|turn| turn.turn_id() == saved.turn.turn_id())
+            {
+                handle
+                    .set_runtime_session_idle(Some(saved.turn.clone()))
+                    .await;
+            }
         }
         self.record_terminal_turn_status(
             saved.turn.turn_id(),
@@ -349,6 +349,7 @@ impl ServerRuntime {
         let session_id = params.session_id;
         let gate = self.recovery_gate(session_id).await;
         let _guard = gate.lock().await;
+        let generation = self.input_interrupt_generation(session_id);
         let key = (session_id, format!("recovery:{}", params.idempotency_key));
         let request_hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&params)?).into();
         if let Some(admission) = self.recovery_idempotency.lock().await.get(&key) {
@@ -375,31 +376,72 @@ impl ServerRuntime {
             .turn_reservation_snapshot()
             .await
             .context("session unavailable")?;
-        let input = if let Some(input) = params.input.as_deref() {
-            Some(
-                self.prepare_recovery_input(session_id, &snapshot, input)
-                    .await?,
+        let turn_config = saved.resolve_config(&snapshot)?;
+        let result = self
+            .start_recovery(
+                connection_id,
+                saved,
+                turn_config,
+                RecoveryCommand {
+                    key: params.idempotency_key,
+                    request_hash,
+                    generation,
+                    mode: session::RecoveryMode::Strict,
+                },
             )
-        } else {
-            None
-        };
-        let saved_model = saved
-            .turn
-            .model_binding_id()
-            .unwrap_or(saved.turn.logical_model());
-        let saved_selection = saved
-            .turn
-            .native
-            .model
-            .variant
-            .as_ref()
-            .map(|variant| format!("{saved_model}/{variant}"))
-            .unwrap_or_else(|| saved_model.to_string());
-        let turn_config = snapshot.runtime_context.resolve_session_turn_config(
-            &snapshot.summary,
-            Some(&saved_selection),
-            saved.turn.reasoning_effort_selection(),
-        )?;
+            .await?;
+        self.recovery_idempotency.lock().await.insert(
+            key,
+            RecoveryAdmission {
+                request_hash,
+                result: result.clone(),
+            },
+        );
+        Ok(result)
+    }
+
+    async fn start_recovery(
+        self: &Arc<Self>,
+        connection_id: u64,
+        saved: SavedTurn,
+        turn_config: devo_core::TurnConfig,
+        command: RecoveryCommand,
+    ) -> anyhow::Result<TurnResumeResult> {
+        let session_id = saved.turn.native.session_id;
+        let handle = self
+            .session(session_id)
+            .await
+            .context("session unavailable")?;
+        // Legacy recovery directives used separate commit points. A
+        // crash or Stop between them leaves a staged directive with no
+        // accepted command. Match the exact item so retrying the same key
+        // cannot authorize both the stale and the replacement directive.
+        let mut legacy_inputs = Vec::new();
+        for prior in &saved.execution.recovery_inputs {
+            if let Some(key) = &prior.receipt_key
+                && !self
+                    .deps
+                    .db
+                    .confirmed_recovery_input(session_id, key, prior.item_id)?
+            {
+                continue;
+            }
+            legacy_inputs.push(prior.clone());
+        }
+        // Read delivery evidence before taking the session gate. The generation,
+        // turn and supersession checks below discard stale recovery attempts.
+        let path = saved.rollout_path.clone();
+        let turn_id = saved.turn.turn_id();
+        let incorporated_ids = saved.execution.incorporated_input_ids.clone();
+        let recovery_inputs = tokio::task::spawn_blocking(move || {
+            let history = devo_core::read_canonical_history_for_session(&path, &session_id)?;
+            RecoveryInputs::select(turn_id, history, &incorporated_ids, legacy_inputs)
+        })
+        .await??;
+        ensure!(
+            !saved.execution.completed || recovery_inputs.is_empty(),
+            "completed model response has unincorporated input"
+        );
         let mut turn = saved.turn;
         turn.native.status = devo_protocol::native::turn::TurnStatus::InProgress;
         turn.native.completed_at = None;
@@ -408,6 +450,24 @@ impl ServerRuntime {
         turn.extras.stop_reason = None;
         {
             let _admission_guard = handle.lock_state_change().await;
+            let snapshot = handle
+                .turn_reservation_snapshot()
+                .await
+                .context("session unavailable")?;
+            ensure!(
+                self.input_interrupt_generation(session_id) == command.generation
+                    && snapshot.active_turn.is_none()
+                    && snapshot
+                        .latest_turn
+                        .as_ref()
+                        .map(crate::turn::RuntimeTurn::turn_id)
+                        == Some(turn.turn_id())
+                    && !self
+                        .deps
+                        .db
+                        .recovery_superseded(session_id, turn.turn_id())?,
+                "recovery superseded by another action"
+            );
             if !self
                 .active_turns
                 .try_claim_session(session_id, turn.native.clone())
@@ -438,9 +498,9 @@ impl ServerRuntime {
                         attempt,
                         disposition: RecoveryDisposition::Resuming,
                         reason: "Previous execution ended unexpectedly.".into(),
-                        idempotency_key: Some(params.idempotency_key.clone()),
+                        idempotency_key: Some(command.key.clone()),
                     },
-                    input: input.clone(),
+                    input: None,
                 })
                 .await
         }
@@ -449,16 +509,57 @@ impl ServerRuntime {
             self.clear_active_turn_runtime_handles(session_id).await;
             return Err(error);
         }
-        self.terminal_turn_statuses
-            .lock()
-            .await
-            .retain(|(id, _)| *id != turn.turn_id());
+        let result = TurnResumeResult {
+            turn: turn.native.clone(),
+            attempt,
+        };
         {
             let _admission_guard = handle.lock_state_change().await;
-            // Recovery retains the turn ID, but starts a new execution attempt.
-            // Reopen only after durable recovery admission succeeds, alongside
-            // publishing the active turn, so queued steering sees both together.
-            handle.reopen_queue_steer(turn.turn_id());
+            // A Stop can win while the journal is being written. Never
+            // replace its token with a new one or reopen dispatch afterward.
+            if self.input_interrupt_generation(session_id) != command.generation
+                || self.runtime_active_turn_id(session_id).await != Some(turn.turn_id())
+            {
+                if self.runtime_active_turn_id(session_id).await == Some(turn.turn_id()) {
+                    self.clear_active_turn_runtime_handles(session_id).await;
+                    self.record_terminal_turn_status(
+                        turn.turn_id(),
+                        TerminalTurnSnapshot {
+                            status: TurnStatus::Interrupted,
+                            stop_reason: None,
+                            failure_reason: None,
+                        },
+                    )
+                    .await;
+                }
+                bail!("recovery interrupted before launch");
+            }
+            let outcome = SessionRecoverResult::Resumed {
+                turn: Box::new(turn.native.clone()),
+            };
+            if let Err(error) = command.commit(
+                &self.deps.db,
+                session_id,
+                &outcome,
+                /*supersedes*/ None,
+            ) {
+                self.clear_active_turn_runtime_handles(session_id).await;
+                return Err(error);
+            }
+            self.resume_background_input(session_id);
+            self.terminal_turn_statuses
+                .lock()
+                .await
+                .retain(|(id, _)| *id != turn.turn_id());
+            let has_backlog = handle
+                .pending_queue_snapshot()
+                .await
+                .is_some_and(|s| s.pending_count > 0);
+            if has_backlog {
+                handle.close_queue_steer(turn.turn_id());
+            } else {
+                handle.reopen_queue_steer(turn.turn_id());
+            }
             handle
                 .begin_runtime_turn(turn.clone(), turn_config.clone())
                 .await;
@@ -466,6 +567,12 @@ impl ServerRuntime {
                 self.register_turn_spawn_snapshot(session_id, turn.turn_id(), Arc::new(snapshot))
                     .await;
             }
+            self.register_active_runtime_turn_execution(
+                session_id,
+                turn.clone(),
+                Some(connection_id),
+            )
+            .await;
         }
         let mut items = saved.execution.items.clone();
         items.extend(saved.execution.interrupted_outcomes());
@@ -473,23 +580,9 @@ impl ServerRuntime {
             .execution
             .has_checkpoint
             .then(|| devo_core::history::response_items_to_messages(&items));
-        let mut recovery_inputs = saved.execution.recovery_inputs;
-        recovery_inputs.extend(input);
         let runtime = Arc::clone(self);
         let running_turn = turn.clone();
-        let result = TurnResumeResult {
-            turn: turn.native.clone(),
-            attempt,
-        };
-        self.register_active_runtime_turn_execution(session_id, turn, Some(connection_id))
-            .await;
-        self.recovery_idempotency.lock().await.insert(
-            key,
-            RecoveryAdmission {
-                request_hash,
-                result: result.clone(),
-            },
-        );
+        let resumed_id = running_turn.turn_id();
         self.broadcast_recovery_notification(
             session_id,
             devo_protocol::native::event::ServerNotification::TurnResumed {
@@ -513,6 +606,13 @@ impl ServerRuntime {
                 {
                     tracing::error!(%resume_session_id, %error, "turn recovery failed");
                 }
+                if command.mode == session::RecoveryMode::BestEffort
+                    && let Err(error) = runtime
+                        .finish_recovery(resume_session_id, resumed_id, command.generation)
+                        .await
+                {
+                    tracing::warn!(%error, "could not advance inbox after recovery");
+                }
                 runtime
                     .clear_active_turn_runtime_handles(resume_session_id)
                     .await;
@@ -534,7 +634,7 @@ impl ServerRuntime {
         turn: crate::turn::RuntimeTurn,
         turn_config: devo_core::TurnConfig,
         restored: Option<Vec<devo_core::Message>>,
-        recovery_inputs: Vec<RecoveryInput>,
+        recovery_inputs: RecoveryInputs,
     ) -> anyhow::Result<()> {
         let handle = self
             .session(session_id)
@@ -544,12 +644,7 @@ impl ServerRuntime {
             .checkout_turn_working_set(turn.clone())
             .await
             .context("turn checkout failed")?;
-        let restored_checkpoint = restored.is_some();
-        if let Some(messages) = restored {
-            working.state.core.set_prompt_messages(messages);
-        }
         working.state.core.last_turn_interrupted = false;
-        let collaboration_mode = working.state.core.collaboration_mode;
         self.register_turn_spawn_snapshot(
             session_id,
             turn.turn_id(),
@@ -566,23 +661,21 @@ impl ServerRuntime {
             Arc::clone(&working.state.stream),
             session_id,
             turn.clone(),
-            collaboration_mode,
             registry,
             parent,
             None,
             event_rx,
         );
-        let input_start = working.state.core.prompt_source_messages().len();
         let query_outcome = match self
             .install_recovery_inputs(
                 &mut working.state,
                 turn.turn_id(),
-                restored_checkpoint,
+                restored,
                 recovery_inputs,
             )
             .await
         {
-            Ok(input_ids) => {
+            Ok(input_mode) => {
                 self.run_turn_model_query(super::TurnModelQueryParams {
                     state: &mut working.state,
                     turn_id: turn.turn_id(),
@@ -590,11 +683,8 @@ impl ServerRuntime {
                     input: "",
                     input_messages: &[],
                     input_images: &[],
-                    collaboration_mode,
-                    input_mode: TurnInputMode::Recovery {
-                        input_start,
-                        input_ids,
-                    },
+                    input_item_id: None,
+                    input_mode,
                     usage_parent_session_id: parent.as_ref().map(|id| *id),
                     event_tx,
                 })
@@ -623,5 +713,30 @@ impl ServerRuntime {
         }
         handle.merge_turn(working).await;
         Ok(())
+    }
+}
+
+impl SavedTurn {
+    fn resolve_config(
+        &self,
+        snapshot: &session_actor::snapshots::TurnReservationSnapshot,
+    ) -> anyhow::Result<devo_core::TurnConfig> {
+        let saved_model = self
+            .turn
+            .model_binding_id()
+            .unwrap_or(self.turn.logical_model());
+        let saved_selection = self
+            .turn
+            .native
+            .model
+            .variant
+            .as_ref()
+            .map(|variant| format!("{saved_model}/{variant}"))
+            .unwrap_or_else(|| saved_model.to_string());
+        snapshot.runtime_context.resolve_session_turn_config(
+            &snapshot.summary,
+            Some(&saved_selection),
+            self.turn.reasoning_effort_selection(),
+        )
     }
 }

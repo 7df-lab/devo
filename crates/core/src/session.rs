@@ -12,7 +12,6 @@ use devo_safety::PermissionMode;
 use devo_safety::PermissionPreset;
 use devo_safety::RuntimePermissionProfile;
 
-use devo_protocol::CollaborationMode;
 use devo_protocol::PendingInputItem;
 use devo_protocol::ThreadGoal;
 use devo_protocol::ThreadGoalStatus;
@@ -326,7 +325,6 @@ pub struct SessionState {
     pub latest_turn_context: Option<TurnContext>,
     pub(crate) prompt_extensions: Option<crate::context::extensions::ExtensionCatalog>,
     pub active_goal: Option<SessionGoalState>,
-    pub collaboration_mode: CollaborationMode,
     pub cwd: PathBuf,
     pub turn_count: usize,
     pub total_input_tokens: usize,
@@ -369,7 +367,6 @@ impl SessionState {
             latest_turn_context: None,
             prompt_extensions: None,
             active_goal: None,
-            collaboration_mode: CollaborationMode::Build,
             cwd,
             turn_count: 0,
             total_input_tokens: 0,
@@ -399,7 +396,6 @@ impl SessionState {
             latest_turn_context: self.latest_turn_context.clone(),
             prompt_extensions: self.prompt_extensions.clone(),
             active_goal: self.active_goal.clone(),
-            collaboration_mode: self.collaboration_mode,
             cwd: self.cwd.clone(),
             turn_count: self.turn_count,
             total_input_tokens: self.total_input_tokens,
@@ -496,9 +492,6 @@ impl SessionState {
     }
 
     pub fn goal_context_prompt(&self) -> Option<String> {
-        if self.collaboration_mode == CollaborationMode::Plan {
-            return None;
-        }
         self.active_goal
             .as_ref()
             .and_then(SessionGoalState::context_prompt)
@@ -537,27 +530,12 @@ impl SessionState {
         // the server-side drain (a transient item would surface as a blank
         // queue row and bypass the drain's persistence bookkeeping).
         self.turn_state = None;
-        // Steer inputs that arrived before the injection boundary but
-        // were not consumed before turn end degrade back into the session turn
-        // queue. This preserves the message; a later follow-up drain may start
-        // it as its own turn. The claimed prefix precedes all inputs still
-        // waiting in the inbox, so restore it at the head in arrival order.
-        let late_steer: Vec<PendingInputItem> = {
-            let mut steer = self
-                .steer_input_queue
-                .lock()
-                .expect("steer input queue mutex should not be poisoned");
-            steer.drain(..).collect()
-        };
-        if !late_steer.is_empty() {
-            let mut queue = self
-                .pending_turn_queue
-                .lock()
-                .expect("pending turn queue mutex should not be poisoned");
-            for item in late_steer.into_iter().rev() {
-                queue.push_front(item);
-            }
-        }
+        // Only committed inputs enter this staging buffer. Recovery reads the
+        // original journal fact if the last checkpoint did not incorporate one.
+        self.steer_input_queue
+            .lock()
+            .expect("steer queue poisoned")
+            .clear();
     }
 
     /// Merge turn-scoped pending input with the steer inbox.
@@ -621,15 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_session_suppresses_goal_context_prompt() {
-        let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
-        session.set_active_goal(active_thread_goal("plan should not pursue goal", None));
-        session.collaboration_mode = CollaborationMode::Plan;
-
-        assert_eq!(session.goal_context_prompt(), None);
-    }
-
-    #[test]
     fn turn_config_normalizes_default_reasoning_effort_selection() {
         let model = Model {
             slug: "deepseek-v4-flash".to_string(),
@@ -660,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn end_turn_degrades_unconsumed_steer_inputs_into_the_turn_queue() {
+    fn end_turn_drops_turn_owned_steers_without_requeue() {
         let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
         session.start_turn(TurnKind::Regular);
         let steer = PendingInputItem::new(
@@ -679,11 +648,7 @@ mod tests {
         session.end_turn();
 
         let queue = session.pending_turn_queue.lock().expect("queue lock");
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].id, steer.id);
-        assert!(
-            matches!(&queue[0].kind, PendingInputKind::UserText { text } if text == "late steer")
-        );
+        assert!(queue.is_empty());
         assert!(
             session
                 .steer_input_queue

@@ -94,6 +94,7 @@ impl RolloutWriteState {
                     }
                 };
             out.push(RolloutLine::Item {
+                delivery: None,
                 v: ROLLOUT_FORMAT_VERSION,
                 timestamp,
                 item: ItemEnvelope {

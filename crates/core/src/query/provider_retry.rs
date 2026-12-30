@@ -72,9 +72,7 @@ pub(crate) enum ProviderRetryDecision {
 pub(crate) fn classify_error(e: &anyhow::Error) -> ErrorClass {
     // This must precede remote-error and string heuristics. Local file paths,
     // identifiers, or I/O sources can contain status codes or timeout words.
-    if e.chain()
-        .any(|cause| cause.is::<crate::durable_execution::ModelCallPersistenceError>())
-    {
+    if crate::durable_execution::is_model_call_persistence_error(e) {
         return ErrorClass::Unretryable;
     }
 

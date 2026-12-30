@@ -274,7 +274,6 @@ mod tests {
                     },
                     cancel_token: CancellationToken::new(),
                     agent_scope: ToolAgentScope::Parent,
-                    collaboration_mode: devo_protocol::CollaborationMode::Build,
                     agent_coordinator: None,
                     client_filesystem: None,
                     file_read_ledger: None,

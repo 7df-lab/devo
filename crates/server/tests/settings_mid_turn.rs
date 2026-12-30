@@ -1,4 +1,4 @@
-//! Behavior test for L2-DES-CONV-002 Phase 3: tightening the permission
+//! Behavior test for  Phase 3: tightening the permission
 //! preset mid-turn takes effect at the next tool-call authorization. A
 //! provider-simulated `ipython` permission request auto-resolves under
 //! `fullAccess` but requires user approval under `default`; switching presets

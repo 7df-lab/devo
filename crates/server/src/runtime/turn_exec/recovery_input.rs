@@ -1,66 +1,152 @@
-use anyhow::{Context, bail};
+//! Reconstruct only inputs that committed before the next durable prompt boundary.
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, ensure};
 use devo_core::durable_execution::RecoveryInput;
-use devo_protocol::native::ids::{ItemId, SessionId, TurnId};
-use devo_protocol::native::item::{Item, UserInput, UserMessageEntry};
+use devo_core::{CanonicalHistory, CompactionSnapshotLine, Message, SessionState};
+use devo_protocol::native::ids::{ItemId, TurnId};
+use devo_protocol::native::item::{Item, UserMessageEntry};
 
-use crate::runtime::ServerRuntime;
-use crate::runtime::handlers::queue::normalize_user_inputs;
-use crate::runtime::session_actor::{SessionActorState, snapshots::TurnReservationSnapshot};
+use crate::persisted_native_item::PersistedTurnItem;
+use crate::runtime::session_actor::SessionActorState;
+use crate::runtime::{ServerRuntime, TurnInputMode};
 
-impl ServerRuntime {
-    pub(super) async fn prepare_recovery_input(
-        &self,
-        session_id: SessionId,
-        snapshot: &TurnReservationSnapshot,
-        input: &[UserInput],
-    ) -> anyhow::Result<RecoveryInput> {
-        let content = normalize_user_inputs(input).map_err(anyhow::Error::msg)?;
-        let resolved = snapshot
-            .runtime_context
-            .resolve_input_items(&content, Some(&snapshot.summary.cwd))?
-            .context("Recovery input is empty.")?;
-        let report = self
-            .run_session_hook(
-                session_id,
-                devo_core::HookEvent::UserPromptSubmit,
-                serde_json::Map::from_iter([(
-                    "prompt".into(),
-                    serde_json::Value::String(resolved.prompt_text.clone()),
-                )]),
-            )
-            .await;
-        if let Some(reason) = report.first_blocking_reason() {
-            bail!("Recovery input blocked by hook: {reason}");
+/// Only directives accepted by older clients could lack a history item.
+/// Ordinary Inbox deliveries already own exactly one committed history item.
+pub(super) struct RecoveryInputs {
+    pending: Vec<RecoveryInput>,
+    unprojected_legacy: HashSet<ItemId>,
+}
+
+impl RecoveryInputs {
+    pub(super) fn select(
+        turn_id: TurnId,
+        history: CanonicalHistory,
+        incorporated_ids: &[ItemId],
+        legacy: Vec<RecoveryInput>,
+    ) -> anyhow::Result<Self> {
+        let incorporated: HashSet<_> = incorporated_ids.iter().copied().collect();
+        let mut pending = Vec::new();
+        let mut unprojected_legacy = HashSet::new();
+        let mut seen = HashSet::new();
+        // These directives predate Inbox delivery evidence. Some versions
+        // committed directives to the execution journal before projecting them.
+        for input in legacy {
+            if incorporated.contains(&input.item_id) || !seen.insert(input.item_id) {
+                continue;
+            }
+            if !history.items.iter().any(|row| row.id == input.item_id) {
+                unprojected_legacy.insert(input.item_id);
+            }
+            pending.push(input);
         }
-        Ok(RecoveryInput {
-            item_id: ItemId::new(),
-            content,
-            prompt_text: resolved.prompt_text,
-            prompt_messages: resolved.prompt_messages,
-            prompt_images: resolved.images,
+        let mut missing_delivery = false;
+        for (owner, delivery) in history.inbox_deliveries {
+            if owner != turn_id {
+                continue;
+            }
+            let id = delivery.input.item_id;
+            ensure!(seen.insert(id), "duplicate committed delivery for {id}");
+            if incorporated.contains(&id) {
+                ensure!(
+                    !missing_delivery,
+                    "checkpoint skipped an earlier delivery before {id}"
+                );
+                continue;
+            }
+            missing_delivery = true;
+            pending.push(delivery.input);
+        }
+        Ok(Self {
+            pending,
+            unprojected_legacy,
         })
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn restore_prompt(
+        self,
+        core: &mut SessionState,
+        rows: &[PersistedTurnItem],
+        snapshot: Option<&CompactionSnapshotLine>,
+        checkpoint: Option<Vec<Message>>,
+    ) -> TurnInputMode {
+        let input_ids: Vec<_> = self.pending.iter().map(|input| input.item_id).collect();
+        let mut prompt = match checkpoint {
+            Some(messages) => messages,
+            None if input_ids.is_empty() => {
+                return TurnInputMode::Recovery {
+                    input_start: core.prompt_source_messages().len(),
+                    input_ids,
+                };
+            }
+            None => {
+                // On restart the display projection may already contain these
+                // items. Build the base by identity, then append the exact
+                // resolved payloads without reading media or running hooks again.
+                let missing: HashSet<_> = input_ids.iter().copied().collect();
+                let base: Vec<_> = rows
+                    .iter()
+                    .filter(|row| !missing.contains(&row.item_id))
+                    .cloned()
+                    .collect();
+                snapshot
+                    .and_then(|snapshot| {
+                        crate::persistence::build_prompt_messages_from_snapshot(&base, snapshot)
+                    })
+                    .unwrap_or_else(|| {
+                        let mut messages = Vec::new();
+                        let mut tools = HashMap::new();
+                        for row in base {
+                            if crate::persistence::prompt_visible_persisted_turn_item(&row) {
+                                crate::prompt_from_native_item::apply_prompt_native_item(
+                                    &mut messages,
+                                    &mut tools,
+                                    row.item,
+                                );
+                            }
+                        }
+                        messages
+                    })
+            }
+        };
+        let input_start = prompt.len();
+        for input in self.pending {
+            prompt.extend(devo_core::resolved_user_input(
+                &input.prompt_text,
+                &input.prompt_messages,
+                &input.prompt_images,
+            ));
+        }
+        // Updating only the model-facing prompt avoids duplicating transcript
+        // rows on repeated recovery attempts before the next checkpoint.
+        core.set_prompt_messages(prompt);
+        TurnInputMode::Recovery {
+            input_start,
+            input_ids,
+        }
+    }
+}
+
+impl ServerRuntime {
     pub(super) async fn install_recovery_inputs(
         &self,
         state: &mut SessionActorState,
         turn_id: TurnId,
-        restored_checkpoint: bool,
-        inputs: Vec<RecoveryInput>,
-    ) -> anyhow::Result<Vec<ItemId>> {
+        checkpoint: Option<Vec<Message>>,
+        inputs: RecoveryInputs,
+    ) -> anyhow::Result<TurnInputMode> {
         let session_id = state.session_id();
-        let mut appended = Vec::new();
-        for input in inputs {
-            let already_projected = state
-                .persisted_turn_items
-                .iter()
-                .any(|item| item.item_id == input.item_id);
-            if !already_projected {
+        for input in &inputs.pending {
+            if inputs.unprojected_legacy.contains(&input.item_id) {
                 let seq = self.allocate_item_sequence(&session_id).await;
                 let item = Item::UserMessage {
                     origin: None,
                     client_user_message_id: Some(input.item_id.to_string()),
-                    content: input.content,
+                    content: input.content.clone(),
                     entry: UserMessageEntry::Steer,
                 };
                 let before = {
@@ -115,19 +201,15 @@ impl ServerRuntime {
                 )
                 .await;
             }
-            // A restored checkpoint excludes journaled directives that have
-            // not reached a model boundary yet. With no checkpoint, replay
-            // already derives the prompt from any projected user item.
-            if restored_checkpoint || !already_projected {
-                appended.push(input.item_id);
-                super::query::push_resolved_user_input(
-                    &mut state.core,
-                    &input.prompt_text,
-                    &input.prompt_messages,
-                    &input.prompt_images,
-                );
-            }
         }
-        Ok(appended)
+        Ok(inputs.restore_prompt(
+            &mut state.core,
+            &state.persisted_turn_items,
+            state.latest_compaction_snapshot.as_ref(),
+            checkpoint,
+        ))
     }
 }
+
+#[cfg(test)]
+mod tests;

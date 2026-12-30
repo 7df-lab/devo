@@ -1,0 +1,38 @@
+---
+title: /plan
+description: Review an implementation approach before asking devo to make changes.
+---
+
+Use `/plan` followed by a task in the terminal or desktop composer.
+
+```text
+/plan Refactor provider configuration loading. Keep existing configuration files working.
+```
+
+The bundled `plan` skill asks devo to inspect the relevant code, clarify important
+choices, and propose an approach in chat. The proposal should cover the changes,
+assumptions, and how to verify the result. In the terminal, `/skill:plan <task>`
+invokes the same skill.
+
+## Revise or implement
+
+The skill applies to one request. You can ask for a revision in the same conversation.
+
+```text
+Revise the proposal to include Windows paths and a rollback test.
+```
+
+When you're ready, ask devo to implement it.
+
+```text
+Implement the revised plan and run the tests.
+```
+
+During implementation, `update_plan` tracks progress in a checklist. It is
+independent of the proposal.
+
+## Permissions and active goals
+
+The skill instructs devo to stop after planning. Your [permissions](./permissions)
+stay in effect, and the skill does not enforce read-only access. If you want
+to suspend work on an active [goal](./goal), use `/goal pause` before planning.

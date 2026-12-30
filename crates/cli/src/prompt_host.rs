@@ -480,14 +480,10 @@ mod tests {
     #[tokio::test]
     async fn prompt_kernel_interactive_bash_round_trip_and_reattach() {
         let cwd = std::env::current_dir().expect("cwd");
-        let kernel = devo_core::tools::handlers::ensure_kernel(
-            &None,
-            &cwd,
-            None,
-            devo_protocol::CollaborationMode::Build,
-        )
-        .await
-        .expect("kernel");
+        let kernel =
+            devo_core::tools::handlers::ensure_kernel(&None, &cwd, /*session_dir*/ None)
+                .await
+                .expect("kernel");
         let session = devo_protocol::SessionId::new();
         let registry = devo_core::tools::handlers::build_registry_from_plan(&Default::default());
         let runtime = Arc::new(ToolRuntime::new_with_context(
@@ -619,14 +615,10 @@ mod tests {
     #[tokio::test]
     async fn prompt_kernel_detached_bash_completes_while_idle() {
         let cwd = std::env::current_dir().expect("cwd");
-        let kernel = devo_core::tools::handlers::ensure_kernel(
-            &None,
-            &cwd,
-            None,
-            devo_protocol::CollaborationMode::Build,
-        )
-        .await
-        .expect("kernel");
+        let kernel =
+            devo_core::tools::handlers::ensure_kernel(&None, &cwd, /*session_dir*/ None)
+                .await
+                .expect("kernel");
         let registry = devo_core::tools::handlers::build_registry_from_plan(&Default::default());
         let runtime = Arc::new(ToolRuntime::new_with_context(
             Arc::new(registry),

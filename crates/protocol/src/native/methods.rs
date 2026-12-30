@@ -343,6 +343,14 @@ pub static NATIVE_METHODS: &[MethodSpec] = &[
     },
     // ── Turn & queue ──
     MethodSpec {
+        name: "session/recover",
+        params_schema: schema_of::<SessionRecoverParams>,
+        result_schema: schema_of::<SessionRecoverResult>,
+        error_codes: SESSION_ERRORS,
+        required_capability: None,
+        idempotency: Idempotency::Key,
+    },
+    MethodSpec {
         name: "turn/resume",
         params_schema: schema_of::<TurnResumeParams>,
         result_schema: schema_of::<TurnResumeResult>,

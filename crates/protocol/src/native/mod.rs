@@ -13,8 +13,8 @@ pub mod goal;
 pub mod id_bridge;
 pub mod ids;
 pub use ids::{
-    EventId, GoalId, ItemId, JobId, OpaqueId, QueueItemId, RestorePlanId, RunId, SessionId,
-    SubscriptionId, TurnId,
+    EventId, GoalId, ItemId, JobId, OpaqueId, RestorePlanId, RunId, SessionId, SubscriptionId,
+    TurnId,
 };
 pub mod host_message;
 pub mod item;

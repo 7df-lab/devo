@@ -1,7 +1,7 @@
 //! Params/result types for `session/schedule/*` and `session/export|import`.
 //!
 //! Schedule jobs are server-persisted (`~/.devo/schedules.json`) and wake
-//! outside the session actor mailbox (L2-DES-SERVER-002).
+//! outside the session actor mailbox.
 
 use std::path::PathBuf;
 

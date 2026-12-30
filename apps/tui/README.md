@@ -70,11 +70,29 @@ Press Enter to save a text edit without changing delivery, or clear the text
 and press Enter to remove an ordinary entry. Press Esc to return to your draft
 without interrupting the turn.
 
-After Stop, waiting messages stay in the queue. Send a new message to wake the
-queue: it goes behind the messages that were already waiting. When you reopen a
-session after a crash, Devo sends messages that were still waiting in order. It
-does not resend the interrupted turn's message. Use `/continue` to resume a
-paused turn, not to resend a queued message.
+In a persistent session, each ordinary message keeps the same ID through
+edits, delivery changes and restarts. Both delivery modes commit the user
+message to history before it leaves the queue for processing. At that point
+the turn owns it, even if the model has yet to see it. Recovering the turn
+uses the existing history entry.
+
+## Stop and recover
+
+Stop interrupts the active turn and pauses the queue. Persistent sessions keep
+the pause and the order of pending messages across restarts. Opening a session
+or reconnecting leaves that work alone.
+
+- Use `/recover` to try the unfinished turn first, then process eligible messages
+  in order. If recovery is unavailable or fails, safe queued work can proceed.
+  The command takes no arguments or attachments. Invalid submissions leave
+  recovery and the queue unchanged.
+- Send an ordinary message to skip the unfinished turn. Once accepted, it wakes
+  the queue and runs behind earlier messages. Failed or duplicate submissions,
+  edits and background notifications leave the pause in place.
+
+A live turn can keep waiting for your approval or answer across a reconnect.
+Stop and server restarts expire those requests. Recovery can ask again using a
+fresh request. Sending a message never approves a tool or answers a question.
 
 ## Tool output
 

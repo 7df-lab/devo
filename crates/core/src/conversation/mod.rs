@@ -36,7 +36,7 @@ pub use records::{
     TurnWorkspaceRestoreStartedLine, Worklog,
 };
 pub use rollout::{
-    InternalRecord, ROLLOUT_FORMAT_VERSION, RolloutLine, RolloutLineReadError,
+    InboxDelivery, InternalRecord, ROLLOUT_FORMAT_VERSION, RolloutLine, RolloutLineReadError,
     SessionPersistenceExtras, TurnPersistenceExtras, parse_rollout_line,
 };
 pub use rollout_write::{

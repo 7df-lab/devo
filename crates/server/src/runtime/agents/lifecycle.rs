@@ -631,7 +631,7 @@ mod tests {
         session_handle.update_rollout_path(bad_rollout_path).await;
 
         let receipt = runtime
-            .deliver_host_message(
+            .admit_host_message(
                 session_id,
                 crate::runtime::host_messages::HostMessage::agent(
                     session_id,
@@ -642,45 +642,29 @@ mod tests {
             )
             .await
             .expect("durable admission survives execution-start failure");
-        // Admission returns before the spawned scheduler attempts execution.
-        // Wait for its failed startup to restore the input as held before
-        // checking that it also released the active-turn reservation.
-        let reservation = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                // Restoration holds this gate until it clears the reservation.
-                let guard = session_handle.lock_state_change().await;
-                let reservation = session_handle
-                    .turn_reservation_snapshot()
-                    .await
-                    .expect("turn reservation snapshot");
-                let held = reservation
-                    .pending_turn_queue
-                    .lock()
-                    .expect("queue")
-                    .iter()
-                    .any(|item| {
-                        item.id == receipt.queue_item_id
-                            && crate::runtime::handlers::queue_steer::requires_queue_review(item)
-                    });
-                if held {
-                    break reservation;
-                }
-                drop(guard);
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("failed child startup did not restore the held inbox entry")?;
+        // Drive the failed startup to completion. The header has not committed,
+        // so the original input remains waiting and editable under its old ID.
+        assert!(!runtime.spawn_next_turn_from_queue(session_id).await);
+        let reservation = session_handle
+            .turn_reservation_snapshot()
+            .await
+            .expect("snapshot");
         let summary = session_handle.summary().await.expect("summary");
-
-        assert!(
-            reservation
-                .pending_turn_queue
-                .lock()
-                .expect("queue")
-                .iter()
-                .any(|item| item.id == receipt.queue_item_id
-                    && crate::runtime::handlers::queue_steer::requires_queue_review(item))
+        let id = receipt.queue_item_id.context("admitted host message")?;
+        {
+            let pending = reservation.pending_turn_queue.lock().expect("queue");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, id);
+            assert!(!crate::runtime::handlers::queue_steer::requires_queue_review(&pending[0]));
+        }
+        assert_eq!(runtime.deps.db.delivery_turn(&session_id, &id)?, None);
+        assert_eq!(
+            runtime
+                .deps
+                .db
+                .list_pending(&session_id, crate::db::QueueType::Turn)?[0]
+                .id,
+            id
         );
         assert_eq!(reservation.active_turn, None);
         assert_eq!(

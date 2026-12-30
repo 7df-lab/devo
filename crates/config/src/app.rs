@@ -5,7 +5,6 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-use devo_protocol::CollaborationMode;
 use devo_protocol::PermissionPreset;
 use serde::Deserialize;
 use serde::Serialize;
@@ -106,9 +105,6 @@ pub struct AppConfig {
     pub project_root_markers: Vec<String>,
     /// User-level settings remembered per project key.
     pub projects: BTreeMap<String, ProjectConfig>,
-    /// Default collaboration/input mode (Build or Plan) for new sessions.
-    #[serde(default)]
-    pub default_collaboration_mode: CollaborationMode,
 }
 
 /// Settings remembered for one project.
@@ -250,7 +246,6 @@ impl Default for AppConfig {
             },
             project_root_markers: vec![".git".into()],
             projects: BTreeMap::new(),
-            default_collaboration_mode: CollaborationMode::Build,
         }
     }
 }
@@ -451,35 +446,6 @@ impl AppConfigStore {
                 anyhow::bail!("unknown model config option `{config_id}`");
             }
         }
-
-        self.config = self
-            .loader
-            .load(self.workspace_root.as_deref())
-            .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(())
-    }
-
-    /// Persists the default collaboration mode and refreshes effective config.
-    pub fn set_default_collaboration_mode(
-        &mut self,
-        mode: CollaborationMode,
-    ) -> anyhow::Result<()> {
-        let target_config_file = self.user_config_file.as_path();
-        if let Some(parent) = target_config_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut document = read_provider_config_document(target_config_file)?;
-        let document = ensure_toml_table(&mut document);
-        document.insert(
-            "default_collaboration_mode".to_string(),
-            toml::Value::String(match mode {
-                CollaborationMode::Build => "build".to_string(),
-                CollaborationMode::Plan => "plan".to_string(),
-            }),
-        );
-
-        let data = toml::to_string_pretty(&document)?;
-        write_atomic(target_config_file, data.as_bytes())?;
 
         self.config = self
             .loader

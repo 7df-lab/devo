@@ -60,7 +60,7 @@ pub(crate) struct PendingRefine {
     /// Sanitized evidence frozen by the user-facing handler at admission.
     pub trajectory_evidence: Option<serde_json::Value>,
     pub requested_at: chrono::DateTime<Utc>,
-    /// True when scheduled by root auto-interval (Plan Mode skips apply).
+    /// True when scheduled by root auto-interval.
     pub autonomous: bool,
     /// A finished plan deferred by a newer turn; never rerun the model on resume.
     pub prepared: Option<Result<(PathBuf, RefineProposal), String>>,
@@ -427,28 +427,17 @@ pub(crate) fn pending_status_json(
 pub(crate) fn apply_pending_refine_at_boundary(
     session_id: &devo_protocol::native::ids::SessionId,
     session_dir: &Path,
-    plan_mode: bool,
 ) -> Option<AppliedRefine> {
-    apply_pending_refine_with_proposal(session_id, session_dir, plan_mode, plan_refine_proposal)
+    apply_pending_refine_with_proposal(session_id, session_dir, plan_refine_proposal)
 }
 
 #[cfg(test)]
 fn apply_pending_refine_with_proposal(
     session_id: &devo_protocol::native::ids::SessionId,
     session_dir: &Path,
-    plan_mode: bool,
     plan: impl FnOnce(&PendingRefine, &Path) -> RefineProposal,
 ) -> Option<AppliedRefine> {
     let pending = take_pending_refine(session_id)?;
-    if plan_mode {
-        // Re-queue refinement until Plan Mode ends.
-        PENDING_REFINES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.as_str().to_string(), pending);
-        return None;
-    }
-
     let harness_path = match refine_target_harness_path(session_dir, &pending) {
         Ok(path) => path,
         Err(error) => {
@@ -506,18 +495,9 @@ impl ServerRuntime {
         session_id: SessionId,
         native_session_id: &devo_protocol::native::ids::SessionId,
         session_dir: &Path,
-        plan_mode: bool,
     ) -> Option<AppliedRefine> {
         loop {
             let mut pending = take_pending_refine(native_session_id)?;
-            if plan_mode {
-                PENDING_REFINES
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(native_session_id.as_str().to_string())
-                    .or_insert(pending);
-                return None;
-            }
             let prepared = if let Some(prepared) = pending.prepared.take() {
                 prepared
             } else {
@@ -530,7 +510,6 @@ impl ServerRuntime {
             let _state_change_guard = handle.lock_state_change().await;
             if self.runtime_active_turn_id(session_id).await.is_some()
                 || self.active_stream_state(session_id).await.is_some()
-                || handle.collaboration_mode().await == Some(devo_protocol::CollaborationMode::Plan)
             {
                 #[cfg(test)]
                 {
@@ -554,8 +533,6 @@ impl ServerRuntime {
                 // either its boundary takes it, or we drain it here when idle.
                 if self.runtime_active_turn_id(session_id).await.is_none()
                     && self.active_stream_state(session_id).await.is_none()
-                    && handle.collaboration_mode().await
-                        != Some(devo_protocol::CollaborationMode::Plan)
                 {
                     continue;
                 }
@@ -694,8 +671,6 @@ impl ServerRuntime {
         let summary = handle.summary().await;
         let is_root = summary.as_ref().is_none_or(|s| s.agent_path.is_none());
         let session_dir = summary.as_ref().and_then(|s| s.session_dir.clone());
-        let plan_mode =
-            handle.collaboration_mode().await == Some(devo_protocol::CollaborationMode::Plan);
         let trajectory_evidence = if params.trajectory_item_ids.is_empty() {
             None
         } else {
@@ -745,9 +720,7 @@ impl ServerRuntime {
         let idle = self.runtime_active_turn_id(legacy_id).await.is_none();
         if result.scheduled {
             result.note = Some(
-                if plan_mode {
-                    "Refinement queued until Plan Mode ends."
-                } else if idle {
+                if idle {
                     "Refinement started; the result will appear when it finishes."
                 } else {
                     "Refinement queued until the current turn ends."
@@ -770,7 +743,6 @@ impl ServerRuntime {
                         legacy_session_id,
                         &native_session_id,
                         &session_dir,
-                        plan_mode,
                     )
                     .await;
             });

@@ -1,3 +1,4 @@
+import { promptInputs } from "@devo-ai/sdk/v2/skills"
 import { useAtomValue } from "jotai"
 import { useCallback } from "react"
 import { connectionAtom } from "../atoms/connection"
@@ -7,7 +8,6 @@ import { appStore } from "../atoms/store"
 import { createLogger } from "../lib/logger"
 import type {
 	FileAttachment,
-	FilePartInput,
 	QuestionAnswer,
 	PermissionResponse,
 	Session,
@@ -52,7 +52,7 @@ export function useAgentActions() {
 				model?: { providerID: string; modelID: string }
 				agent?: string
 				variant?: string
-				collaborationMode?: string
+				skill?: string
 				files?: FileAttachment[]
 			},
 		) => {
@@ -63,7 +63,7 @@ export function useAgentActions() {
 				agent: options?.agent,
 				model: options?.model,
 				variant: options?.variant,
-				collaborationMode: options?.collaborationMode,
+				skill: options?.skill,
 				hasFiles: !!(options?.files && options.files.length > 0),
 			})
 
@@ -74,23 +74,22 @@ export function useAgentActions() {
 			}
 			log.debug("sendPrompt: got client", { directory })
 
-			// Optimistic user message is added only when a turn starts immediately.
-			// Queued follow-ups stay in the composer queue strip, not the transcript.
-			const optimisticId = `optimistic-${Date.now()}`
-			const buildOptimistic = (turnId: string | undefined) => {
-				const content: Array<Record<string, unknown>> = [{ type: "text", text }]
-				for (const file of options?.files ?? []) {
-					content.push({
-						type: "file",
-						mime: file.mediaType ?? "application/octet-stream",
-						filename: file.filename,
-						url: file.url,
-					})
-				}
+			const parts = [
+				...promptInputs(text, options?.skill),
+				...(options?.files ?? []).map(file => ({
+					type: "file" as const,
+					mime: file.mediaType ?? "application/octet-stream",
+					filename: file.filename,
+					url: file.url,
+				})),
+			]
+
+			// Only started turns appear immediately in the transcript.
+			const buildOptimistic = (turnId: string) => {
 				appStore.set(upsertItemAtom, {
-					id: optimisticId,
+					id: `optimistic-${turnId}`,
 					sessionId,
-					turnId: turnId ?? "",
+					turnId,
 					seq: Number.MAX_SAFE_INTEGER,
 					revision: 0,
 					createdAt: new Date().toISOString(),
@@ -98,20 +97,9 @@ export function useAgentActions() {
 					state: "completed",
 					item: {
 						type: "userMessage",
-						content,
+						content: parts,
 						entry: "turnStart",
 					},
-				})
-			}
-
-			// Build parts array for the API call
-			const parts: Array<{ type: "text"; text: string } | FilePartInput> = [{ type: "text", text }]
-			for (const file of options?.files ?? []) {
-				parts.push({
-					type: "file",
-					mime: file.mediaType ?? "application/octet-stream",
-					filename: file.filename,
-					url: file.url,
 				})
 			}
 
@@ -130,9 +118,8 @@ export function useAgentActions() {
 						: undefined,
 					agent: options?.agent,
 					variant: options?.variant,
-					collaborationMode: options?.collaborationMode,
 				})
-				if (result.data?.outcome === "started") {
+				if (result.data?.outcome === "started" && result.data.turnId) {
 					buildOptimistic(result.data.turnId)
 				}
 				log.debug("sendPrompt: promptAsync returned", {

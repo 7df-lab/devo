@@ -50,6 +50,7 @@ pub(super) fn requested_output_tokens(request: &ModelRequest, wire: ProviderWire
 }
 
 pub(super) struct CompactionModelRequest<'a> {
+    pub(super) incorporated_input_ids: &'a [devo_protocol::native::ids::ItemId],
     pub(super) turn_user_inputs: &'a [crate::ResponseItem],
     pub(super) journal: Option<&'a dyn ToolIntentJournal>,
     pub(super) accepted_prefix: Option<&'a AcceptedPrefix>,
@@ -63,12 +64,14 @@ pub(super) fn prompt_checkpoint(
     session: &SessionState,
     items: Vec<crate::ResponseItem>,
     inputs: &[crate::ResponseItem],
+    incorporated_input_ids: &[devo_protocol::native::ids::ItemId],
 ) -> ExecutionRecord {
     let turn_input_indices = crate::history::compaction::turn_input_indices(&items, inputs)
         .into_iter()
         .collect();
     ExecutionRecord::PromptCheckpoint {
         items,
+        incorporated_input_ids: incorporated_input_ids.to_vec(),
         turn_input_indices,
         counters: Some(ExecutionCounters::capture(session)),
     }
@@ -144,6 +147,7 @@ pub(super) async fn summarize_and_compact(
                     session,
                     compacted_items.clone(),
                     model.turn_user_inputs,
+                    model.incorporated_input_ids,
                 ))
                 .await
         {

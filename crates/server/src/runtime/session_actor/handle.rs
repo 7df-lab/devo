@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use devo_protocol::ApprovalScopeValue;
-use devo_protocol::CollaborationMode;
 #[cfg(test)]
 use devo_protocol::PendingInputItem;
 use devo_protocol::ThreadGoal;
@@ -43,6 +42,13 @@ pub(crate) struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
     max_turns: Option<u32>,
     state_change_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Under the admission gate, a changed epoch prevents a failed header
+    /// from undoing an intervening Send, even after that waiter is removed.
+    pub(in crate::runtime) human_admissions: Arc<std::sync::atomic::AtomicU64>,
+    /// One transient FIFO owner. Admission and Stop never acquire this permit.
+    pub(in crate::runtime) inbox_delivery: Arc<tokio::sync::Semaphore>,
+    /// Orders tree parent selection and publication across concurrent item writers.
+    pub(in crate::runtime) transcript_writer: Arc<tokio::sync::Mutex<()>>,
     closed_queue_steer_turn: Arc<std::sync::Mutex<Option<TurnId>>>,
 }
 
@@ -90,20 +96,32 @@ impl SessionHandle {
             tx,
             max_turns,
             state_change_gate: Arc::new(tokio::sync::Mutex::new(())),
+            human_admissions: Arc::default(),
+            inbox_delivery: Arc::new(tokio::sync::Semaphore::new(/*permits*/ 1)),
+            transcript_writer: Arc::default(),
             closed_queue_steer_turn: Arc::default(),
         };
         tokio::spawn(super::actor_loop::run_session_actor(state, rx, runtime));
         handle
     }
 
-    async fn send(&self, command: SessionCommand) -> bool {
+    /// Load a deferred transcript before taking an admission gate when a
+    /// subsequent ownership check needs retained turns from that transcript.
+    pub(crate) async fn ensure_history(&self) -> anyhow::Result<()> {
         if let Some(history) = &self.history
             && history.installed.get().is_none()
-            && DeferredHistory::required_for(&command)
-            && let Err(error) = history
+        {
+            history
                 .installed
                 .get_or_try_init(|| futures::FutureExt::boxed(history.install(self)))
-                .await
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn send(&self, command: SessionCommand) -> bool {
+        if DeferredHistory::required_for(&command)
+            && let Err(error) = self.ensure_history().await
         {
             tracing::error!(session_id=%self.session_id,%error,"failed to restore deferred session history");
             return false;
@@ -268,17 +286,6 @@ impl SessionHandle {
         reply_rx.await.ok()
     }
 
-    pub(crate) async fn collaboration_mode(&self) -> Option<CollaborationMode> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if !self
-            .send(SessionCommand::GetCollaborationMode { reply: reply_tx })
-            .await
-        {
-            return None;
-        }
-        reply_rx.await.ok()
-    }
-
     pub(crate) async fn set_active_goal(&self, goal: Option<ThreadGoal>) {
         let _ = self.send(SessionCommand::SetActiveGoal { goal }).await;
     }
@@ -292,6 +299,21 @@ impl SessionHandle {
             return None;
         }
         reply_rx.await.ok()
+    }
+
+    /// Look up execution owned by this actor, excluding inherited fork history.
+    pub(crate) async fn local_turn_status(
+        &self,
+        turn_id: TurnId,
+    ) -> Option<devo_protocol::native::turn::TurnStatus> {
+        let (reply, result) = oneshot::channel();
+        if !self
+            .send(SessionCommand::GetLocalTurnStatus { turn_id, reply })
+            .await
+        {
+            return None;
+        }
+        result.await.ok().flatten()
     }
 
     pub(crate) async fn turn_reservation_snapshot(&self) -> Option<TurnReservationSnapshot> {
@@ -332,6 +354,7 @@ impl SessionHandle {
         runtime: Arc<crate::runtime::ServerRuntime>,
         turn: RuntimeTurn,
     ) -> anyhow::Result<()> {
+        let _writer = self.transcript_writer.lock().await;
         let (reply_tx, reply_rx) = oneshot::channel();
         if !self
             .send(SessionCommand::PersistTurnLine {
@@ -343,7 +366,10 @@ impl SessionHandle {
         {
             anyhow::bail!("session actor shut down");
         }
-        reply_rx.await.context("persist turn reply dropped")?
+        if reply_rx.await.context("persist turn reply dropped")?? {
+            self.send(SessionCommand::SessionContextRecorded).await;
+        }
+        Ok(())
     }
 
     pub(crate) async fn shell_exec_context(
@@ -475,6 +501,30 @@ impl SessionHandle {
             return None;
         }
         reply_rx.await.ok()
+    }
+
+    pub(crate) async fn prepare_inbox_delivery(
+        &self,
+        turn_id: TurnId,
+    ) -> Option<(u64, PersistItemPrep)> {
+        let (reply, result) = oneshot::channel();
+        self.send(SessionCommand::PrepareInboxDelivery { turn_id, reply })
+            .await;
+        result.await.ok().flatten()
+    }
+
+    pub(crate) async fn publish_inbox_delivery(
+        &self,
+        item: PersistedTurnItem,
+        history: Option<crate::session::SessionHistoryEntry>,
+        epoch: u64,
+    ) {
+        self.send(SessionCommand::PublishInboxDelivery {
+            item,
+            history,
+            epoch,
+        })
+        .await;
     }
 
     pub(crate) async fn allocate_item_seq(&self) -> Option<u64> {
@@ -713,7 +763,6 @@ impl SessionHandle {
         model: Option<String>,
         model_binding_id: Option<String>,
         reasoning_effort_selection: Option<String>,
-        collaboration_mode: Option<devo_protocol::CollaborationMode>,
     ) -> Option<RuntimeSessionSummary> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if !self
@@ -721,7 +770,6 @@ impl SessionHandle {
                 model,
                 model_binding_id,
                 reasoning_effort_selection,
-                collaboration_mode,
                 reply: reply_tx,
             })
             .await
@@ -749,7 +797,7 @@ impl SessionHandle {
     }
 
     /// Best-effort permission-profile notification for the persist-first
-    /// settings write path (L2-DES-CONV-002 Phase 2): the change is already
+    /// settings write path ( Phase 2): the change is already
     /// durable, so the actor must not be waited on. Mailbox FIFO still
     /// guarantees the actor applies it before the next turn checkout, so the
     /// next turn always sees the new profile.
@@ -781,21 +829,19 @@ impl SessionHandle {
         });
     }
 
-    /// Best-effort model/settings notification (model/effort/collaboration mode);
+    /// Best-effort model/settings notification (model and effort);
     /// same ordering argument as [`Self::notify_permission_profile`].
     pub(crate) fn notify_session_model_settings(
         &self,
         model: Option<String>,
         model_binding_id: Option<String>,
         reasoning_effort_selection: Option<String>,
-        collaboration_mode: Option<devo_protocol::CollaborationMode>,
     ) {
         let (reply_tx, _reply_rx) = oneshot::channel();
         let _ = self.try_send(SessionCommand::UpdateSessionModelSettings {
             model,
             model_binding_id,
             reasoning_effort_selection,
-            collaboration_mode,
             reply: reply_tx,
         });
     }
@@ -928,31 +974,9 @@ impl SessionHandle {
         turn: RuntimeTurn,
         turn_config: TurnConfig,
     ) -> Option<bool> {
-        self.try_activate_runtime_turn(turn, turn_config, false)
-            .await
-    }
-
-    /// Resume a persisted, unfinished turn through the approval control path.
-    /// This does not admit a new input or consume any held inbox item.
-    pub(crate) async fn try_resume_runtime_turn(
-        &self,
-        turn: RuntimeTurn,
-        turn_config: TurnConfig,
-    ) -> Option<bool> {
-        self.try_activate_runtime_turn(turn, turn_config, true)
-            .await
-    }
-
-    async fn try_activate_runtime_turn(
-        &self,
-        turn: RuntimeTurn,
-        turn_config: TurnConfig,
-        resume_existing: bool,
-    ) -> Option<bool> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if !self
             .send(SessionCommand::TryBeginActiveTurn {
-                resume_existing,
                 turn,
                 turn_config,
                 reply: reply_tx,

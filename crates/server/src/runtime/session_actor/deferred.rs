@@ -18,7 +18,6 @@ impl DeferredHistory {
             SessionCommand::GetSummary { .. }
                 | SessionCommand::GetNativeSession { .. }
                 | SessionCommand::GetApprovalCacheSnapshot { .. }
-                | SessionCommand::GetCollaborationMode { .. }
                 | SessionCommand::GetParentSessionId { .. }
                 | SessionCommand::GetTurnReservationSnapshot { .. }
                 | SessionCommand::GetHookContextSnapshot { .. }

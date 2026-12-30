@@ -33,7 +33,6 @@ use crate::tools::tool_spec::ToolOutputMode;
 use crate::tools::tool_spec::ToolSpec;
 use anyhow::Result;
 use async_trait::async_trait;
-use devo_protocol::CollaborationMode;
 use devo_protocol::ModelRequest;
 use devo_protocol::ModelResponse;
 use devo_protocol::RequestContent;
@@ -1131,6 +1130,7 @@ fn compaction_req<'a>(
 ) -> super::CompactionModelRequest<'a> {
     super::CompactionModelRequest {
         turn_user_inputs: &[],
+        incorporated_input_ids: &[],
         journal: None,
         provider,
         accepted_prefix: None,
@@ -1732,11 +1732,8 @@ async fn query_exposes_only_ipython_and_appends_subagent_warning() {
     assert_eq!(tool_names, vec!["ipython"]);
     assert!(request.hosted_tools.is_empty());
     let system = request.system.as_deref().expect("system prompt");
-    let mode_prompt =
-        crate::collaboration_mode_prompts::mode_introductions_prompt(CollaborationMode::Build);
     assert!(system.contains("base system"));
-    assert!(!system.contains("<collaboration_mode_plan>"));
-    assert!(system.contains(&mode_prompt));
+    assert!(system.contains("The user's request defines the authorized scope"));
     assert!(system.contains("await rlm.web_search(query)"));
     assert!(!system.contains("spawn_agent"));
     assert!(
@@ -1753,7 +1750,7 @@ async fn query_exposes_only_ipython_and_appends_subagent_warning() {
         request
             .messages
             .iter()
-            .any(|message| message_contains(message, "<context_changes>"))
+            .all(|message| !message_contains(message, "<context_changes>"))
     );
 }
 
@@ -2467,77 +2464,6 @@ async fn query_request_model_routing() {
 }
 
 #[tokio::test]
-async fn query_collaboration_mode_prompts_follow_plan_to_build_transition() {
-    let fixtures = CapturingFixtures::new("capturing-provider");
-    let model = Model {
-        slug: "model-a".into(),
-        base_instructions: "base instructions".into(),
-        ..Model::default()
-    };
-    let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
-    session.collaboration_mode = CollaborationMode::Plan;
-    session.push_message(Message::user("plan this"));
-
-    fixtures
-        .query(
-            &mut session,
-            &TurnConfig::new(model.clone(), None),
-            QueryOptions::default(),
-            None,
-        )
-        .await
-        .expect("plan query should succeed");
-
-    {
-        let captured = fixtures.requests.lock().expect("lock requests");
-        let system = captured[0].system.as_deref().expect("system prompt");
-        let mode_prompt =
-            crate::collaboration_mode_prompts::mode_introductions_prompt(CollaborationMode::Plan);
-        assert!(system.contains("base instructions"));
-        assert!(!system.contains("<collaboration_mode_build>"));
-        assert!(system.contains(&mode_prompt));
-        let mode_index = request_message_index_containing(&captured[0], "<collaboration_mode>");
-        assert!(message_contains(
-            &captured[0].messages[mode_index],
-            "<current>plan</current>"
-        ));
-    }
-
-    session.collaboration_mode = CollaborationMode::Build;
-    session.push_message(Message::user("implement this"));
-    fixtures
-        .query(
-            &mut session,
-            &TurnConfig::new(model, None),
-            QueryOptions::default(),
-            None,
-        )
-        .await
-        .expect("build query should succeed");
-
-    let captured = fixtures.requests.lock().expect("lock requests");
-    assert_eq!(captured.len(), 2);
-    assert_ne!(captured[0].system, captured[1].system);
-    let build_system = captured[1].system.as_deref().expect("build system prompt");
-    let build_mode_prompt =
-        crate::collaboration_mode_prompts::mode_introductions_prompt(CollaborationMode::Build);
-    assert!(build_system.contains(&build_mode_prompt));
-    assert!(!build_system.contains("<collaboration_mode_plan>"));
-    let mode_change_index =
-        request_message_index_containing(&captured[1], "<transition>plan -> build</transition>");
-    let request_index = request_message_index_containing(&captured[1], "implement this");
-    assert!(mode_change_index < request_index);
-    assert!(message_contains(
-        &captured[1].messages[mode_change_index],
-        "<previous>plan</previous>"
-    ));
-    assert!(message_contains(
-        &captured[1].messages[mode_change_index],
-        "<current>build</current>"
-    ));
-}
-
-#[tokio::test]
 async fn query_inserts_goal_context_relative_to_latest_request() {
     for (objective, user_messages, goal_after_assistant) in [
         ("ship /goal", vec!["finish implementation"], false),
@@ -2648,19 +2574,13 @@ async fn query_locks_system_prompt_and_environment_prefix_per_session() {
 
     let captured = fixtures.requests.lock().expect("lock requests");
     assert_eq!(captured.len(), 2);
-    // The system prompt uses the session-locked RLM doctrine and catalog
-    // instructions. Both turns stay in Build mode; the second changes model and
-    // cwd, so equality proves those changes do not leak into the locked prompt.
+    // The second turn changes the model and cwd. The system prompt and
+    // environment prefix should retain the initial values.
     let system = captured[0].system.as_deref().unwrap_or_default();
     assert!(system.starts_with("You are Devo, a coding agent"));
     assert!(system.contains("\n# Additional Guidance\n\nbase-a"));
     assert!(!system.contains("base-b"));
-    assert!(
-        system.contains(
-            crate::collaboration_mode_prompts::mode_introductions_prompt(CollaborationMode::Build)
-                .trim()
-        )
-    );
+    assert!(system.contains("The user's request defines the authorized scope"));
     assert_eq!(captured[0].system, captured[1].system);
     assert_eq!(captured[0].messages[0].role, captured[1].messages[0].role);
     assert_eq!(

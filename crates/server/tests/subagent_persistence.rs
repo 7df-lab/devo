@@ -708,7 +708,6 @@ async fn legacy_child_journal_remains_readable_and_unmodified() -> Result<()> {
         session_context: None,
         cli_version: "test".to_string(),
         source: "cli".to_string(),
-        collaboration_mode: None,
         permission_preset: None,
         agent_path: Some("root/legacy".to_string()),
         agent_nickname: Some("legacy".to_string()),

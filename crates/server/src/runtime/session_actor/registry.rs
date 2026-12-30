@@ -48,12 +48,7 @@ impl ServerRuntime {
         session_id: SessionId,
     ) -> Option<super::SessionHandle> {
         let handle = self.sessions.lock().await.remove(&session_id)?;
-        // Drop in-memory waiters without rewriting Waiting items to Interrupted.
-        // App restart must still be able to restore unanswered questions.
-        self.session_interactive
-            .drain_pending_user_inputs_for_session(session_id)
-            .await;
-        self.session_interactive.clear_session(session_id).await;
+        self.interrupt_session_controls(session_id).await;
         self.active_turns.remove_session(session_id).await;
         Some(handle)
     }
@@ -229,26 +224,5 @@ impl ServerRuntime {
             summary.usage = usage;
         }
         Some(summary)
-    }
-
-    /// Reads the session's collaboration mode, preferring the in-flight turn's
-    /// inline snapshot over a mailbox round-trip.
-    ///
-    /// Callers invoked from within `session_id`'s own actor turn (e.g. while
-    /// finalizing that turn) must go through this path: the actor's mailbox
-    /// is not polled again until the turn finishes, so asking its own
-    /// `SessionHandle` for a reply here would deadlock.
-    pub(crate) async fn session_collaboration_mode(
-        &self,
-        session_id: SessionId,
-    ) -> Option<devo_protocol::CollaborationMode> {
-        if let Some(stream) = self.active_stream_state(session_id).await {
-            let stream = stream.lock().await;
-            if let Some(inline) = stream.turn_inline.as_ref() {
-                return Some(inline.collaboration_mode);
-            }
-        }
-        let handle = self.session(session_id).await?;
-        handle.collaboration_mode().await
     }
 }

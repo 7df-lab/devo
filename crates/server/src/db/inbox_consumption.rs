@@ -1,4 +1,4 @@
-//! Atomic withdrawal of an unclaimed host completion. Receipts remain tombstones.
+//! Atomic withdrawal of a background completion by its admission key.
 use super::*;
 use rusqlite::OptionalExtension;
 
@@ -10,24 +10,18 @@ pub(crate) enum InboxConsumption {
 }
 
 impl Database {
-    /// Caller serializes this transaction with inbox admission and claim under
-    /// the owning session's state-change gate. A claim is never withdrawn.
+    /// The caller supplies the live FIFO identity under the session gate.
+    /// A hidden waiter can be in transit or already committed to history
+    /// when SQLite cleanup failed. Neither case permits withdrawal.
+    /// A result consumed before admission needs only an event tombstone.
     pub(crate) fn consume_inbox_completion(
         &self,
         session: &SessionId,
         key: &str,
-        id: &QueueItemId,
+        live_waiter: Option<ItemId>,
     ) -> Result<InboxConsumption> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS inbox_receipts (
-                session_id TEXT NOT NULL, event_key TEXT NOT NULL,
-                pending_input_id TEXT NOT NULL, PRIMARY KEY(session_id, event_key));
-             CREATE TABLE IF NOT EXISTS inbox_consumptions (
-                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                event_key TEXT NOT NULL, PRIMARY KEY(session_id, event_key));",
-        )?;
         let consumed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM inbox_consumptions WHERE session_id=?1 AND event_key=?2)",
             params![session.as_str(), key],
@@ -36,38 +30,36 @@ impl Database {
         if consumed {
             return Ok(InboxConsumption::AlreadyConsumed);
         }
-        let receipt: Option<String> = tx
+        let receipt = tx
             .query_row(
-                "SELECT pending_input_id FROM inbox_receipts WHERE session_id=?1 AND event_key=?2",
+                "SELECT pending_input_id, delivered_turn_id FROM inbox_receipts
+                 WHERE session_id=?1 AND event_key=?2",
                 params![session.as_str(), key],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()?;
-        if let Some(receipt) = receipt {
-            anyhow::ensure!(receipt == id.to_string(), "completion identity mismatch");
-            let claimed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM queue_steer_receipts WHERE session_id=?1 AND pending_input_id=?2)",
-                params![session.as_str(), receipt], |row| row.get(0),
-            )?;
-            let pending: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending_messages WHERE session_id=?1 AND pending_input_id=?2 AND queue_type='turn')",
-                params![session.as_str(), receipt], |row| row.get(0),
-            )?;
-            if claimed || !pending {
+        if let Some((id, delivered)) = receipt {
+            if delivered.is_some() || live_waiter.is_none_or(|item| item.as_str() != id) {
                 return Ok(InboxConsumption::AlreadyDelivered);
             }
+            let removed = tx.execute(
+                "DELETE FROM pending_messages
+                 WHERE session_id=?1 AND pending_input_id=?2 AND queue_type='turn'",
+                params![session.as_str(), id],
+            )?;
+            if removed == 0 {
+                return Ok(InboxConsumption::AlreadyDelivered);
+            }
+            anyhow::ensure!(removed == 1, "duplicate completion identity");
+        } else {
+            anyhow::ensure!(
+                live_waiter.is_none(),
+                "missing admission receipt for live completion"
+            );
         }
         tx.execute(
-            "INSERT OR IGNORE INTO inbox_receipts VALUES (?1,?2,?3)",
-            params![session.as_str(), key, id.to_string()],
-        )?;
-        tx.execute(
-            "INSERT INTO inbox_consumptions VALUES (?1,?2)",
+            "INSERT INTO inbox_consumptions(session_id,event_key) VALUES (?1,?2)",
             params![session.as_str(), key],
-        )?;
-        tx.execute(
-            "DELETE FROM pending_messages WHERE session_id=?1 AND pending_input_id=?2 AND queue_type='turn'",
-            params![session.as_str(), id.to_string()],
         )?;
         tx.commit()?;
         Ok(InboxConsumption::Consumed)

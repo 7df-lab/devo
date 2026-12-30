@@ -19,12 +19,13 @@ describe("composer slash parsing", () => {
 	})
 
 	for (const session of ["new", "existing"] as const) {
-		test(`preserves inline text and mode in a ${session} session`, () => {
-			expect(resolveComposerSubmission("/plan write tests", { session })).toEqual({ kind: "plan", text: "write tests" })
-			expect(resolveComposerSubmission("/plan\nbuild\nverify", { session })).toEqual({ kind: "plan", text: "build\nverify" })
+		test(`preserves inline text and skill selection in a ${session} session`, () => {
+			expect(resolveComposerSubmission("/plan write tests", { session })).toEqual({ kind: "skill", name: "plan", text: "write tests" })
+			expect(resolveComposerSubmission("/plan\nbuild\nverify", { session })).toEqual({ kind: "skill", name: "plan", text: "build\nverify" })
 			expect(resolveComposerSubmission("/goal ship the api", { session })).toEqual({ kind: "goal", text: "ship the api" })
 			expect(resolveComposerSubmission("ship the api", { session, goal: true })).toEqual({ kind: "goal", text: "ship the api" })
-			expect(resolveComposerSubmission("/plan", { session })).toEqual({ kind: "command", text: "/plan" })
+			expect(() => resolveComposerSubmission("/plan", { session })).toThrow("Usage: /plan <task>")
+			expect(resolveComposerSubmission("Implement it", { session })).toEqual({ kind: "prompt", text: "Implement it" })
 			expect(resolveComposerSubmission("/goal", { session })).toEqual({ kind: "command", text: "/goal" })
 			expect(resolveComposerSubmission("/research Topic", { session })).toEqual({ kind: "prompt", text: "/research Topic" })
 			expect(resolveComposerSubmission("ordinary prompt", { session })).toEqual({ kind: "prompt", text: "ordinary prompt" })
@@ -33,7 +34,18 @@ describe("composer slash parsing", () => {
 		test(`rejects unsupported attachments before clearing a ${session} draft`, () => {
 			expect(() => resolveComposerSubmission("/goal ship", { session, hasAttachments: true })).toThrow("attachments")
 			expect(() => resolveComposerSubmission("ship", { session, goal: true, hasAttachments: true })).toThrow("attachments")
-			expect(resolveComposerSubmission("/plan ship", { session, hasAttachments: true })).toEqual({ kind: "plan", text: "ship" })
+			expect(resolveComposerSubmission("/plan ship", { session, hasAttachments: true })).toEqual({ kind: "skill", name: "plan", text: "ship" })
+		})
+	}
+
+	for (const session of ["new", "existing"] as const) {
+		test(`/recover takes no arguments or attachments in a ${session} session`, () => {
+			expect(resolveComposerSubmission("/recover", { session })).toEqual({ kind: "command", text: "/recover" })
+			for (const text of ["/recover verify", "/recover /plan verify", "/RECOVER\ncheck"]) {
+				expect(() => resolveComposerSubmission(text, { session })).toThrow("does not accept arguments")
+			}
+			expect(() => resolveComposerSubmission("/recover", { session, hasAttachments: true })).toThrow("attachments")
+			expect(resolveComposerSubmission("Fresh task", { session })).toEqual({ kind: "prompt", text: "Fresh task" })
 		})
 	}
 

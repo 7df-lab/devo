@@ -1,4 +1,4 @@
-//! Real Native RPC → core/provider stream → server lifecycle coverage for Plan.
+//! Real Native RPC → core/provider stream → server lifecycle coverage for the bundled plan skill.
 use super::*;
 use async_trait::async_trait;
 use devo_protocol::{
@@ -27,11 +27,32 @@ impl devo_provider::ModelProviderSDK for PlanProvider {
     }
     async fn completion_stream(
         &self,
-        _: ModelRequest,
+        request: ModelRequest,
     ) -> Result<Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
         let initial = self.requests.fetch_add(1, Ordering::SeqCst) == 0;
+        if initial {
+            let messages: Vec<_> = request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|part| match part {
+                    devo_protocol::RequestContent::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                messages
+                    .iter()
+                    .any(|text| text.contains("name=\"plan\"") && text.contains("</skill>"))
+            );
+            assert!(
+                messages
+                    .iter()
+                    .any(|text| text.contains("Initial plan request"))
+            );
+        }
         let text = if initial {
-            "Before plan\n<proposed_plan>\nPlan body\n</proposed_plan>\nAfter plan"
+            "# Proposal\n- Step one"
         } else {
             "Queued plan reply"
         };
@@ -52,11 +73,11 @@ impl devo_provider::ModelProviderSDK for PlanProvider {
                 StreamEvent::ReasoningDone { index: 0 },
                 StreamEvent::TextDelta {
                     index: 1,
-                    text: "Before plan\n".into(),
+                    text: "# Proposal\n".into(),
                 },
                 StreamEvent::TextDelta {
                     index: 1,
-                    text: "<proposed_plan>\nPlan body\n</proposed_plan>\nAfter plan".into(),
+                    text: "- Step one".into(),
                 },
                 StreamEvent::MessageDone { response },
             ]
@@ -73,7 +94,7 @@ impl devo_provider::ModelProviderSDK for PlanProvider {
         Ok(Box::pin(futures::stream::iter(events).then(move |event| {
             let release = release.clone();
             async move {
-                if matches!(&event, StreamEvent::TextDelta { text, .. } if text.starts_with("<proposed_plan>")) {
+                if matches!(&event, StreamEvent::TextDelta { text, .. } if text == "- Step one") {
                     release.acquire().await.context("release gate")?.forget();
                 }
                 Ok(event)
@@ -99,29 +120,9 @@ async fn plan_stream_queue_admission_keeps_prose_items_unique_and_complete() -> 
         });
         let (runtime, session, connection, mut receiver) =
             fixture_with_provider(home.path(), provider.clone()).await?;
-        let snapshot = runtime
-            .handle_incoming(
-                connection,
-                json!({"id": 30, "method": "session/read", "params": {"sessionId": session}}),
-            )
-            .await
-            .context("read session version")?;
-        let version = snapshot["result"]["session"]["version"]
-            .as_u64()
-            .context("session version")?;
-        let configured = runtime
-            .handle_incoming(
-                connection,
-                json!({"id": 3, "method": "session/metadata/update", "params": {
-                    "sessionId": session, "expectedVersion": version, "settings": {"mode": "plan"}
-                }}),
-            )
-            .await
-            .context("configure Plan mode")?;
-        assert!(configured.get("error").is_none(), "{configured}");
         let started = runtime.handle_incoming(connection, json!({"id": 4, "method": "turn/start", "params": {
-            "sessionId": session, "input": [{"type":"text","text":"Initial plan request"}], "idempotencyKey":"initial-plan"
-        }})).await.context("start Plan turn")?;
+            "sessionId": session, "input": [{"type":"skill","name":"plan"},{"type":"text","text":"Initial plan request"}], "idempotencyKey":"initial-plan"
+        }})).await.context("start skill turn")?;
         let initial_turn = started["result"]["turn"]["id"]
             .as_str()
             .context("initial turn")?
@@ -129,13 +130,13 @@ async fn plan_stream_queue_admission_keeps_prose_items_unique_and_complete() -> 
         let mut events = Vec::new();
         loop {
             let event = next_event(&mut receiver).await?;
-            let reached = event["params"]["delta"] == "Before plan\n";
+            let reached = event["params"]["delta"] == "# Proposal\n";
             events.push(event);
             if reached {
                 break;
             }
         }
-        let mut params = json!({"sessionId":session,"input":[{"type":"text","text":"Queued plan request"}],"idempotencyKey":"queued-plan"});
+        let mut params = json!({"sessionId":session,"input":[{"type":"skill","name":"plan"},{"type":"text","text":"Queued plan request"}],"idempotencyKey":"queued-plan"});
         if mode == "steer" {
             params["expectedTurnId"] = json!(initial_turn);
         }
@@ -176,8 +177,22 @@ async fn plan_stream_queue_admission_keeps_prose_items_unique_and_complete() -> 
                 )
             })
             .collect();
+        let user_messages: Vec<_> = lifecycle
+            .iter()
+            .filter(|event| {
+                event["method"] == "item/completed"
+                    && event["params"]["item"]["item"]["type"] == "userMessage"
+            })
+            .map(|event| event["params"]["item"]["item"]["content"].clone())
+            .collect();
+        assert_eq!(
+            user_messages,
+            ["Initial plan request", "Queued plan request"].map(
+                |text| json!([{"type": "skill", "name": "plan"}, {"type": "text", "text": text}])
+            )
+        );
         let mut prose_ids = Vec::new();
-        for text in ["Before plan\n", "After plan", "Queued plan reply"] {
+        for text in ["# Proposal\n- Step one", "Queued plan reply"] {
             let completed: Vec<_> = lifecycle
                 .iter()
                 .filter(|event| {
@@ -206,41 +221,19 @@ async fn plan_stream_queue_admission_keeps_prose_items_unique_and_complete() -> 
             assert_eq!(starts[0]["params"]["item"]["seq"], envelope["seq"]);
             prose_ids.push(envelope["id"].clone());
         }
+        assert_ne!(prose_ids[0], prose_ids[1]);
         assert!(
-            prose_ids[0] != prose_ids[1]
-                && prose_ids[1] != prose_ids[2]
-                && prose_ids[0] != prose_ids[2]
+            lifecycle
+                .iter()
+                .all(|event| event["params"]["item"]["item"]["type"] != "plan")
         );
         let before_end = events
             .iter()
             .position(|event| {
                 event["method"] == "item/completed"
-                    && event["params"]["item"]["item"]["text"] == "Before plan\n"
+                    && event["params"]["item"]["item"]["text"] == "# Proposal\n- Step one"
             })
             .context("before completion")?;
-        let plan_start = events
-            .iter()
-            .position(|event| {
-                event["method"] == "item/started"
-                    && event["params"]["item"]["item"]["type"] == "plan"
-            })
-            .context("plan start")?;
-        assert!(
-            before_end < plan_start,
-            "authoritative prose completion must precede plan boundary"
-        );
-        let plan_completed: Vec<_> = lifecycle
-            .iter()
-            .filter(|event| {
-                event["method"] == "item/completed"
-                    && event["params"]["item"]["item"]["type"] == "plan"
-            })
-            .collect();
-        assert_eq!(plan_completed.len(), 1);
-        assert_eq!(
-            plan_completed[0]["params"]["item"]["item"]["entries"][0]["step"],
-            "Plan body\n"
-        );
         let reasoning: Vec<_> = lifecycle
             .iter()
             .filter(|event| {

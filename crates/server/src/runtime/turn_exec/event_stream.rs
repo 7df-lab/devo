@@ -6,11 +6,9 @@ use devo_protocol::native::ids::{
 };
 
 use super::super::ServerRuntime;
-use super::super::proposed_plan::ProposedPlanParser;
 use super::context_compaction::ContextCompactionLifecycle;
 use super::item_stream::{
-    ProposedPlanStreamItem, complete_assistant_item, complete_reasoning_item,
-    handle_proposed_plan_segments, push_assistant_text_delta,
+    complete_assistant_item, complete_reasoning_item, push_assistant_text_delta,
 };
 use super::tool_display::{
     command_display_from_input, tool_start_item_from_input, tool_start_item_from_result,
@@ -76,7 +74,6 @@ pub(crate) fn spawn_turn_event_stream(
     event_stream: Arc<tokio::sync::Mutex<SessionStreamState>>,
     session_id: SessionId,
     turn: crate::turn::RuntimeTurn,
-    collaboration_mode: devo_protocol::CollaborationMode,
     event_tool_registry: Arc<devo_core::tools::ToolRegistry>,
     _usage_parent_session_id: Option<SessionId>,
     usage_context_window: Option<u64>,
@@ -104,11 +101,6 @@ pub(crate) fn spawn_turn_event_stream(
         let mut tool_names_by_id = std::collections::HashMap::new();
         let mut pending_tool_calls: std::collections::HashMap<String, PendingToolCall> =
             std::collections::HashMap::new();
-        let mut proposed_plan_parser = (collaboration_mode
-            == devo_protocol::CollaborationMode::Plan)
-            .then(ProposedPlanParser::default);
-        let mut proposed_plan_item = ProposedPlanStreamItem::default();
-        let mut proposed_plan_leading_normal = String::new();
         let mut latest_query_usage = None;
         let mut stop_reason = None;
         let mut context_compaction = ContextCompactionLifecycle::default();
@@ -199,57 +191,22 @@ pub(crate) fn spawn_turn_event_stream(
                     last_context_breakdown = Some(breakdown);
                 }
                 devo_core::QueryEvent::TextDelta(text) => {
-                    if let Some(parser) = proposed_plan_parser.as_mut() {
-                        let segments = parser.push_str(&text);
-                        handle_proposed_plan_segments(
-                            &runtime,
-                            &event_stream,
-                            native_session_id,
-                            native_turn_id,
-                            segments,
-                            &mut assistant_item_id,
-                            &mut assistant_item_seq,
-                            &mut assistant_text,
-                            &mut assistant_delta_seq,
-                            &mut proposed_plan_item,
-                            &mut proposed_plan_leading_normal,
-                        )
-                        .await;
-                    } else {
-                        push_assistant_text_delta(
-                            &runtime,
-                            &event_stream,
-                            native_session_id,
-                            native_turn_id,
-                            &mut assistant_item_id,
-                            &mut assistant_item_seq,
-                            &mut assistant_text,
-                            &mut assistant_delta_seq,
-                            text,
-                        )
-                        .await;
-                    }
-                }
-                devo_core::QueryEvent::ModelResponseCompleted => {
-                    // This boundary owns the same local stream state as tool
-                    // transitions; close it before the steered response starts.
-                    finish_proposed_plan_stream(
+                    push_assistant_text_delta(
                         &runtime,
                         &event_stream,
                         native_session_id,
                         native_turn_id,
-                        &mut proposed_plan_parser,
                         &mut assistant_item_id,
                         &mut assistant_item_seq,
                         &mut assistant_text,
                         &mut assistant_delta_seq,
-                        &mut proposed_plan_item,
-                        &mut proposed_plan_leading_normal,
+                        text,
                     )
                     .await;
-                    if let Some(parser) = proposed_plan_parser.as_mut() {
-                        *parser = ProposedPlanParser::default();
-                    }
+                }
+                devo_core::QueryEvent::ModelResponseCompleted => {
+                    // This boundary owns the same local stream state as tool
+                    // transitions; close it before the steered response starts.
                     complete_open_reasoning_item(
                         &runtime,
                         native_session_id,
@@ -439,20 +396,6 @@ pub(crate) fn spawn_turn_event_stream(
         context_compaction
             .close_if_open(&runtime, native_session_id, native_turn_id)
             .await;
-        finish_proposed_plan_stream(
-            &runtime,
-            &event_stream,
-            native_session_id,
-            native_turn_id,
-            &mut proposed_plan_parser,
-            &mut assistant_item_id,
-            &mut assistant_item_seq,
-            &mut assistant_text,
-            &mut assistant_delta_seq,
-            &mut proposed_plan_item,
-            &mut proposed_plan_leading_normal,
-        )
-        .await;
         {
             let mut stream = event_stream.lock().await;
             if let (Some(item_id), Some(item_seq)) = (assistant_item_id, assistant_item_seq) {
@@ -918,42 +861,6 @@ async fn handle_tool_progress(
             .to_string(),
         ))
         .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finish_proposed_plan_stream(
-    runtime: &Arc<ServerRuntime>,
-    event_stream: &Arc<tokio::sync::Mutex<SessionStreamState>>,
-    session_id: NativeSessionId,
-    turn_id: NativeTurnId,
-    proposed_plan_parser: &mut Option<ProposedPlanParser>,
-    assistant_item_id: &mut Option<NativeItemId>,
-    assistant_item_seq: &mut Option<u64>,
-    assistant_text: &mut String,
-    assistant_delta_seq: &mut u64,
-    proposed_plan_item: &mut ProposedPlanStreamItem,
-    proposed_plan_leading_normal: &mut String,
-) {
-    if let Some(parser) = proposed_plan_parser.as_mut() {
-        let segments = parser.finish();
-        handle_proposed_plan_segments(
-            runtime,
-            event_stream,
-            session_id,
-            turn_id,
-            segments,
-            assistant_item_id,
-            assistant_item_seq,
-            assistant_text,
-            assistant_delta_seq,
-            proposed_plan_item,
-            proposed_plan_leading_normal,
-        )
-        .await;
-        proposed_plan_item
-            .complete(runtime, session_id, turn_id)
-            .await;
-    }
 }
 
 async fn complete_deferred_stream_items(

@@ -76,7 +76,7 @@ class McpHostTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_host_rejections_remain_visible_without_retry(self):
         for message in ("mcp server unavailable: docs", "Permission denied for docs",
-                        "MCP server 'docs' is disabled", "plan mode denies mcp.call"):
+                        "MCP server 'docs' is disabled", "permission denied for mcp.call"):
             for call, error_type in ((lambda: mcp.list_tools("docs"), RuntimeError),
                                      (lambda: mcp.call_tool("docs", "search"), PermissionError)):
                 with self.subTest(message=message, error_type=error_type):

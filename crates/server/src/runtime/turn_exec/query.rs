@@ -5,7 +5,7 @@ use devo_core::tools::{
     AgentToolCoordinator, ClientFilesystem, ToolAgentScope, ToolCall, ToolExecutionOptions,
     ToolPlanConfig, ToolRuntime, ToolRuntimeContext,
 };
-use devo_core::{ContentBlock, Message, QueryEvent, QueryOptions, Role, TurnConfig, query};
+use devo_core::{Message, QueryEvent, QueryOptions, TurnConfig, query, resolved_user_input};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -13,6 +13,7 @@ use super::super::*;
 use super::event_stream::enqueue_query_event;
 use super::tool_display::without_agent_coordination_tools;
 use super::types::TurnQueryOutcome;
+use crate::usage_ledger::MeteredCall;
 
 pub(crate) struct TurnModelQueryParams<'a> {
     pub state: &'a mut SessionActorState,
@@ -21,7 +22,7 @@ pub(crate) struct TurnModelQueryParams<'a> {
     pub input: &'a str,
     pub input_messages: &'a [String],
     pub input_images: &'a [devo_protocol::PromptImagePart],
-    pub collaboration_mode: devo_protocol::CollaborationMode,
+    pub input_item_id: Option<devo_protocol::native::ids::ItemId>,
     pub input_mode: super::super::TurnInputMode,
     pub usage_parent_session_id: Option<devo_core::SessionId>,
     pub event_tx: mpsc::Sender<super::TurnStreamEvent>,
@@ -39,7 +40,7 @@ impl ServerRuntime {
             input,
             input_messages,
             input_images,
-            collaboration_mode,
+            input_item_id,
             input_mode,
             usage_parent_session_id,
             event_tx,
@@ -73,13 +74,10 @@ impl ServerRuntime {
                     .map(crate::goal::Goal::to_thread_goal)
             }
             super::super::TurnInputMode::HiddenGoalContinuation { goal } => Some(goal.clone()),
-            super::super::TurnInputMode::ApprovalResume
-            | super::super::TurnInputMode::Recovery { .. } => None,
+            super::super::TurnInputMode::Recovery { .. } => None,
         };
         state.core.config.token_budget = turn_config
             .token_budget_for_session(state.core.config.effective_context_window_override);
-        state.core.collaboration_mode = collaboration_mode;
-        state.summary.collaboration_mode = collaboration_mode;
         self.set_background_goal_active(
             session_id,
             turn_goal
@@ -98,11 +96,13 @@ impl ServerRuntime {
                     .core
                     .push_message(Message::user(devo_core::render_host_message(origin, input)));
             } else {
-                push_resolved_user_input(&mut state.core, input, input_messages, input_images);
+                for message in resolved_user_input(input, input_messages, input_images) {
+                    state.core.push_message(message);
+                }
             }
         }
         let mut turn_user_inputs = Vec::new();
-        let (recovery_input_ids, recovery_user_inputs) = match &input_mode {
+        let (recovery_input_ids, uncheckpointed_user_inputs) = match &input_mode {
             TurnInputMode::Recovery {
                 input_start,
                 input_ids,
@@ -111,17 +111,19 @@ impl ServerRuntime {
                 state.core.prompt_source_messages()[*input_start..].to_vec(),
             ),
             TurnInputMode::VisibleUserMessage
-            | TurnInputMode::ApprovalResume
             | TurnInputMode::HostMessage(_)
             | TurnInputMode::HiddenGoalContinuation { .. } => (&[][..], Vec::new()),
         };
+        let incorporated_input_ids = input_item_id
+            .into_iter()
+            .chain(recovery_input_ids.iter().copied())
+            .collect();
         match input_mode {
             super::super::TurnInputMode::VisibleUserMessage => {
                 turn_user_inputs
                     .extend_from_slice(&state.core.prompt_source_messages()[input_start..]);
             }
-            super::super::TurnInputMode::Recovery { .. }
-            | super::super::TurnInputMode::ApprovalResume => {
+            super::super::TurnInputMode::Recovery { .. } => {
                 // Older checkpoints lack resolved input positions. Native text is a
                 // fallback hint; current checkpoints restore the exact text and images.
                 let stream = state.stream.lock().await;
@@ -314,7 +316,6 @@ impl ServerRuntime {
                 &state.kernel,
                 &state.core.cwd,
                 session_dir.as_deref(),
-                collaboration_mode,
                 &python_skills,
             )
             .await
@@ -347,9 +348,6 @@ impl ServerRuntime {
                     Some(arc)
                 }
                 Err(err) => {
-                    // A mode transition may have shut down the previous kernel.
-                    // Do not retain a stale (or still-writable) session after
-                    // a failed Plan spawn.
                     state.kernel = None;
                     tracing::warn!(%err, "RLM kernel unavailable; model tools are disabled for this turn");
                     self.emit_turn_native_item(
@@ -382,7 +380,6 @@ impl ServerRuntime {
                 turn_id: Some(turn_id),
                 cwd: state.core.cwd.clone(),
                 session_dir: session_dir.clone(),
-                collaboration_mode,
                 permission: permission.clone(),
                 client_filesystem: Some(Arc::clone(self) as Arc<dyn ClientFilesystem>),
                 file_read_ledger: Arc::clone(&state.file_read_ledger),
@@ -453,7 +450,6 @@ impl ServerRuntime {
                 turn_id: Some(turn_id),
                 cwd: state.core.cwd.clone(),
                 agent_scope,
-                collaboration_mode,
                 agent_coordinator: Some(Arc::clone(self) as Arc<dyn AgentToolCoordinator>),
                 client_filesystem: Some(Arc::clone(self) as Arc<dyn ClientFilesystem>),
                 file_read_ledger: Arc::clone(&state.file_read_ledger),
@@ -509,19 +505,25 @@ impl ServerRuntime {
         // guard before tool execution skips incomplete tool calls and ends the
         // turn cleanly.  The tool-execution cancel guard already handles the
         // "cancel during tools" case.
-        let result = {
-            let backend = runtime_context.provider_for_route(turn_config.provider_route.clone());
-            let provider = self.usage_ledger.instrumented_provider(
+        let result = if query_cancel_token.is_cancelled() {
+            // Stop may have won during durable handoff, before the first query poll.
+            Err(devo_core::AgentError::Aborted)
+        } else {
+            let backend =
+                runtime_context.raw_provider_for_route(turn_config.provider_route.clone());
+            let provider = self.usage_ledger.metered_provider(
                 Arc::clone(&backend),
-                session_id,
-                Some(turn_id),
-                devo_protocol::native::usage::UsagePurpose::TurnQuery,
+                MeteredCall::TurnQuery {
+                    session_id,
+                    turn_id,
+                },
             );
-            let compaction_provider = self.usage_ledger.instrumented_provider(
+            let compaction_provider = self.usage_ledger.metered_provider(
                 backend,
-                session_id,
-                Some(turn_id),
-                devo_protocol::native::usage::UsagePurpose::Compaction,
+                MeteredCall::Compaction {
+                    session_id,
+                    turn_id,
+                },
             );
             let mcp_server_names = if runtime.context().kernel.is_some() {
                 match mcp_manager.statuses().await {
@@ -552,13 +554,14 @@ impl ServerRuntime {
                 QueryOptions {
                     completion_review: None,
                     turn_user_inputs,
-                    recovery_user_inputs,
+                    incorporated_input_ids,
+                    uncheckpointed_user_inputs,
                     inbox_boundary: Some({
                         let runtime = Arc::clone(self);
                         Arc::new(move || {
                             let runtime = Arc::clone(&runtime);
                             Box::pin(async move {
-                                runtime.claim_inbox_steers(session_id, turn_id).await
+                                runtime.deliver_inbox_steers(session_id, turn_id).await
                             })
                         })
                     }),
@@ -606,6 +609,13 @@ impl ServerRuntime {
                 result = &mut query_future => result,
             }
         };
+        // Cancellation may drop the query while a detached delivery is committing.
+        // Keep the stream alive until that owner has settled its history and Inbox.
+        if query_cancel_token.is_cancelled()
+            && let Some(handle) = self.session(session_id).await
+        {
+            drop(handle.inbox_delivery.acquire().await);
+        }
         if let Err(devo_core::AgentError::Provider(error)) = &result
             && devo_provider::recovery_hint_for_anyhow(error).as_deref()
                 == Some(devo_provider::AUTH_HINT)
@@ -626,52 +636,5 @@ impl ServerRuntime {
             .await;
         }
         TurnQueryOutcome::from_session(&state.core, result)
-    }
-}
-
-pub(super) fn push_resolved_user_input(
-    session: &mut devo_core::SessionState,
-    input: &str,
-    input_messages: &[String],
-    input_images: &[devo_protocol::PromptImagePart],
-) {
-    if input_images.is_empty() {
-        if input_messages.is_empty() {
-            session.push_message(Message::user(input.to_string()));
-        } else {
-            for input_message in input_messages {
-                session.push_message(Message::user(input_message.clone()));
-            }
-        }
-        return;
-    }
-
-    let mut content = Vec::new();
-    if input_messages.is_empty() {
-        if !input.trim().is_empty() {
-            content.push(ContentBlock::Text {
-                text: input.to_string(),
-            });
-        }
-    } else {
-        for input_message in input_messages {
-            if !input_message.trim().is_empty() {
-                content.push(ContentBlock::Text {
-                    text: input_message.clone(),
-                });
-            }
-        }
-    }
-    for image in input_images {
-        content.push(ContentBlock::Image {
-            mime_type: image.mime_type.clone(),
-            data_base64: image.data_base64.clone(),
-        });
-    }
-    if !content.is_empty() {
-        session.push_message(Message {
-            role: Role::User,
-            content,
-        });
     }
 }

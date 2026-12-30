@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use devo_core::tools::PermissionChecker;
-use devo_protocol::native::ids::{QueueItemId, SessionId, TurnId};
-use devo_protocol::{CollaborationMode, PendingInputItem, PendingInputKind, SessionStartParams};
+use devo_protocol::native::ids::{ItemId, SessionId, TurnId};
+use devo_protocol::{PendingInputItem, PendingInputKind, SessionStartParams};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -41,7 +41,7 @@ async fn dispatch(bridge: &HostBridge, action: &str, params: Value) -> Value {
     dispatch_host_request_with_bridge(bridge, json!({"type": action, "params": params})).await
 }
 
-async fn remove(bridge: &HostBridge, queue_item_id: QueueItemId) -> Value {
+async fn remove(bridge: &HostBridge, queue_item_id: ItemId) -> Value {
     dispatch(
         bridge,
         "rlm.queue.remove",
@@ -50,7 +50,7 @@ async fn remove(bridge: &HostBridge, queue_item_id: QueueItemId) -> Value {
     .await
 }
 
-async fn enqueue_own(runtime: &Arc<ServerRuntime>, session_id: SessionId) -> QueueItemId {
+async fn enqueue_own(runtime: &Arc<ServerRuntime>, session_id: SessionId) -> ItemId {
     runtime
         .admit_host_message(
             session_id,
@@ -60,6 +60,7 @@ async fn enqueue_own(runtime: &Arc<ServerRuntime>, session_id: SessionId) -> Que
         .await
         .unwrap()
         .queue_item_id
+        .expect("admitted self-message")
 }
 
 #[tokio::test]
@@ -91,7 +92,8 @@ async fn lists_only_the_current_session_and_removes_only_unheld_self_input() {
         )
         .await
         .unwrap()
-        .queue_item_id;
+        .queue_item_id
+        .expect("admitted self-message");
     // A real human text entry cannot claim self provenance by quoting it.
     let user = PendingInputItem::new(
         PendingInputKind::UserText {
@@ -102,10 +104,10 @@ async fn lists_only_the_current_session_and_removes_only_unheld_self_input() {
     );
     runtime
         .persist_inbox_item(
-            here.session_id,
-            reservation.ephemeral,
-            &reservation.pending_turn_queue,
+            &reservation,
             &user,
+            crate::db::AdmissionEffect::Preserve,
+            crate::runtime::inbox::InboxDestination::Waiting,
         )
         .unwrap();
     let other = runtime
@@ -116,7 +118,8 @@ async fn lists_only_the_current_session_and_removes_only_unheld_self_input() {
         )
         .await
         .unwrap()
-        .queue_item_id;
+        .queue_item_id
+        .expect("admitted self-message");
     let own = enqueue_own(&runtime, here.session_id).await;
     let foreign_id = enqueue_own(&runtime, elsewhere.session_id).await;
 
@@ -245,22 +248,11 @@ async fn lists_only_the_current_session_and_removes_only_unheld_self_input() {
 }
 
 #[tokio::test]
-async fn honors_plan_and_normal_permission_gate() {
+async fn honors_permission_gate() {
     let home = tempfile::TempDir::new().unwrap();
     let runtime = crate::test_support::TestRuntime::noop().runtime(home.path());
     let mut bridge = start_queue_session(&runtime, home.path()).await;
     let own = enqueue_own(&runtime, bridge.session_id).await;
-    bridge.collaboration_mode = CollaborationMode::Plan;
-    let read = dispatch(&bridge, "rlm.queue.list", json!({})).await;
-    assert_eq!(
-        read["result"]["entries"][0]["removableByAgent"],
-        json!(false)
-    );
-    assert_eq!(
-        remove(&bridge, own).await,
-        json!({"status":"error", "error":"denied: rlm.queue.remove blocked in Plan mode"})
-    );
-    bridge.collaboration_mode = CollaborationMode::Build;
     bridge.permission = PermissionChecker::new(move |request| {
         Box::pin(async move {
             assert_eq!(request.input, json!({"queue_item_id":own}));
@@ -278,7 +270,7 @@ async fn honors_plan_and_normal_permission_gate() {
 }
 
 #[tokio::test]
-async fn a_claim_during_permission_wait_prevents_removal() {
+async fn handoff_during_permission_wait_prevents_removal() {
     let home = tempfile::TempDir::new().unwrap();
     let runtime = crate::test_support::TestRuntime::noop().runtime(home.path());
     let mut bridge = start_queue_session(&runtime, home.path()).await;
@@ -302,22 +294,19 @@ async fn a_claim_during_permission_wait_prevents_removal() {
         .await
         .unwrap();
     let handle = runtime.session(session_id).await.unwrap();
-    {
+    // The transient delivery owner has removed the live head. The waiting
+    // row remains intact while the history append is outstanding.
+    let _permit = handle.inbox_delivery.try_acquire().unwrap();
+    let in_flight = {
         let _gate = handle.lock_state_change().await;
         let reservation = runtime
             .session_turn_reservation_snapshot(session_id)
             .await
             .unwrap();
         let mut inbox = reservation.pending_turn_queue.lock().unwrap();
-        let item = inbox.pop_front().unwrap();
-        assert!(
-            runtime
-                .deps
-                .db
-                .claim_queue_steer(&session_id, &item, &TurnId::new())
-                .unwrap()
-        );
-    }
+        inbox.pop_front().unwrap()
+    };
+    assert_eq!(in_flight.id, own);
     granted.notify_one();
     assert_eq!(
         removing.await.unwrap(),
@@ -327,7 +316,7 @@ async fn a_claim_during_permission_wait_prevents_removal() {
         runtime
             .deps
             .db
-            .list_pending(&session_id, QueueType::Steer)
+            .list_pending(&session_id, QueueType::Turn)
             .unwrap()
             .into_iter()
             .map(|item| item.id)
@@ -337,7 +326,7 @@ async fn a_claim_during_permission_wait_prevents_removal() {
 }
 
 #[tokio::test]
-async fn a_claimed_row_cannot_be_removed_even_if_the_live_head_is_retained() {
+async fn a_delivered_row_cannot_be_removed_even_if_a_stale_projection_remains() {
     let home = tempfile::TempDir::new().unwrap();
     let runtime = crate::test_support::TestRuntime::noop().runtime(home.path());
     let bridge = start_queue_session(&runtime, home.path()).await;
@@ -351,14 +340,11 @@ async fn a_claimed_row_cannot_be_removed_even_if_the_live_head_is_retained() {
     {
         let _gate = handle.lock_state_change().await;
         let inbox = reservation.pending_turn_queue.lock().unwrap();
-        assert!(
-            runtime
-                .deps
-                .db
-                .claim_queue_steer(&session_id, inbox.front().unwrap(), &TurnId::new())
-                .unwrap()
-        );
-        // Command planning can retain its head as a live FIFO barrier.
+        runtime
+            .deps
+            .db
+            .complete_inbox_delivery(&session_id, inbox.front().unwrap(), &TurnId::new())
+            .unwrap();
     }
     assert_eq!(
         remove(&bridge, own).await,
@@ -378,15 +364,12 @@ async fn a_claimed_row_cannot_be_removed_even_if_the_live_head_is_retained() {
             .id,
         own
     );
-    assert_eq!(
+    assert!(
         runtime
             .deps
             .db
-            .list_pending(&session_id, QueueType::Steer)
+            .list_pending(&session_id, QueueType::Turn)
             .unwrap()
-            .first()
-            .unwrap()
-            .id,
-        own
+            .is_empty()
     );
 }

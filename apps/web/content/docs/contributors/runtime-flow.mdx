@@ -37,8 +37,9 @@ The bottom pane turns keyboard input into an input result. A normal prompt is
 converted into a chat-widget command path; shell mode and reference search use
 separate paths.
 
-The chat widget attaches current UI state such as collaboration mode and
-approval policy, then sends an `AppCommand` to the host loop.
+The composer sends `/plan <task>` as a Native skill selection named `plan`
+alongside the task text and any attachments. The selection applies to this
+request and leaves the session settings unchanged.
 
 ## 2. Worker Command
 

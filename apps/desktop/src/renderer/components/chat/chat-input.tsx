@@ -312,6 +312,7 @@ export function ChatInput({
 			<div className="relative">
 				<SlashCommandPopover
 					session="existing"
+					directory={agent.directory}
 					ref={slashPopoverRef}
 					query={slashQuery}
 					open={slashOpen}
