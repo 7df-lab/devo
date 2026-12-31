@@ -65,6 +65,12 @@ impl ServerRuntime {
             return Ok(forked_runtime);
         }
 
+        // Deletion must not collect the source's tool outputs between
+        // reading the references and publishing them in the fork journal.
+        let _source_admission = self
+            .begin_lifecycle_operation(options.source_session_id)
+            .await
+            .map_err(|error| error.to_string())?;
         let mut invented = self
             .rollout_store
             .invent_session_persistence(&forked_id.clone());

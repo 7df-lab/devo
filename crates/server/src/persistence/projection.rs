@@ -4,6 +4,7 @@
 //! Separate databases keep background imports off the queue/scheduler lock.
 use super::*;
 use anyhow::ensure;
+use devo_core::durable_execution::ExecutionRecord;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::io::{Seek, SeekFrom};
@@ -11,6 +12,25 @@ use std::io::{Seek, SeekFrom};
 mod build;
 mod pages;
 mod read;
+
+// For execution facts ordinal=1 has always marked prompt checkpoints.
+// NULL in older indexes means unclassified and must be inspected before GC.
+const OTHER_EXECUTION: u64 = 0;
+const CHECKPOINT: u64 = 1;
+const OUTPUT_ARTIFACTS: u64 = 2;
+
+fn execution_ordinal(record: &ExecutionRecord) -> u64 {
+    match record {
+        ExecutionRecord::PromptCheckpoint { .. } | ExecutionRecord::LegCheckpoint { .. } => {
+            CHECKPOINT
+        }
+        ExecutionRecord::OutputArtifacts { .. } => OUTPUT_ARTIFACTS,
+        ExecutionRecord::IntentBatch { .. }
+        | ExecutionRecord::ModelCompleted { .. }
+        | ExecutionRecord::Outcomes { .. }
+        | ExecutionRecord::Recovery { .. } => OTHER_EXECUTION,
+    }
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS head (
@@ -40,12 +60,17 @@ CREATE TABLE IF NOT EXISTS ready (owner TEXT PRIMARY KEY);
 struct State {
     membership: MembershipScan,
     writer: WritePathState,
+    // Check classifications against a count from the original journal scan.
+    // None means a legacy prefix still needs classification before cleanup.
+    #[serde(default)]
+    output_records: Option<u64>,
 }
 
 impl State {
     fn empty() -> Self {
         Self {
             membership: MembershipScan::default(),
+            output_records: Some(0),
             writer: WritePathState {
                 sessions: HashMap::new(),
                 session_extras: HashMap::new(),

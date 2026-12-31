@@ -1329,7 +1329,7 @@ impl RolloutStore {
             guard.write = None;
             return Ok(false);
         }
-        output_candidates.extend(devo_core::output_replay::read_output_references(&key)?);
+        output_candidates.extend(self.journal_output_references(&key)?);
         let removed = match std::fs::remove_file(&key) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,

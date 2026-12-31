@@ -202,3 +202,44 @@ async fn lifecycle_root_cycle_fails_without_delete_mutation() {
         "failed delete must not mutate DB rows"
     );
 }
+
+#[tokio::test]
+async fn deleting_source_cannot_publish_a_fork_with_dangling_output_references()
+-> anyhow::Result<()> {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir()?;
+    let runtime = TestRuntime::noop()
+        .with_test_model()
+        .runtime(directory.path());
+    let (outbound, _events) = test_outbound_channel(/*capacity*/ 32);
+    let client = runtime
+        .register_connection(crate::ClientTransportKind::Stdio, outbound)
+        .await;
+    let created = runtime
+        .handle_native_session_new(
+            client,
+            json!(1),
+            json!({"cwd": directory.path(), "idempotencyKey": "source"}),
+        )
+        .await;
+    let id: SessionId = serde_json::from_value(created["result"]["session"]["id"].clone())?;
+    let before = runtime.deps.db.list_sessions()?;
+    let deletion = runtime.begin_delete_admission_for_root(id).unwrap();
+    let fork = runtime
+        .handle_native_session_fork(client, json!(2), json!({"sessionId": id}))
+        .await;
+    assert!(
+        fork["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("deletion is in progress")),
+        "{fork}"
+    );
+    assert_eq!(runtime.deps.db.list_sessions()?, before);
+    drop(deletion);
+    let retry = runtime
+        .handle_native_session_fork(client, json!(3), json!({"sessionId": id}))
+        .await;
+    assert!(retry["result"]["session"]["id"].is_string(), "{retry}");
+    Ok(())
+}

@@ -2,7 +2,7 @@
 //! in JSONL: the index contains byte ranges, not a second transcript.
 use super::*;
 use devo_core::CanonicalHistory;
-use devo_core::durable_execution::{ExecutionRecord, ExecutionReplay};
+use devo_core::durable_execution::ExecutionReplay;
 
 pub(super) fn ingest(
     tx: &Transaction,
@@ -88,12 +88,11 @@ pub(super) fn ingest(
                 ..
             } => {
                 turn = *turn_id;
-                if matches!(
-                    record,
-                    ExecutionRecord::PromptCheckpoint { .. }
-                        | ExecutionRecord::LegCheckpoint { .. }
-                ) {
-                    ordinal = Some(1);
+                ordinal = Some(execution_ordinal(record));
+                if ordinal == Some(OUTPUT_ARTIFACTS)
+                    && let Some(count) = &mut state.output_records
+                {
+                    *count += 1;
                 }
                 if let Some(t) = turn {
                     prompts.insert(id, t);

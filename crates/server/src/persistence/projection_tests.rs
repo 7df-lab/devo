@@ -316,3 +316,115 @@ fn deletion_reuses_validated_lineage_including_tombstones_from_older_projections
     assert!(store.persisted_agent_edges().is_err());
     Ok(())
 }
+
+#[test]
+fn empty_output_cleanup_never_opens_an_unrelated_journal() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let other = append_basic_session_lines(&store, tmp.path());
+    let unrelated = store.allocate_rollout_path(&other.id);
+    // A parser tripwire for the GC pass only. Lineage validation must
+    // independently reject this journal before any delete can begin.
+    std::fs::write(&unrelated, b"{damaged}\n")?;
+    assert!(store.persisted_agent_edges().is_err());
+    store.collect_unreferenced_outputs(&[])?;
+    Ok(())
+}
+
+#[test]
+fn output_cleanup_upgrades_legacy_execution_facts_and_preserves_shared_files() -> anyhow::Result<()>
+{
+    use devo_core::tools::output_store::OutputStore;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let source = append_basic_session_lines(&store, tmp.path()).id;
+    let fork = append_basic_session_lines(&store, tmp.path()).id;
+    let outputs = Arc::new(OutputStore::new(
+        tmp.path().join("source.outputs"),
+        source.to_string(),
+    ));
+    let shared = outputs.save("shared", b"shared data")?;
+    let private = outputs.save("private", b"private data")?;
+    for (id, artifacts) in [
+        (source, vec![private.clone(), shared.clone()]),
+        (fork, vec![shared.clone()]),
+    ] {
+        let path = store.allocate_rollout_path(&id);
+        let rows = [
+            ExecutionRecord::IntentBatch { calls: Vec::new() },
+            ExecutionRecord::OutputArtifacts { artifacts },
+        ]
+        .into_iter()
+        .map(|record| RolloutLine::Internal {
+            v: 2,
+            timestamp: chrono::Utc::now(),
+            session_id: id,
+            turn_id: None,
+            seq: 0,
+            entry: InternalRecord::Execution { record },
+        })
+        .collect();
+        store.append_rollout_lines(&path, rows)?;
+        store.ensure_projection(&path)?;
+    }
+    let fork_path = store.allocate_rollout_path(&fork);
+    let index = rusqlite::Connection::open(store.index_path(&fork_path)?)?;
+    let bytes: Vec<u8> = index.query_row("SELECT state FROM head", [], |row| row.get(0))?;
+    let mut state: serde_json::Value = serde_json::from_slice(&bytes)?;
+    state.as_object_mut().unwrap().remove("output_records");
+    index.execute("UPDATE head SET state=?1", [serde_json::to_vec(&state)?])?;
+    index.execute("UPDATE facts SET ordinal=NULL WHERE kind='execution'", [])?;
+    assert!(store.delete_session_journal(
+        &source,
+        Some(&store.allocate_rollout_path(&source)),
+        /*session_dir*/ None,
+        /*delete_root_tree*/ true,
+    )?);
+    assert!(!private.path.exists());
+    assert_eq!(std::fs::read(&shared.path)?, b"shared data");
+    let missing: u64 = index.query_row(
+        "SELECT COUNT(*) FROM facts WHERE kind='execution' AND ordinal IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(missing, 0);
+    assert_eq!(
+        store.journal_output_references(&fork_path)?,
+        vec![shared.clone()]
+    );
+    // Byte coverage alone would miss a corrupted output classification.
+    assert_eq!(
+        index.execute(
+            "UPDATE facts SET ordinal=0 WHERE kind='execution' AND ordinal=2",
+            [],
+        )?,
+        1
+    );
+    assert_eq!(
+        store.journal_output_references(&fork_path)?,
+        vec![shared.clone()]
+    );
+    // A missing fact in an otherwise current projection must not make a
+    // surviving fork appear to have released its output.
+    assert_eq!(
+        index.execute(
+            "DELETE FROM facts WHERE pos=(SELECT MAX(pos) FROM facts WHERE kind='execution')",
+            [],
+        )?,
+        1
+    );
+    drop(index);
+    store.collect_unreferenced_outputs(std::slice::from_ref(&shared))?;
+    assert_eq!(std::fs::read(&shared.path)?, b"shared data");
+    let reopened = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    assert!(reopened.delete_session_journal(
+        &fork,
+        Some(&fork_path),
+        /*session_dir*/ None,
+        /*delete_root_tree*/ true,
+    )?);
+    assert!(!shared.path.exists());
+    Ok(())
+}
