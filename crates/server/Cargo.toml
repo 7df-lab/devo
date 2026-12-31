@@ -56,6 +56,6 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 [dev-dependencies]
 async-trait = { workspace = true }
 pretty_assertions = "1"
-proptest = { version = "1.12", default-features = false, features = ["std"] }
+proptest = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

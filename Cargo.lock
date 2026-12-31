@@ -1491,6 +1491,7 @@ dependencies = [
  "portable-pty",
  "pretty_assertions",
  "process-wrap",
+ "proptest",
  "rand 0.9.4",
  "regex",
  "reqwest 0.12.28",
