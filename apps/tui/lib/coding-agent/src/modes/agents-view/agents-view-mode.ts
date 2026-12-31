@@ -181,6 +181,7 @@ type PendingDeleteAgent = {
 	sessionFile?: string;
 	summary: SessionSummary;
 	stopped: boolean;
+	stopping?: Promise<void>;
 };
 type PendingKillSubagent = {
 	identity: string;
@@ -650,6 +651,7 @@ export class AgentsViewMode implements Component, Focusable {
 	private replyLastAssistantTextLoading = false;
 	private replyHeaderTime = "";
 	private pendingDeleteAgent: PendingDeleteAgent | undefined;
+	private agentDeletionInProgress = false;
 	private pendingKillSubagent: PendingKillSubagent | undefined;
 	private renameTarget: { activeSessionId?: string; sessionFile?: string; summary: SessionSummary } | undefined;
 	private actionModeSearchQuery: string | undefined;
@@ -889,6 +891,12 @@ export class AgentsViewMode implements Component, Focusable {
 
 	handleInput(data: string): void {
 		if (this.openingSummary) return;
+		// A roster change can move the selection while delete is in flight.
+		// Do not turn a repeated key into an open or a second deletion.
+		if (this.agentDeletionInProgress) {
+			if (this.keybindings.matches(data, "app.clear")) this.handleCtrlC();
+			return;
+		}
 		this.clearStickyStatusMessage();
 		if (this.renameTarget) {
 			if (this.keybindings.matches(data, "tui.select.cancel")) {
@@ -1137,8 +1145,7 @@ export class AgentsViewMode implements Component, Focusable {
 		this.deleteConfirmTimer = setTimeout(() => {
 			this.deleteConfirmTimer = undefined;
 			if (!this.isDeleteConfirmationVisible()) {
-				this.deleteConfirmExpiresAt = 0;
-				this.ui.requestRender();
+				this.clearDeleteConfirmation();
 			}
 		}, DELETE_CONFIRM_DURATION_MS);
 		this.deleteConfirmTimer.unref?.();
@@ -1146,6 +1153,7 @@ export class AgentsViewMode implements Component, Focusable {
 	}
 
 	private clearDeleteConfirmation(options: { render?: boolean } = {}): void {
+		this.pendingDeleteAgent = undefined;
 		this.pendingKillSubagent = undefined;
 		if (!this.deleteConfirmTimer && this.deleteConfirmExpiresAt === 0) {
 			return;
@@ -1820,41 +1828,40 @@ export class AgentsViewMode implements Component, Focusable {
 		}
 		this.pendingKillSubagent = undefined;
 		const identity = getSummaryIdentity(row.summary);
-		if (!row.summary.activeSessionId && row.summary.sessionFile) {
-			if (this.pendingDeleteAgent?.identity === identity && this.isDeleteConfirmationVisible()) {
+		if (this.pendingDeleteAgent?.identity === identity && this.isDeleteConfirmationVisible()) {
+			await this.deactivatePendingAgent(this.pendingDeleteAgent);
+			return;
+		}
+
+		const { activeSessionId, sessionFile } = row.summary;
+		const pending: PendingDeleteAgent = { identity, activeSessionId, sessionFile, summary: row.summary, stopped: false };
+		this.pendingDeleteAgent = pending;
+		this.setStatusMessage(undefined, { render: false });
+		this.setReplyTarget(undefined);
+		this.showDeleteConfirmation();
+		if (!activeSessionId || !hasLiveWork(row)) return;
+
+		// Arm confirmation immediately so two fast presses still stop once
+		// and delete once, even when interrupt is slow.
+		try {
+			if (!this.options.nativeBackend.killSession) {
 				this.clearDeleteConfirmation({ render: false });
-				try {
-					if (!this.options.nativeBackend.deleteSession) {
-						this.setStatusMessage("Cannot delete session from this host", { tone: "warning" });
-						return;
-					}
-					await this.options.nativeBackend.deleteSession(row.summary);
-					this.pendingDeleteAgent = undefined;
-					this.setStatusMessage("Session deleted");
-					await this.refreshSessions();
-				} catch (error) {
-					this.setStatusMessage(formatError("Failed to delete session", error));
-				}
+				this.setStatusMessage("Cannot stop agent from this host", { tone: "warning" });
 				return;
 			}
-			this.pendingDeleteAgent = {
-				identity,
-				sessionFile: row.summary.sessionFile,
-				summary: row.summary,
-				stopped: false,
-			};
-			this.showDeleteConfirmation();
-			return;
+			this.setStatusMessage("Stopping agent...");
+			pending.stopping = this.options.nativeBackend.killSession(row.summary);
+			await pending.stopping;
+			if (this.pendingDeleteAgent !== pending) return;
+			pending.stopped = true;
+			this.selectedActiveSessionId = activeSessionId;
+			this.setStatusMessage(undefined);
+			await this.refreshSessions();
+		} catch (error) {
+			if (this.pendingDeleteAgent !== pending) return;
+			this.clearDeleteConfirmation({ render: false });
+			this.setStatusMessage(formatError("Failed to stop agent", error));
 		}
-		if (this.pendingDeleteAgent?.identity === identity) {
-			if (this.isDeleteConfirmationVisible()) {
-				await this.deactivatePendingAgent();
-				return;
-			}
-			this.showDeleteConfirmation();
-			return;
-		}
-		await this.stopAgentForDeletion(row);
 	}
 
 	private async handleKillSubagentSelected(row: AgentsViewRow): Promise<void> {
@@ -1891,80 +1898,42 @@ export class AgentsViewMode implements Component, Focusable {
 		}
 	}
 
-	private async stopAgentForDeletion(row: AgentsViewRow): Promise<void> {
-		const identity = getSummaryIdentity(row.summary);
-		const activeSessionId = row.summary.activeSessionId;
-		if (!activeSessionId) {
-			this.pendingDeleteAgent = {
-				identity,
-				sessionFile: row.summary.sessionFile,
-				summary: row.summary,
-				stopped: false,
-			};
-			this.setStatusMessage(undefined, { render: false });
-			this.setReplyTarget(undefined);
-			this.showDeleteConfirmation();
-			return;
-		}
-		if (!hasLiveWork(row)) {
-			this.pendingDeleteAgent = {
-				identity,
-				activeSessionId,
-				sessionFile: row.summary.sessionFile,
-				summary: row.summary,
-				stopped: false,
-			};
-			this.setStatusMessage(undefined, { render: false });
-			this.setReplyTarget(undefined);
-			this.showDeleteConfirmation();
-			return;
-		}
-		this.setStatusMessage("Stopping agent...");
+	private async deactivatePendingAgent(pending: PendingDeleteAgent): Promise<void> {
+		this.agentDeletionInProgress = true;
+		this.clearDeleteConfirmation({ render: false });
+		const savedOnly = !pending.activeSessionId && !!pending.sessionFile;
+		this.setStatusMessage(savedOnly ? "Deleting session..." : "Deactivating agent...", { sticky: true });
 		try {
-			if (!this.options.nativeBackend.killSession) {
-				this.setStatusMessage("Cannot stop agent from this host", { tone: "warning" });
-				return;
-			}
-			await this.options.nativeBackend.killSession(row.summary);
-			this.pendingDeleteAgent = {
-				identity,
-				activeSessionId,
-				sessionFile: row.summary.sessionFile,
-				summary: row.summary,
-				stopped: true,
-			};
-			this.selectedActiveSessionId = activeSessionId;
-			this.setReplyTarget(undefined);
-			this.setStatusMessage(undefined, { render: false });
-			this.showDeleteConfirmation();
-			await this.refreshSessions();
-		} catch (error) {
-			this.setStatusMessage(formatError("Failed to stop agent", error));
-		}
-	}
-
-	private async deactivatePendingAgent(): Promise<void> {
-		const pending = this.pendingDeleteAgent;
-		if (!pending) return;
-		this.setStatusMessage("Deactivating agent...");
-		try {
-			if (pending.activeSessionId) {
-				await this.options.nativeBackend.killSession?.(pending.summary).catch(() => undefined);
-			}
 			if (!this.options.nativeBackend.deleteSession) {
 				this.setStatusMessage("Cannot delete session from this host", { tone: "warning" });
 				return;
 			}
+			if (pending.stopping) {
+				await pending.stopping;
+			} else if (pending.activeSessionId) {
+				await this.options.nativeBackend.killSession?.(pending.summary).catch(() => undefined);
+			}
 			await this.options.nativeBackend.deleteSession(pending.summary);
+			const { sessionId } = pending.summary;
+			if (this.persistentState.backSession?.sessionId === sessionId) {
+				this.persistentState.backSession = undefined;
+			}
 			this.inactiveAgentIdentities.add(pending.identity);
-			this.pendingDeleteAgent = undefined;
-			this.clearDeleteConfirmation({ render: false });
 			this.selectedActiveSessionId = undefined;
-			this.setStatusMessage("Agent inactive", { render: false });
-			await this.refreshSessions();
-			this.refreshSavedSessionsIfLoaded();
+			this.savedSessions = this.savedSessions.filter((session) => session.id !== sessionId);
+			this.persistentState.savedSessions = this.savedSessions;
+			this.applySessionList(this.lastListedSummaries.filter((summary) => summary.sessionId !== sessionId), true);
+			try {
+				await this.refreshSessions();
+				this.refreshSavedSessionsIfLoaded();
+				this.setStatusMessage(savedOnly ? "Session deleted" : "Agent inactive");
+			} catch (error) {
+				this.setStatusMessage(formatError("Session deleted but failed to refresh agents", error), { tone: "warning" });
+			}
 		} catch (error) {
-			this.setStatusMessage(formatError("Failed to deactivate agent", error));
+			this.setStatusMessage(formatError(savedOnly ? "Failed to delete session" : "Failed to deactivate agent", error));
+		} finally {
+			this.agentDeletionInProgress = false;
 		}
 	}
 

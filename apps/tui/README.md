@@ -141,6 +141,16 @@ Devo traces are local-only: there is no upload/login path. `/traces` is host-own
 upload-oriented builtin is disabled through `excludedBuiltinCommands` (`src/host.ts`) and Devo serves
 the command from `src/native-agent-connection.ts` over the `src/native-traffic-log.ts` sink.
 
+## Removing an agent
+
+Press Left from chat to open Agents View. Select a top-level session, press
+Ctrl+X, then press Ctrl+X again while the confirmation is visible. The first
+press stops running work. The second deletes the session and its child agents.
+While deletion is in progress, Enter cannot reopen the selection and repeated
+Ctrl+X presses cannot delete another row. If deletion fails, confirm again to
+retry. A successful deletion leaves the list open. Press Enter on another row
+or Ctrl+N to create a session.
+
 ## Transcript navigation
 
 When you run `devo resume <session-id>`, the terminal opens with the latest

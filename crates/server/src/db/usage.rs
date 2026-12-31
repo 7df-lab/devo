@@ -44,6 +44,13 @@ impl Database {
                 rollout_path: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut sources = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        sources.retain(|source| {
+            !source
+                .rollout_path
+                .as_deref()
+                .is_some_and(|path| self.nested_home_journal(path))
+        });
+        Ok(sources)
     }
 }

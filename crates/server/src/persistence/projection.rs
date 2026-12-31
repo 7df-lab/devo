@@ -112,7 +112,9 @@ impl RolloutStore {
             // Accept a tail only on the same physical file. Also check the
             // previous commit boundary in case of truncation and regrowth.
             if old.verified_prefix(path, stamp, boundary)?.is_some() {
-                state = read_state(&tx).ok().filter(|s| s.writer.observed == old);
+                state = read_state(&tx, path)
+                    .ok()
+                    .filter(|s| s.writer.observed == old);
             }
         }
         if state.is_none() {
@@ -184,22 +186,44 @@ impl RolloutStore {
 
     pub(super) fn projected_membership(&self, path: &Path) -> Option<Arc<JournalMembership>> {
         self.indexed(path, |tx, stamp| {
-            self.publish_membership(path, stamp, read_state(tx)?.membership)
+            self.publish_membership(path, stamp, read_state(tx, path)?.membership)
         })
     }
 
     pub(super) fn projected_writer(&self, path: &Path) -> Option<WritePathState> {
-        self.indexed(path, |tx, _| Ok(read_state(tx)?.writer))
+        self.indexed(path, |tx, _| Ok(read_state(tx, path)?.writer))
     }
 }
 
-fn read_state(tx: &Transaction) -> Result<State> {
+fn read_state(tx: &Transaction, path: &Path) -> Result<State> {
     let bytes: Vec<u8> = tx.query_row("SELECT state FROM head", [], |r| r.get(0))?;
-    let state: State = serde_json::from_slice(&bytes)?;
+    let mut state: State = serde_json::from_slice(&bytes)?;
     let version: Vec<u8> = tx.query_row("SELECT version FROM head", [], |row| row.get(0))?;
     ensure!(
         state.writer.observed == serde_json::from_slice::<JournalStamp>(&version)?,
         "inconsistent writer watermark"
     );
+    // Older projections already indexed every metadata byte range. Recover
+    // the prefix before appending any new headers or exposing it to deletion.
+    let index = &mut state.membership.index;
+    if index.lineage.is_empty() && !index.sessions.is_empty() {
+        let mut restored = JournalMembership::default();
+        let mut file = File::open(path)?;
+        let mut query = tx.prepare("SELECT pos,size FROM facts WHERE kind='meta' ORDER BY pos")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let RolloutLine::SessionMeta { session, .. } =
+                read::fact(&mut file, row.get(0)?, row.get(1)?)?
+            else {
+                anyhow::bail!("invalid metadata range in journal projection");
+            };
+            restored.record_header(&session);
+        }
+        ensure!(
+            restored.sessions == index.sessions,
+            "incomplete journal lineage"
+        );
+        index.lineage = restored.lineage;
+    }
     Ok(state)
 }

@@ -56,6 +56,9 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+#[path = "subagent_persistence/discovery.rs"]
+mod discovery;
+
 #[path = "support/subagent_lifecycle.rs"]
 mod support;
 

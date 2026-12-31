@@ -253,3 +253,66 @@ fn paging_after_an_append_refreshes_the_active_path() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn deletion_reuses_validated_lineage_including_tombstones_from_older_projections()
+-> anyhow::Result<()> {
+    use devo_protocol::native::session::SessionParent;
+    let tmp = tempfile::tempdir()?;
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    let parent = append_basic_session_lines(&store, tmp.path()).id;
+    let path = store.allocate_rollout_path(&parent);
+    let mut session = read_canonical_history_for_session(&path, &parent)?
+        .session
+        .unwrap();
+    let child = devo_core::SessionId::new();
+    session.id = child;
+    session.parent = Some(SessionParent::Agent {
+        session_id: parent,
+        role: None,
+    });
+    store.append_rollout_lines(
+        &path,
+        vec![devo_core::session_line(
+            *session,
+            /*extras*/ None,
+            chrono::Utc::now(),
+        )],
+    )?;
+    store.append_session_deleted_at(&path, child, chrono::Utc::now())?;
+    store.ensure_projection(&path)?;
+
+    // Simulate a previous version's complete projection without lineage.
+    let cache = rusqlite::Connection::open(store.index_path(&path)?)?;
+    let bytes: Vec<u8> = cache.query_row("SELECT state FROM head", [], |row| row.get(0))?;
+    let mut state: serde_json::Value = serde_json::from_slice(&bytes)?;
+    state["membership"]["index"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lineage");
+    cache.execute("UPDATE head SET state=?1", [serde_json::to_vec(&state)?])?;
+    drop(cache);
+    drop(store);
+    let store = RolloutStore::new(tmp.path().to_owned(), /*event_log*/ None);
+    assert_eq!(store.persisted_agent_edges()?, vec![(child, parent)]);
+    assert_eq!(store.raw_session_parent(&path, &child)?, Some(Some(parent)));
+    let journal = store.shared_journal(&path)?;
+    let cached = journal
+        .membership
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("first pass must populate validated membership");
+    assert_eq!(store.persisted_agent_edges()?, vec![(child, parent)]);
+    assert!(std::sync::Arc::ptr_eq(
+        &cached.1,
+        &store.journal_membership_index(&path)?
+    ));
+    // A changed journal must revalidate before deletion can proceed.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{broken journal}\n")?;
+    assert!(store.persisted_agent_edges().is_err());
+    Ok(())
+}

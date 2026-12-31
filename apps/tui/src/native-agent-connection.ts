@@ -3549,6 +3549,35 @@ export class NativeAgentConnection implements AgentConnection {
     }
   }
 
+  private resetSessionState(): void {
+    this.pendingInitialMessages = undefined;
+    this.sessionHistoryRevision += 1;
+    this.sessionId = null;
+    this.rootSessionId = undefined;
+    this.turnRecovery = undefined;
+    this.recoveryRequestKey = undefined;
+    this.recoveryRequestPending = false;
+    this.activeSessionId = undefined;
+    this.sessionName = undefined;
+    this.sessionVersion = 0;
+    this.expectedTurnId = null;
+    this.activeTurnClock = undefined;
+    this.messages = [];
+    this.streamState = createStreamState();
+    this.queue = { steering: [], followUp: [] };
+    this.queueEntries = [];
+    this.queueRevision += 1;
+    this.sessionActions = emptySessionActions();
+    this.isStreaming = false;
+    this.isCompacting = false;
+    this.goal = emptyGoalState();
+    this.retiredGoalIds.clear();
+    this.sessionAutoRefine = {};
+    this.cumulativeUsage = undefined;
+    this.contextUsage = emptyContextUsage();
+    this.contextUsageRevision += 1;
+  }
+
   private async createSessionNow(
     _options: AgentConnectionNewSessionOptions | undefined,
     idempotencyKey: string,
@@ -3574,31 +3603,13 @@ export class NativeAgentConnection implements AgentConnection {
     const id = String(session?.id ?? "");
     if (!id || transitionGeneration !== this.sessionTransitionGeneration) return { cancelled: true };
 
-    this.pendingInitialMessages = undefined;
-    this.sessionHistoryRevision += 1;
+    this.resetSessionState();
     this.sessionId = id;
     // session/new creates independent roots only.
     this.rootSessionId = id;
-    this.turnRecovery = undefined;
-    this.recoveryRequestKey = undefined;
-    this.recoveryRequestPending = false;
     this.activeSessionId = id;
     this.sessionName = session?.title as string | undefined;
     this.cwd = String(session?.cwd ?? cwd);
-    this.messages = [];
-    this.streamState = createStreamState();
-    this.queue = { steering: [], followUp: [] };
-    this.queueEntries = [];
-    this.sessionActions = emptySessionActions();
-    this.isStreaming = false;
-    this.isCompacting = false;
-    this.goal = emptyGoalState();
-    this.retiredGoalIds.clear();
-    this.sessionAutoRefine = {};
-    // Fresh session has no occupancy yet — clear so the footer does not keep
-    // the previous session's token % after /new.
-    this.contextUsage = emptyContextUsage();
-    this.contextUsageRevision += 1;
     const usage = session?.usage as { total?: unknown; legacy?: unknown } | undefined;
     this.cumulativeUsage = nativeCumulativeUsage(usage?.total, usage?.legacy);
     this.contextUsageWindowSource = "bootstrap";
@@ -3934,6 +3945,20 @@ export class NativeAgentConnection implements AgentConnection {
 
   async deleteSavedSession(sessionPath: string) {
     await this.rpc.request("session/delete", { sessionId: sessionPath });
+    // Only detach the deleted session. A different session may have been
+    // opened while the RPC was in flight. Creating a replacement is explicit.
+    if (this.sessionId === sessionPath) {
+      this.fireBeforeInvalidate();
+      this.sessionTransitionGeneration++;
+      const subscriptionId = this.subscriptionId;
+      this.subscriptionId = null;
+      this.subscriptionCursors = [];
+      this.resetSessionState();
+      this.resolveIdleWaiters();
+      if (subscriptionId) {
+        void this.rpc.request("subscription/unsubscribe", { subscriptionId }).catch(() => {});
+      }
+    }
     return { ok: true as const, method: "unlink" as const };
   }
 

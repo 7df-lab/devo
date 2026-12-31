@@ -1913,24 +1913,12 @@ impl ServerRuntime {
                 Err(error) => return error,
             };
         let session_id = params.session_id;
-        let deleted_session_ids = match self.delete_session_tree(session_id).await {
-            Ok(deleted_session_ids) => deleted_session_ids,
-            Err(error) => {
-                return self.error_response(
-                    request_id,
-                    ProtocolErrorCode::InternalError,
-                    format!("failed to delete session: {error}"),
-                );
-            }
-        };
-        if !deleted_session_ids.is_empty() {
-            self.broadcast_notification(
-                devo_protocol::native::event::ServerNotification::SessionDeleted {
-                    session_id,
-                    deleted_session_ids,
-                },
-            )
-            .await;
+        if let Err(error) = self.delete_session_and_notify(session_id).await {
+            return self.error_response(
+                request_id,
+                ProtocolErrorCode::InternalError,
+                format!("failed to delete session: {error}"),
+            );
         }
         serde_json::to_value(SuccessResponse {
             id: request_id,
