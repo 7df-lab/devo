@@ -9,7 +9,8 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createOwnedSmokeTmux } from "./owned-smoke-tmux.mjs";
-import { NEW_SESSION_INPUT, parseTrace, positiveInteger, sessionResult, summarize, waitForObservation } from "./tui-latency-support.mjs";
+import { draftReady } from "./smoke-outcomes.js";
+import { createdSessionId, NEW_SESSION_INPUT, parseTrace, positiveInteger, sessionResult, summarize, waitForObservation } from "./tui-latency-support.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const binary = resolve(process.env.DEVO_BIN || join(repo, "target/debug", process.platform === "win32" ? "devo.exe" : "devo"));
@@ -71,9 +72,8 @@ try {
     sample.first_trust_screen_ms = performance.now() - launch;
     const accepted = performance.now();
     keys("Down", "Enter"); // Only our empty, newly-created workspace.
-    const initial = await wait("initial session and chrome", state => sessionResult(state.records, "session/new")
+    await wait("initial draft and chrome", state => draftReady(state.records, state.text)
       && /subagents 0/i.test(state.text) && /scheduled 0/i.test(state.text) && /shells 0/i.test(state.text));
-    const original = sessionResult(initial.records, "session/new");
     let marker = await probe("START");
     sample.accepted_to_editable_ms = performance.now() - accepted;
     await clear(marker);
@@ -82,19 +82,25 @@ try {
     sample.input_echo_ms = performance.now() - typing;
     await clear(marker);
 
-    let offset = records().length;
-    send(NEW_SESSION_INPUT);
-    await wait("new command typed", state => state.text.includes("/new"));
-    const creating = performance.now();
-    keys("Enter");
-    const created = await wait("new session rendered", state => sessionResult(state.records.slice(offset), "session/new")
-      && state.text.includes("New session started"));
-    assert.notEqual(sessionResult(created.records.slice(offset), "session/new"), original);
+    // Establish a real resume target outside the timed creation interval.
+    const createSession = async () => {
+      send(NEW_SESSION_INPUT);
+      await wait("new command typed", state => state.text.includes("/new"));
+      const offset = records().length;
+      const started = performance.now();
+      keys("Enter");
+      const created = await wait("new session rendered", state => createdSessionId(state.records.slice(offset))
+        && !state.text.includes("/new") && state.text.includes("New session started"));
+      return { id: createdSessionId(created.records.slice(offset)), started };
+    };
+    const { id: original } = await createSession();
+    const { id, started: creating } = await createSession();
+    assert.notEqual(id, original);
     marker = await probe("NEW");
     sample.new_session_editable_ms = performance.now() - creating;
     await clear(marker);
 
-    offset = records().length;
+    const offset = records().length;
     send(`/resume ${original}`);
     await wait("resume command typed", state => state.text.includes(`/resume ${original}`));
     const resuming = performance.now();

@@ -9,7 +9,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { scheduledDelivered, rpcSucceeded, turnOutcome } from "./smoke-outcomes.js";
+import { createdSessionId, NEW_SESSION_INPUT } from "./tui-latency-support.mjs";
+import { draftReady, scheduledDelivered, rpcSucceeded, turnOutcome } from "./smoke-outcomes.js";
 
 import { assertInterruptedHistory } from "./abort-history-outcome.mjs";
 import { startResizeProvider, checkResizeStatus } from "./resize-status-smoke.mjs";
@@ -210,7 +211,17 @@ async function run() {
     // The isolated test home has no saved approvals; admit only this test repo.
     await waitFor("workspace trust", (_events, text) => text.includes("Trust this workspace?"));
     mux(["send-keys", "-t", session, "Down", "Enter"]);
-    await waitFor("ready chat chrome", (events, text) => rpcSucceeded(events, "session/new") && /subagents/i.test(text) && /scheduled/i.test(text) && /shells/i.test(text));
+    await waitFor("ready draft", draftReady);
+    if (scenario === "activity") {
+      await waitFor("zero activity before any chat input", (_events, text) =>
+        /subagents 0/.test(text) && /scheduled 0/.test(text) && /shells 0/.test(text));
+    }
+    mux(["send-keys", "-t", session, "-l", NEW_SESSION_INPUT]);
+    await waitFor("new command typed", (_events, text) => text.includes("/new"));
+    const creationOffset = records().length;
+    mux(["send-keys", "-t", session, "Enter"]);
+    await waitFor("explicit session creation", (events, text) =>
+      createdSessionId(events.slice(creationOffset)) && text.includes("New session started"));
     console.log("=== boot ===\n" + pane);
     switch (scenario) {
       case "T1": break;
@@ -569,9 +580,8 @@ async function run() {
         break;
       }
       case "activity": {
-        // No chat keyboard event precedes these assertions: boot and background
-        // reads must paint the dock after the separate startup trust prompt.
-        await waitFor("authoritative zero activity without input", (events, text) =>
+        // Task polling begins only after a session is bound.
+        await waitFor("authoritative zero activity after binding", (events, text) =>
           rpcSucceeded(events, "task/list") && /subagents 0/.test(text)
           && /scheduled 0/.test(text) && /shells 0/.test(text));
         const initialReads = records().filter((r) => r.method === "task/list").length;
