@@ -311,6 +311,9 @@ async fn cold_nested_coordinator_reclaims_its_workers_before_the_first_spawn() -
         .spawn_agent_inner(task(lead, "worker"))
         .await?
         .child_session_id;
+    // Both assignments must be terminal. Shutting down mid-worker exercises
+    // recovery instead of restoring an idle coordinator and its roster.
+    wait_for_finished_child(&first, worker).await?;
     wait_for_finished_child(&first, lead).await?;
     let db = first.deps_db();
     first.shutdown().await;
