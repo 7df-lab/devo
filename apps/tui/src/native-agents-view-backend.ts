@@ -50,7 +50,7 @@ export function createNativeAgentsViewBackend(options: {
 
     async openSession(summary) {
       const sessionId = summary.sessionId || summary.activeSessionId || summary.id;
-      const switched = await connection.switchSession(sessionId, { historyLoadMode: "deferred" });
+      const switched = await connection.switchSession(sessionId, { historyLoadMode: "paged" });
       if (switched.cancelled) {
         throw new Error(`Failed to resume session ${sessionId}`);
       }

@@ -7,7 +7,7 @@ use std::sync::Mutex as StdMutex;
 use devo_core::SessionConfig;
 use devo_core::SessionState;
 use devo_core::tools::ToolRegistry;
-use devo_protocol::native::ids::{SessionId, TurnId};
+use devo_protocol::native::ids::{ItemId, SessionId, TurnId};
 
 use crate::execution::PersistedTurnItem;
 use crate::replay_hydrate::ReplayedTurn;
@@ -46,6 +46,22 @@ pub(crate) struct ApprovalCacheSnapshot {
 pub(crate) struct DeferredItems {
     pub(crate) assistant: Option<(devo_protocol::native::ids::ItemId, u64, String)>,
     pub(crate) reasoning: Option<(devo_protocol::native::ids::ItemId, u64, String)>,
+}
+
+/// One turn's open text items. Only the event task appends or closes an item.
+/// A resubscribing client snapshots its text and cursor together.
+#[derive(Clone, Default)]
+pub(crate) struct LiveTextItems {
+    pub(crate) assistant: Option<LiveTextItem>,
+    pub(crate) reasoning: Option<LiveTextItem>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveTextItem {
+    pub(crate) id: ItemId,
+    pub(crate) seq: u64,
+    pub(crate) text: String,
+    pub(crate) next_chunk_index: u64,
 }
 
 use tokio::sync::Mutex as TokioMutex;

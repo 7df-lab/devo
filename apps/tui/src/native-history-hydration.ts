@@ -73,3 +73,44 @@ export function hydrateRunningText(state: StreamState, running: Array<Record<str
   }
   return prefixes;
 }
+
+export interface TextRecoverySnapshot {
+  item: Record<string, unknown>;
+  accumulated?: Array<{ channel: string; nextChunkIndex: number }>;
+}
+
+/** Live delivery starts before subscription/create returns. Reconcile only the
+ * chunks straddling that response, using the server's per-item cursor. */
+export class SubscriptionTextRecovery {
+  private pending?: Array<{ id: string; index: number; text: string }> = [];
+  private readonly covered = new Map<string, number>();
+
+  covers(delta: Record<string, unknown>): boolean {
+    const { itemId, chunkIndex } = delta;
+    if (typeof itemId !== "string" || typeof chunkIndex !== "number") return false;
+    this.pending?.push({ id: itemId, index: chunkIndex, text: String(delta.delta ?? "") });
+    return chunkIndex < (this.covered.get(itemId) ?? 0);
+  }
+
+  reconcile(state: StreamState, snapshots: TextRecoverySnapshot[], running: Record<string, unknown>[]): void {
+    const pending = this.pending ?? [];
+    this.pending = undefined;
+    const hydration = textHydrationState(state);
+    for (const snapshot of snapshots) {
+      const envelope = snapshot.item;
+      if (!running.includes(envelope)) continue;
+      const id = String(envelope.id);
+      if (hydration.completed.has(id)) continue;
+      const item = envelope.item as Record<string, unknown>;
+      const cursor = snapshot.accumulated?.find(channel => channel.channel === item.type)?.nextChunkIndex;
+      if (cursor === undefined || !Number.isSafeInteger(cursor) || cursor < 0) continue;
+      this.covered.set(id, cursor);
+      const accumulator = item.type === "reasoning" ? state.reasoningTextByItem : state.assistantTextByItem;
+      // Replace only the prefix shared by the snapshot and pre-response deltas.
+      const suffix = pending.filter(chunk => chunk.id === id && chunk.index >= cursor).map(chunk => chunk.text).join("");
+      accumulator.set(id, suffix);
+      hydration.baseKnown.delete(id);
+    }
+    hydrateRunningText(state, running);
+  }
+}
