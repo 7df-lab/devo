@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use devo_protocol::native::usage::UsageField;
 use devo_protocol::{ModelProfileKey, ModelRequest, StreamEvent, Usage};
 use devo_provider::ModelProviderSDK;
 use devo_provider::anthropic::AnthropicProvider;
@@ -91,6 +92,41 @@ impl Family {
     }
 }
 
+// Independent expected coverage when exactly the two primary counters were sent.
+fn primary_usage(input_tokens: usize, output_tokens: usize) -> Usage {
+    Usage {
+        input_tokens,
+        output_tokens,
+        reported: true,
+        unreported_fields: Some(vec![
+            UsageField::ReasoningTokens,
+            UsageField::CacheReadInputTokens,
+            UsageField::CacheCreationInputTokens,
+        ]),
+        ..Usage::default()
+    }
+}
+
+// Successful streams have one terminal event. Keep deltas separate from its snapshot.
+async fn stream_usage(
+    provider: &dyn ModelProviderSDK,
+    request: ModelRequest,
+) -> (Vec<Usage>, Usage) {
+    let mut stream = provider.completion_stream(request).await.expect("stream");
+    let mut samples = Vec::new();
+    while let Some(event) = stream.next().await {
+        match event.expect("stream event") {
+            StreamEvent::UsageDelta(usage) => samples.push(usage),
+            StreamEvent::MessageDone { response } => {
+                assert!(stream.next().await.is_none(), "events after MessageDone");
+                return (samples, response.usage);
+            }
+            _ => {}
+        }
+    }
+    panic!("stream ended before MessageDone")
+}
+
 #[tokio::test]
 async fn all_providers_distinguish_missing_placeholders_and_reported_zero() {
     for family in [
@@ -107,54 +143,33 @@ async fn all_providers_distinguish_missing_placeholders_and_reported_zero() {
                 Some(json!({"service_tier": "default"})),
                 Some(family.zero()),
             ] {
-                let expected = Usage {
-                    reported: usage.as_ref() == Some(&family.zero()),
-                    ..Usage::default()
-                }
-                .with_field_coverage(
-                    /*input_tokens*/ Some(0),
-                    /*output_tokens*/ Some(0),
-                );
+                let expected = if usage.as_ref() == Some(&family.zero()) {
+                    primary_usage(/*input_tokens*/ 0, /*output_tokens*/ 0)
+                } else {
+                    Usage::default()
+                };
                 let (body, content_type) = family.body(mode, usage.clone());
                 let (url, server) = serve(body, content_type).await;
                 let provider = family.provider(url);
-                match mode {
-                    Mode::Completion => {
-                        let response = provider.completion(request()).await.expect("completion");
-                        assert_eq!(response.usage, expected, "{family:?} {mode:?}: {usage:?}");
-                    }
+                let actual = match mode {
+                    Mode::Completion => provider.completion(request()).await.unwrap().usage,
                     Mode::Stream => {
-                        let mut stream =
-                            provider.completion_stream(request()).await.expect("stream");
-                        let mut samples = Vec::new();
-                        let mut done = None;
-                        while let Some(event) = stream.next().await {
-                            match event.expect("stream event") {
-                                StreamEvent::UsageDelta(usage) => samples.push(usage),
-                                StreamEvent::MessageDone { response } => {
-                                    done = Some(response.usage)
-                                }
-                                _ => {}
-                            }
-                        }
-                        assert_eq!(done, Some(expected.clone()), "{family:?}: {usage:?}");
-                        // Responses exposes its terminal sample in MessageDone;
-                        // other adapters also emit the normalized UsageDelta.
-                        let expected_samples =
-                            if expected.is_reported() && !matches!(family, Family::Responses) {
-                                if matches!(family, Family::Anthropic) {
-                                    vec![expected.clone(), expected.into_terminal_sample()]
-                                } else if matches!(family, Family::Chat) {
-                                    vec![expected.into_terminal_sample()]
-                                } else {
-                                    vec![expected]
-                                }
-                            } else {
-                                Vec::new()
-                            };
-                        assert_eq!(samples, expected_samples, "{family:?}: {usage:?}");
+                        let (samples, done) = stream_usage(provider.as_ref(), request()).await;
+                        let terminal = Usage {
+                            terminal_sample: true,
+                            ..expected.clone()
+                        };
+                        let deltas = match (expected.reported, family) {
+                            (false, _) | (true, Family::Responses) => Vec::new(),
+                            (true, Family::Anthropic) => vec![expected.clone(), terminal],
+                            (true, Family::Chat) => vec![terminal],
+                            (true, Family::Google) => vec![expected.clone()],
+                        };
+                        assert_eq!(samples, deltas, "{family:?}: {usage:?}");
+                        done
                     }
-                }
+                };
+                assert_eq!(actual, expected, "{family:?} {mode:?}: {usage:?}");
                 server.await.expect("server task");
             }
         }
@@ -186,96 +201,47 @@ async fn streaming_placeholders_do_not_erase_a_reported_sample() {
         };
         let (url, server) = serve(body, "text/event-stream").await;
         let provider = family.provider(url);
-        let mut stream = provider.completion_stream(request()).await.expect("stream");
-        let mut usage_events = Vec::new();
-        while let Some(event) = stream.next().await {
-            match event.expect("stream event") {
-                StreamEvent::UsageDelta(usage) => usage_events.push(usage),
-                StreamEvent::MessageDone { response } => usage_events.push(response.usage),
-                _ => {}
-            }
-        }
-        let expected = Usage {
-            reported: true,
-            input_tokens: 7,
-            output_tokens: 2,
-            ..Usage::default()
-        }
-        .with_field_coverage(
-            /*input_tokens*/ Some(0),
-            /*output_tokens*/ Some(0),
-        );
-        let delta = if matches!(family, Family::Anthropic) {
-            expected.clone()
-        } else {
-            expected.clone().into_terminal_sample()
+        let expected = primary_usage(/*input_tokens*/ 7, /*output_tokens*/ 2);
+        let delta = Usage {
+            terminal_sample: !matches!(family, Family::Anthropic),
+            ..expected.clone()
         };
-        assert_eq!(usage_events, vec![delta, expected], "{family:?}");
+        assert_eq!(
+            stream_usage(provider.as_ref(), request()).await,
+            (vec![delta], expected),
+            "{family:?}"
+        );
         server.await.expect("server task");
     }
 }
 
-#[tokio::test]
-async fn google_preserves_reported_totals_cache_and_thought_tokens() {
-    let usage = json!({
-        "promptTokenCount": 10, "candidatesTokenCount": 3,
-        "thoughtsTokenCount": 5, "cachedContentTokenCount": 2,
-        "totalTokenCount": 18
-    });
-    let (body, content_type) = Family::Google.body(Mode::Completion, Some(usage));
-    let (url, server) = serve(body, content_type).await;
-    let response = Family::Google
-        .provider(url)
-        .completion(request())
-        .await
-        .expect("completion");
-    assert_eq!(
-        response.usage,
-        Usage {
-            reported: true,
-            input_tokens: 10,
-            output_tokens: 3,
-            reasoning_output_tokens: Some(5),
-            cache_read_input_tokens: Some(2),
-            total_tokens: Some(18),
-            ..Usage::default()
-        }
-        .with_field_coverage(
-            /*input_tokens*/ Some(0),
-            /*output_tokens*/ Some(0)
-        )
-    );
-    server.await.expect("server task");
-}
-
-#[tokio::test]
-async fn failed_responses_emit_reported_usage_before_the_error() {
+async fn serve_failed_response() -> (String, tokio::task::JoinHandle<()>) {
     let failure = json!({"response": {
         "status": "failed", "usage": {"input_tokens": 7, "output_tokens": 2},
         "error": {"code": "server_error", "message": "failed after generation"}
     }});
-    let (url, server) = serve(
+    serve(
         format!("event: response.failed\ndata: {failure}\n\n"),
         "text/event-stream",
     )
-    .await;
+    .await
+}
+
+fn failed_usage() -> Usage {
+    Usage {
+        terminal_sample: true,
+        ..primary_usage(/*input_tokens*/ 7, /*output_tokens*/ 2)
+    }
+}
+
+#[tokio::test]
+async fn failed_responses_emit_reported_usage_before_the_error() {
+    let (url, server) = serve_failed_response().await;
     let provider = Family::Responses.provider(url);
     let mut stream = provider.completion_stream(request()).await.expect("stream");
     assert_eq!(
         stream.next().await.expect("usage").expect("usage sample"),
-        StreamEvent::UsageDelta(
-            Usage {
-                reported: true,
-                terminal_sample: true,
-                input_tokens: 7,
-                output_tokens: 2,
-                ..Usage::default()
-            }
-            .with_field_coverage(
-                /*input_tokens*/ Some(0),
-                /*output_tokens*/ Some(0)
-            )
-        )
+        StreamEvent::UsageDelta(failed_usage())
     );
     assert!(stream.next().await.expect("terminal error").is_err());
     assert!(stream.next().await.is_none());
@@ -339,7 +305,6 @@ async fn serve(body: String, content_type: &'static str) -> (String, tokio::task
 
 #[tokio::test]
 async fn partial_payloads_preserve_unknown_primary_fields_independently_from_total() {
-    use devo_protocol::native::usage::UsageField;
     for family in [
         Family::Chat,
         Family::Responses,
@@ -367,16 +332,7 @@ async fn partial_payloads_preserve_unknown_primary_fields_independently_from_tot
                 let provider = family.provider(url);
                 let usage = match mode {
                     Mode::Completion => provider.completion(request()).await.unwrap().usage,
-                    Mode::Stream => {
-                        let mut stream = provider.completion_stream(request()).await.unwrap();
-                        let mut done = None;
-                        while let Some(event) = stream.next().await {
-                            if let StreamEvent::MessageDone { response } = event.unwrap() {
-                                done = Some(response.usage);
-                            }
-                        }
-                        done.unwrap()
-                    }
+                    Mode::Stream => stream_usage(provider.as_ref(), request()).await.1,
                 };
                 assert!(usage.is_reported());
                 let expected = UsageField::ALL
@@ -400,57 +356,46 @@ async fn partial_payloads_preserve_unknown_primary_fields_independently_from_tot
 
 #[tokio::test]
 async fn anthropic_stream_fills_primary_coverage_without_erasing_start_fields() {
-    use devo_protocol::native::usage::UsageField;
     let body = concat!(
         "event: message_start\ndata: {\"message\":{\"id\":\"x\",\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":0}}}\n\n",
         "event: message_delta\ndata: {\"usage\":{\"output_tokens\":0}}\n\n",
         "event: message_stop\ndata: {}\n\n"
     );
     let (url, server) = serve(body.to_string(), "text/event-stream").await;
-    let mut events = Family::Anthropic
-        .provider(url)
-        .completion_stream(request())
-        .await
-        .unwrap();
-    let mut samples = Vec::new();
-    while let Some(event) = events.next().await {
-        match event.unwrap() {
-            StreamEvent::UsageDelta(usage) => samples.push(usage),
-            StreamEvent::MessageDone { response } => samples.push(response.usage),
-            _ => {}
-        }
-    }
-    assert_eq!(
-        samples[0].unreported_fields,
-        Some(vec![
+    let provider = Family::Anthropic.provider(url);
+    let start = Usage {
+        reported: true,
+        input_tokens: 5,
+        cache_read_input_tokens: Some(0),
+        unreported_fields: Some(vec![
             UsageField::OutputTokens,
             UsageField::ReasoningTokens,
             UsageField::CacheCreationInputTokens,
-            UsageField::TotalTokens
-        ])
-    );
-    assert_eq!(
-        samples[1].unreported_fields,
-        Some(vec![
+            UsageField::TotalTokens,
+        ]),
+        ..Usage::default()
+    };
+    let done = Usage {
+        unreported_fields: Some(vec![
             UsageField::ReasoningTokens,
-            UsageField::CacheCreationInputTokens
-        ])
+            UsageField::CacheCreationInputTokens,
+        ]),
+        ..start.clone()
+    };
+    let delta = Usage {
+        terminal_sample: true,
+        ..done.clone()
+    };
+    assert_eq!(
+        stream_usage(provider.as_ref(), request()).await,
+        (vec![start, delta], done)
     );
-    assert_eq!(samples[1], samples[2].clone().into_terminal_sample());
     server.await.unwrap();
 }
 
 #[tokio::test]
 async fn completion_observer_preserves_usage_when_responses_fails() {
-    let failure = json!({"response": {
-        "status": "failed", "usage": {"input_tokens": 7, "output_tokens": 2},
-        "error": {"code": "server_error", "message": "failed after generation"}
-    }});
-    let (url, server) = serve(
-        format!("event: response.failed\ndata: {failure}\n\n"),
-        "text/event-stream",
-    )
-    .await;
+    let (url, server) = serve_failed_response().await;
     let samples = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&samples);
     let result = Family::Responses
@@ -461,22 +406,7 @@ async fn completion_observer_preserves_usage_when_responses_fails() {
         )
         .await;
     assert!(result.is_err());
-    assert_eq!(
-        *samples.lock().unwrap(),
-        vec![
-            Usage {
-                reported: true,
-                terminal_sample: true,
-                input_tokens: 7,
-                output_tokens: 2,
-                ..Usage::default()
-            }
-            .with_field_coverage(
-                /*input_tokens*/ Some(7),
-                /*output_tokens*/ Some(2)
-            )
-        ]
-    );
+    assert_eq!(*samples.lock().unwrap(), vec![failed_usage()]);
     server.await.unwrap();
 }
 
@@ -497,19 +427,13 @@ async fn completion_observer_reports_each_responses_sample_and_final_snapshot() 
         )
         .await
         .unwrap();
-    let expected = [1, 2]
-        .into_iter()
-        .map(|output_tokens| {
-            Usage {
-                reported: true,
-                terminal_sample: output_tokens == 1,
-                input_tokens: 7,
-                output_tokens,
-                ..Usage::default()
-            }
-            .with_field_coverage(/*input_tokens*/ Some(7), Some(output_tokens))
-        })
-        .collect::<Vec<_>>();
+    let expected = vec![
+        Usage {
+            terminal_sample: true,
+            ..primary_usage(/*input_tokens*/ 7, /*output_tokens*/ 1)
+        },
+        primary_usage(/*input_tokens*/ 7, /*output_tokens*/ 2),
+    ];
     assert_eq!(*samples.lock().unwrap(), expected);
     assert_eq!(response.usage, expected[1]);
     server.await.unwrap();
@@ -536,25 +460,36 @@ async fn completion_observer_keeps_default_adapters_and_unknown_usage_compatible
                 )
                 .await
                 .unwrap();
-            let expected = if usage.is_some() {
-                vec![response.usage]
-            } else {
-                Vec::new()
-            };
-            assert_eq!(*samples.lock().unwrap(), expected, "{family:?}");
+            let expected =
+                usage.map(|_| primary_usage(/*input_tokens*/ 0, /*output_tokens*/ 0));
+            assert_eq!(
+                response.usage,
+                expected.clone().unwrap_or_default(),
+                "{family:?}"
+            );
+            assert_eq!(
+                *samples.lock().unwrap(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{family:?}"
+            );
             server.await.unwrap();
         }
     }
 }
 
 #[tokio::test]
-async fn google_marks_total_unknown_when_thoughts_have_no_provider_total() {
-    use devo_protocol::native::usage::UsageField;
-    for thoughts in [0, 5] {
-        let payload = json!({
+async fn google_thoughts_and_cache_do_not_imply_a_reported_total() {
+    for (thoughts, total) in [(0, None), (5, None), (5, Some(18)), (0, Some(13))] {
+        let mut payload = json!({
             "promptTokenCount": 10, "candidatesTokenCount": 3,
             "thoughtsTokenCount": thoughts, "cachedContentTokenCount": 2
         });
+        let mut missing = vec![UsageField::CacheCreationInputTokens];
+        if let Some(value) = total {
+            payload["totalTokenCount"] = json!(value);
+        } else {
+            missing.push(UsageField::TotalTokens);
+        }
         let (body, content_type) = Family::Google.body(Mode::Completion, Some(payload));
         let (url, server) = serve(body, content_type).await;
         let response = Family::Google
@@ -570,10 +505,8 @@ async fn google_marks_total_unknown_when_thoughts_have_no_provider_total() {
                 output_tokens: 3,
                 reasoning_output_tokens: Some(thoughts),
                 cache_read_input_tokens: Some(2),
-                unreported_fields: Some(vec![
-                    UsageField::CacheCreationInputTokens,
-                    UsageField::TotalTokens
-                ]),
+                total_tokens: total,
+                unreported_fields: Some(missing),
                 ..Usage::default()
             }
         );
@@ -598,15 +531,7 @@ async fn routed_completion_observer_preserves_failed_responses_usage() {
         Routing::MultiDefault,
         Routing::MultiConnection,
     ] {
-        let failure = json!({"response": {
-            "status": "failed", "usage": {"input_tokens": 7, "output_tokens": 2},
-            "error": {"code": "server_error", "message": "failed after generation"}
-        }});
-        let (url, server) = serve(
-            format!("event: response.failed\ndata: {failure}\n\n"),
-            "text/event-stream",
-        )
-        .await;
+        let (url, server) = serve_failed_response().await;
         let provider = Arc::new(OpenAIResponsesProvider::new(url));
         let connection = ProviderRoute::connection_model(
             "selected",
@@ -641,113 +566,67 @@ async fn routed_completion_observer_preserves_failed_responses_usage() {
         assert!(result.is_err(), "{routing:?}");
         assert_eq!(
             *samples.lock().unwrap(),
-            vec![
-                Usage {
-                    reported: true,
-                    terminal_sample: true,
-                    input_tokens: 7,
-                    output_tokens: 2,
-                    ..Usage::default()
-                }
-                .with_field_coverage(
-                    /*input_tokens*/ Some(7),
-                    /*output_tokens*/ Some(2)
-                )
-            ],
+            vec![failed_usage()],
             "{routing:?}"
         );
         server.await.unwrap();
     }
 }
 
-async fn initial_zero_without_terminal_usage(family: Family, explicit_final_zero: bool) {
-    let zero = family.zero();
-    let body = match family {
-        Family::Chat => format!(
-            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"id":"initial-zero","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":zero}),
-            json!({"id":"initial-zero","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}),
-        ),
-        Family::Responses => format!(
-            "event: response.in_progress\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
-            json!({"type":"response.in_progress","usage":zero,"response":{"id":"initial-zero","status":"in_progress"}}),
-            json!({"response":{"id":"initial-zero","status":"completed","output":[]}}),
-        ),
-        Family::Anthropic => format!(
-            "event: message_start\ndata: {}\n\nevent: message_delta\ndata: {}\n\nevent: message_stop\ndata: {{}}\n\n",
-            json!({"message":{"id":"initial-zero","content":[],"stop_reason":null,"usage":zero}}),
-            json!({"delta":{"stop_reason":"end_turn"}}),
-        ),
-        Family::Google => unreachable!(),
-    };
-    let body = if explicit_final_zero {
-        match family {
-            Family::Chat => body.replace(
-                "data: [DONE]",
-                &format!(
-                    "data: {}\n\ndata: [DONE]",
-                    json!({"choices":[],"usage":family.zero()})
-                ),
-            ),
-            Family::Responses => body.replace(
-                "\"status\":\"completed\"",
-                &format!("\"status\":\"completed\",\"usage\":{}", family.zero()),
-            ),
-            Family::Anthropic => body.replace(
-                "event: message_stop",
-                &format!(
-                    "event: message_delta\ndata: {}\n\nevent: message_stop",
-                    json!({"usage":family.zero()})
-                ),
-            ),
-            Family::Google => unreachable!(),
-        }
-    } else {
-        body
-    };
-    let (url, server) = serve(body, "text/event-stream").await;
-    let provider = family.provider(url);
-    let mut stream = provider.completion_stream(request()).await.expect("stream");
-    let mut done = None;
-    while let Some(event) = stream.next().await {
-        if let StreamEvent::MessageDone { response } = event.expect("event") {
-            done = Some(response.usage);
-        }
-    }
-    if explicit_final_zero {
-        let usage = done.expect("final usage");
-        assert!(
-            usage.is_reported(),
-            "{family:?}: explicit final zero is authoritative"
-        );
-        assert_eq!(usage.display_total_tokens(), 0);
-    } else {
-        assert_eq!(
-            done,
-            Some(Usage::default()),
-            "{family:?}: initial zero is not a terminal measurement"
-        );
-    }
-    server.await.expect("server");
-}
-
 #[tokio::test]
-async fn chat_initial_zero_without_terminal_usage_is_unknown() {
-    initial_zero_without_terminal_usage(Family::Chat, false).await;
-}
-#[tokio::test]
-async fn responses_initial_zero_without_terminal_usage_is_unknown() {
-    initial_zero_without_terminal_usage(Family::Responses, false).await;
-}
-#[tokio::test]
-async fn anthropic_initial_zero_without_terminal_usage_is_unknown() {
-    initial_zero_without_terminal_usage(Family::Anthropic, false).await;
-}
-
-#[tokio::test]
-async fn explicit_terminal_zero_after_initial_placeholder_remains_reported() {
+async fn provisional_zero_only_counts_when_confirmed_by_a_terminal_sample() {
     for family in [Family::Chat, Family::Responses, Family::Anthropic] {
-        initial_zero_without_terminal_usage(family, true).await;
+        let zero = family.zero();
+        for terminal in [None, Some(&zero)] {
+            let body = match family {
+                Family::Chat => {
+                    let mut body = format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({"id":"initial-zero","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":zero}),
+                        json!({"id":"initial-zero","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}),
+                    );
+                    if let Some(usage) = terminal {
+                        let sample = json!({"choices":[],"usage":usage});
+                        body.push_str(&format!("data: {sample}\n\n"));
+                    }
+                    body + "data: [DONE]\n\n"
+                }
+                Family::Responses => {
+                    let mut end =
+                        json!({"response":{"id":"initial-zero","status":"completed","output":[]}});
+                    if let Some(usage) = terminal {
+                        end["response"]["usage"] = usage.clone();
+                    }
+                    format!(
+                        "event: response.in_progress\ndata: {}\n\nevent: response.completed\ndata: {end}\n\n",
+                        json!({"type":"response.in_progress","usage":zero,"response":{"id":"initial-zero","status":"in_progress"}})
+                    )
+                }
+                Family::Anthropic => {
+                    let mut body = format!(
+                        "event: message_start\ndata: {}\n\nevent: message_delta\ndata: {}\n\n",
+                        json!({"message":{"id":"initial-zero","content":[],"stop_reason":null,"usage":zero}}),
+                        json!({"delta":{"stop_reason":"end_turn"}}),
+                    );
+                    if let Some(usage) = terminal {
+                        let sample = json!({"usage":usage});
+                        body.push_str(&format!("event: message_delta\ndata: {sample}\n\n"));
+                    }
+                    body + "event: message_stop\ndata: {}\n\n"
+                }
+                Family::Google => unreachable!("Google uses a synthetic stream"),
+            };
+            let (url, server) = serve(body, "text/event-stream").await;
+            let provider = family.provider(url);
+            let (_, done) = stream_usage(provider.as_ref(), request()).await;
+            let expected = terminal
+                .map(|_| primary_usage(/*input_tokens*/ 0, /*output_tokens*/ 0))
+                .unwrap_or_default();
+            assert_eq!(done, expected, "{family:?}: {terminal:?}");
+            assert_eq!(done.is_reported(), terminal.is_some());
+            assert_eq!(done.display_total_tokens(), 0);
+            server.await.unwrap();
+        }
     }
 }
 
@@ -817,23 +696,12 @@ async fn nonselected_chat_choice_finish_does_not_authorize_placeholder_zero() {
         let (url, server) = serve(body, "text/event-stream").await;
         let mut request = request();
         request.extra_body = Some(json!({"n":2}));
-        let mut stream = Family::Chat
-            .provider(url)
-            .completion_stream(request)
-            .await
-            .unwrap();
-        let mut samples = Vec::new();
-        let mut done = None;
-        while let Some(event) = stream.next().await {
-            match event.unwrap() {
-                StreamEvent::UsageDelta(usage) => samples.push(usage),
-                StreamEvent::MessageDone { response } => done = Some(response.usage),
-                _ => {}
-            }
-        }
+        let provider = Family::Chat.provider(url);
+        let (samples, done) = stream_usage(provider.as_ref(), request).await;
         assert_eq!(samples.len(), 2);
         assert!(!samples[1].terminal_sample);
-        assert_eq!(done.unwrap().display_total_tokens(), 9);
+        assert_eq!(done, primary_usage(/*input_tokens*/ 7, /*output_tokens*/ 2));
+        assert_eq!(done.display_total_tokens(), 9);
         server.await.unwrap();
     }
 }

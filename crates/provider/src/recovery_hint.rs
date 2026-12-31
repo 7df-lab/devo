@@ -160,41 +160,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_timeout_maps_to_network_hint() {
-        let error = ProviderError::ProviderTimeoutError {
+    fn structured_hints_take_precedence_over_conflicting_wrapper_text() {
+        use ProviderError::*;
+        let provider_name = Some("openai".to_owned());
+        let timeout = ProviderTimeoutError {
             message: "idle".into(),
-            provider_name: Some("openai".into()),
+            provider_name: provider_name.clone(),
         };
-        assert_eq!(error.recovery_hint(), Some(NETWORK_PROXY_HINT));
-    }
-
-    #[test]
-    fn authentication_maps_to_auth_hint() {
-        let error = ProviderError::AuthenticationError {
+        let auth = AuthenticationError {
             message: "bad key".into(),
-            provider_name: Some("openai".into()),
+            provider_name,
             status_code: Some(401),
         };
-        assert_eq!(error.recovery_hint(), Some(AUTH_HINT));
-    }
-
-    #[test]
-    fn model_not_found_maps_to_model_hint() {
-        let error = ProviderError::ModelNotFoundError {
+        let missing = ModelNotFoundError {
             message: "missing".into(),
             model_name: Some("gpt-test".into()),
         };
-        assert_eq!(error.recovery_hint(), Some(MODEL_NOT_FOUND_HINT));
-    }
-
-    #[test]
-    fn rate_limit_has_no_hint() {
-        let error = ProviderError::RateLimitError {
+        let limited = RateLimitError {
             message: "slow down".into(),
             retry_after_seconds: Some(30),
             provider_name: None,
         };
-        assert_eq!(error.recovery_hint(), None);
+        for (error, hint, context) in [
+            (timeout, Some(NETWORK_PROXY_HINT), "HTTP 401"),
+            (auth, Some(AUTH_HINT), "request timed out"),
+            (missing, Some(MODEL_NOT_FOUND_HINT), "HTTP 403"),
+            (limited, None, "HTTP 401"),
+        ] {
+            assert_eq!(error.recovery_hint(), hint);
+            let wrapped = anyhow::Error::new(error).context(context);
+            assert_eq!(recovery_hint_for_anyhow(&wrapped).as_deref(), hint);
+        }
     }
 
     #[test]

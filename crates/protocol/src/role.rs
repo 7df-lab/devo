@@ -67,15 +67,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_role_parses_case_insensitive_trimmed_values() {
-        assert_eq!(
-            " ASSISTANT ".parse::<RequestRole>(),
-            Ok(RequestRole::Assistant)
-        );
-        assert_eq!(
-            "developer".parse::<RequestRole>(),
-            Ok(RequestRole::Developer)
-        );
+    fn request_roles_accept_case_and_whitespace_but_emit_canonical_names() {
+        for (role, name) in [
+            (RequestRole::System, "system"),
+            (RequestRole::Developer, "developer"),
+            (RequestRole::User, "user"),
+            (RequestRole::Assistant, "assistant"),
+            (RequestRole::Tool, "tool"),
+            (RequestRole::Function, "function"),
+        ] {
+            let padded = format!(" {} ", name.to_ascii_uppercase());
+            assert_eq!(name.parse::<RequestRole>(), Ok(role));
+            assert_eq!(padded.parse::<RequestRole>(), Ok(role));
+            assert_eq!(role.as_str(), name);
+            assert_eq!(role.to_string(), name);
+            assert_eq!(serde_json::to_value(role).unwrap(), serde_json::json!(name));
+        }
     }
 
     #[test]

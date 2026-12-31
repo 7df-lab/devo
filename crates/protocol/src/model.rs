@@ -792,86 +792,18 @@ impl From<&Model> for ModelCatalogEntry {
 
 #[cfg(test)]
 mod tests {
-    use crate::ReasoningVariant;
-    use crate::ReasoningVariantConfig;
-    use crate::RequestRole;
+    use super::*;
+    use crate::{ReasoningVariant, ReasoningVariantConfig};
     use pretty_assertions::assert_eq;
-
-    use super::InputModality;
-    use super::Model;
-    use super::ModelCatalog;
-    use super::ModelError;
-    use super::ProviderWireApi;
-    use super::ReasoningCapability;
-    use super::ReasoningEffort;
-    use super::ReasoningImplementation;
-    use super::TruncationPolicyConfig;
-
-    struct TestCatalog {
-        models: Vec<Model>,
-    }
-
-    impl ModelCatalog for TestCatalog {
-        fn list_visible(&self) -> Vec<&Model> {
-            self.models.iter().collect()
-        }
-
-        fn get(&self, slug: &str) -> Option<&Model> {
-            self.models.iter().find(|model| model.slug == slug)
-        }
-
-        fn resolve_for_turn(&self, requested: Option<&str>) -> Result<&Model, ModelError> {
-            if let Some(slug) = requested {
-                return self.get(slug).ok_or_else(|| ModelError::ModelNotFound {
-                    slug: slug.to_string(),
-                });
-            }
-            self.list_visible()
-                .into_iter()
-                .next()
-                .ok_or(ModelError::NoVisibleModels)
-        }
-    }
+    use serde_json::json;
 
     fn model(slug: &str) -> Model {
         Model {
             slug: slug.into(),
             display_name: slug.into(),
-            provider: ProviderWireApi::OpenAIChatCompletions,
-            description: None,
-            reasoning_capability: ReasoningCapability::Unsupported,
-            reasoning: None,
-            thinking_level_map: None,
-            default_reasoning_effort: Some(ReasoningEffort::Medium),
-            default_reasoning_selection: None,
-            reasoning_implementation: None,
-            catalog_variants: Default::default(),
-            base_instructions: String::new(),
-            context_window: 200_000,
-            effective_context_window_percent: None,
-            truncation_policy: TruncationPolicyConfig {
-                mode: crate::TruncationMode::Tokens,
-                limit: 10000,
-            },
-            input_modalities: vec![InputModality::Text],
-            supports_image_detail_original: false,
-            channel: None,
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            max_tokens: None,
+            truncation_policy: TruncationPolicyConfig::tokens(10_000),
+            ..Model::default()
         }
-    }
-
-    #[test]
-    fn resolve_for_turn_honors_requested_slug() {
-        let catalog = TestCatalog {
-            models: vec![model("test")],
-        };
-        let resolved = catalog
-            .resolve_for_turn(Some("test"))
-            .expect("resolve explicit");
-        assert_eq!(resolved.slug, "test");
     }
 
     #[test]
@@ -889,8 +821,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_wire_api_as_str_returns_canonical_values() {
-        for (wire_api, expected) in [
+    fn provider_wire_names_agree_across_config_display_and_json() {
+        for (api, name) in [
             (
                 ProviderWireApi::OpenAIChatCompletions,
                 "openai_chat_completions",
@@ -899,83 +831,68 @@ mod tests {
             (ProviderWireApi::AnthropicMessages, "anthropic_messages"),
             (ProviderWireApi::GoogleGenerativeAi, "google_generative_ai"),
         ] {
-            assert_eq!(wire_api.as_str(), expected);
-        }
-    }
-
-    #[test]
-    fn provider_wire_api_as_str_matches_serialized_values() {
-        for wire_api in [
-            ProviderWireApi::OpenAIChatCompletions,
-            ProviderWireApi::OpenAIResponses,
-            ProviderWireApi::AnthropicMessages,
-            ProviderWireApi::GoogleGenerativeAi,
-        ] {
+            let converted: &'static str = api.into();
+            assert_eq!(api.as_str(), name);
+            assert_eq!(converted, name);
+            assert_eq!(api.to_string(), name);
+            assert_eq!(serde_json::to_value(api).unwrap(), json!(name));
             assert_eq!(
-                serde_json::to_value(wire_api).expect("serialize wire api"),
-                serde_json::Value::String(wire_api.as_str().to_string())
+                serde_json::from_value::<ProviderWireApi>(json!(name)).unwrap(),
+                api
             );
         }
     }
 
     #[test]
-    fn provider_wire_api_display_and_from_use_canonical_values() {
-        for (wire_api, expected) in [
-            (
-                ProviderWireApi::OpenAIChatCompletions,
-                "openai_chat_completions",
-            ),
-            (ProviderWireApi::OpenAIResponses, "openai_responses"),
-            (ProviderWireApi::AnthropicMessages, "anthropic_messages"),
-            (ProviderWireApi::GoogleGenerativeAi, "google_generative_ai"),
-        ] {
-            let converted: &'static str = wire_api.into();
-
-            assert_eq!(wire_api.to_string(), expected);
-            assert_eq!(converted, expected);
+    fn disabled_reasoning_and_a_disabled_toggle_have_distinct_wire_requests() {
+        let unsupported = model("test");
+        assert_eq!(
+            unsupported.resolve_reasoning_effort_selection(Some("enabled")),
+            ResolvedReasoningRequest {
+                request_model: "test".into(),
+                ..Default::default()
+            }
+        );
+        let mut toggle = model("glm-5.1");
+        toggle.reasoning_capability = ReasoningCapability::Toggle;
+        for off in ["disabled", "off"] {
+            assert_eq!(
+                toggle.resolve_reasoning_effort_selection(Some(off)),
+                ResolvedReasoningRequest {
+                    request_model: "glm-5.1".into(),
+                    request_thinking: Some("disabled".into()),
+                    ..Default::default()
+                }
+            );
         }
     }
 
     #[test]
-    fn resolve_reasoning_effort_selection_disables_request_thinking_when_capability_is_disabled() {
-        let preset = model("test");
-
-        let resolved = preset.resolve_reasoning_effort_selection(Some("enabled"));
-
-        assert_eq!(resolved.request_model, "test");
-        assert_eq!(resolved.request_thinking, None);
-        assert_eq!(resolved.effective_reasoning_effort, None);
-    }
-
-    #[test]
-    fn resolve_reasoning_effort_selection_uses_request_parameter_for_toggle_models() {
-        let mut preset = model("glm-5.1");
-        preset.reasoning_capability = ReasoningCapability::Toggle;
-
-        let resolved = preset.resolve_reasoning_effort_selection(Some("disabled"));
-
-        assert_eq!(resolved.request_model, "glm-5.1");
-        assert_eq!(resolved.request_thinking, Some(String::from("disabled")));
-        assert_eq!(resolved.effective_reasoning_effort, None);
-    }
-
-    #[test]
-    fn resolve_reasoning_effort_selection_snaps_effort_for_level_models() {
+    fn sparse_effort_levels_snap_up_then_fall_back_to_the_highest_level() {
+        use ReasoningEffort::{High, Low};
         let mut preset = model("o-model");
-        preset.reasoning_capability = ReasoningCapability::Levels(vec![
-            ReasoningEffort::Low.into(),
-            ReasoningEffort::High.into(),
-        ]);
-        preset.default_reasoning_effort = Some(ReasoningEffort::Low);
-
-        let resolved = preset.resolve_reasoning_effort_selection(Some("medium"));
-
-        assert_eq!(resolved.request_model, "o-model");
-        assert_eq!(resolved.request_thinking, Some(String::from("high")));
-        assert_eq!(
-            resolved.effective_reasoning_effort,
-            Some(ReasoningEffort::High)
-        );
+        preset.reasoning_capability = ReasoningCapability::Levels(vec![Low.into(), High.into()]);
+        preset.default_reasoning_effort = Some(Low);
+        for (selection, wire, effort) in [
+            ("minimal", "low", Low),
+            ("low", "low", Low),
+            ("medium", "high", High),
+            ("high", "high", High),
+            ("xhigh", "high", High),
+            ("max", "high", High),
+        ] {
+            assert_eq!(
+                preset.resolve_reasoning_effort_selection(Some(selection)),
+                ResolvedReasoningRequest {
+                    request_model: "o-model".into(),
+                    request_thinking: Some(wire.into()),
+                    request_reasoning_effort: Some(effort),
+                    effective_reasoning_effort: Some(effort),
+                    extra_body: None,
+                },
+                "{selection}"
+            );
+        }
     }
 
     #[test]
@@ -1017,26 +934,24 @@ mod tests {
             ]));
         preset.default_reasoning_effort = Some(ReasoningEffort::High);
 
-        let enabled = preset.resolve_reasoning_effort_selection(Some("enabled"));
-        assert_eq!(enabled.request_thinking, Some(String::from("enabled")));
-        assert_eq!(
-            enabled.request_reasoning_effort,
-            Some(ReasoningEffort::High)
-        );
-        assert_eq!(
-            enabled.effective_reasoning_effort,
-            Some(ReasoningEffort::High)
-        );
-
-        let max = preset.resolve_reasoning_effort_selection(Some("max"));
-        assert_eq!(max.request_thinking, Some(String::from("enabled")));
-        assert_eq!(max.request_reasoning_effort, Some(ReasoningEffort::Max));
-        assert_eq!(max.effective_reasoning_effort, Some(ReasoningEffort::Max));
-
-        let disabled = preset.resolve_reasoning_effort_selection(Some("disabled"));
-        assert_eq!(disabled.request_thinking, Some(String::from("disabled")));
-        assert_eq!(disabled.request_reasoning_effort, None);
-        assert_eq!(disabled.effective_reasoning_effort, None);
+        for (selection, wire, effort) in [
+            ("enabled", "enabled", Some(ReasoningEffort::High)),
+            ("max", "enabled", Some(ReasoningEffort::Max)),
+            ("disabled", "disabled", None),
+            ("off", "disabled", None),
+        ] {
+            assert_eq!(
+                preset.resolve_reasoning_effort_selection(Some(selection)),
+                ResolvedReasoningRequest {
+                    request_model: "deepseek-v4".into(),
+                    request_thinking: Some(wire.into()),
+                    request_reasoning_effort: effort,
+                    effective_reasoning_effort: effort,
+                    extra_body: None,
+                },
+                "{selection}"
+            );
+        }
     }
 
     #[test]
@@ -1059,40 +974,35 @@ mod tests {
             ]));
         levels_with_off.default_reasoning_effort = Some(ReasoningEffort::High);
 
-        for preset in [toggle, levels, levels_with_off] {
-            let absent = preset.resolve_reasoning_effort_selection(None);
-
-            assert_eq!(
-                preset.resolve_reasoning_effort_selection(Some("default")),
-                absent
-            );
-            assert_eq!(
-                preset.resolve_reasoning_effort_selection(Some("  ")),
-                absent
-            );
-        }
-    }
-
-    #[test]
-    fn model_default_reasoning_selection_preserves_toggle_off() {
-        let mut model = model("toggle-model");
-        model.reasoning_capability = ReasoningCapability::Toggle;
-        model.default_reasoning_selection = Some("disabled".to_string());
-
+        let mut disabled = toggle.clone();
+        disabled.default_reasoning_selection = Some("disabled".into());
         assert_eq!(
-            model.default_reasoning_effort_selection(),
-            Some("off".to_string())
+            disabled.default_reasoning_effort_selection().as_deref(),
+            Some("off")
         );
-        assert_eq!(
-            model.resolve_reasoning_effort_selection(None),
-            crate::ResolvedReasoningRequest {
-                request_model: "toggle-model".to_string(),
-                request_thinking: Some("disabled".to_string()),
-                request_reasoning_effort: None,
-                effective_reasoning_effort: None,
+        let high = Some(ReasoningEffort::High);
+        for (preset, thinking, request, effective) in [
+            (toggle, "enabled", None, Some(ReasoningEffort::Medium)),
+            (disabled, "disabled", None, None),
+            (levels, "high", high, high),
+            (levels_with_off, "enabled", high, high),
+        ] {
+            let expected = ResolvedReasoningRequest {
+                request_model: preset.slug.clone(),
+                request_thinking: Some(thinking.into()),
+                request_reasoning_effort: request,
+                effective_reasoning_effort: effective,
                 extra_body: None,
+            };
+            for selection in [None, Some("default"), Some("  "), Some(" Default ")] {
+                assert_eq!(
+                    preset.resolve_reasoning_effort_selection(selection),
+                    expected,
+                    "{} with {selection:?}",
+                    preset.slug
+                );
             }
-        );
+        }
     }
 
     #[test]
@@ -1192,71 +1102,57 @@ mod tests {
         assert_eq!(resolved.request_thinking, None);
     }
 
-    use super::*;
-    use serde_json::json;
-
     #[test]
-    fn tool_definition_serde_roundtrip() {
-        let def = ToolDefinition {
-            name: "bash".into(),
-            description: "run commands".into(),
-            input_schema: json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
-            output_schema: None,
-        };
-        let json = serde_json::to_string(&def).unwrap();
-        let deserialized: ToolDefinition = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.name, "bash");
-        assert_eq!(deserialized.description, "run commands");
+    fn tool_definition_preserves_schema_and_omits_absent_output() {
+        let wire = json!({
+            "name":"bash", "description":"run commands",
+            "input_schema":{"type":"object","properties":{"cmd":{"type":"string"}}}
+        });
+        let def: ToolDefinition = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(def.name, "bash");
+        assert_eq!(def.description, "run commands");
+        assert_eq!(def.input_schema, wire["input_schema"]);
+        assert_eq!(def.output_schema, None);
+        assert_eq!(serde_json::to_value(def).unwrap(), wire);
     }
 
     #[test]
-    fn request_content_text_serde() {
-        let content = RequestContent::Text {
-            text: "hello".into(),
-        };
-        let json = serde_json::to_string(&content).unwrap();
-        assert!(json.contains(r#""type":"text""#));
-        let deserialized: RequestContent = serde_json::from_str(&json).unwrap();
-        match deserialized {
-            RequestContent::Text { text } => assert_eq!(text, "hello"),
-            _ => panic!("expected Text"),
-        }
-    }
-
-    #[test]
-    fn request_content_reasoning_serde() {
-        let content = RequestContent::Reasoning {
-            text: "hello".into(),
-        };
-        let json = serde_json::to_string(&content).unwrap();
-        assert!(json.contains(r#""type":"reasoning""#));
-        let deserialized: RequestContent = serde_json::from_str(&json).unwrap();
-        match deserialized {
-            RequestContent::Reasoning { text } => assert_eq!(text, "hello"),
-            _ => panic!("expected Reasoning"),
-        }
-    }
-
-    #[test]
-    fn request_content_tool_result_skips_none_error() {
-        let content = RequestContent::ToolResult {
-            tool_use_id: "t1".into(),
-            content: "ok".into(),
-            is_error: None,
-        };
-        let json = serde_json::to_string(&content).unwrap();
-        assert!(!json.contains("is_error"));
-    }
-
-    #[test]
-    fn request_content_tool_result_includes_error() {
-        let content = RequestContent::ToolResult {
-            tool_use_id: "t1".into(),
-            content: "failed".into(),
-            is_error: Some(true),
-        };
-        let json = serde_json::to_string(&content).unwrap();
-        assert!(json.contains("is_error"));
+    fn request_content_tags_and_optional_error_flags_are_bidirectional() {
+        let content = vec![
+            RequestContent::Text {
+                text: "hello".into(),
+            },
+            RequestContent::Reasoning {
+                text: "hello".into(),
+            },
+            RequestContent::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "ok".into(),
+                is_error: None,
+            },
+            RequestContent::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "ok".into(),
+                is_error: Some(false),
+            },
+            RequestContent::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "failed".into(),
+                is_error: Some(true),
+            },
+        ];
+        let wire = json!([
+            {"type":"text","text":"hello"},
+            {"type":"reasoning","text":"hello"},
+            {"type":"tool_result","tool_use_id":"t1","content":"ok"},
+            {"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false},
+            {"type":"tool_result","tool_use_id":"t1","content":"failed","is_error":true}
+        ]);
+        assert_eq!(serde_json::to_value(&content).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Vec<RequestContent>>(wire).unwrap(),
+            content
+        );
     }
 
     #[test]
@@ -1277,62 +1173,47 @@ mod tests {
             reasoning_effort: None,
             extra_body: None,
         };
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("model_slug"));
-        assert!(!json.contains("tools"));
-        assert!(!json.contains("temperature"));
-        let deserialized: ModelRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.model_slug, ModelProfileKey::Generic);
-        assert_eq!(deserialized.model, "claude-sonnet-4-20250514");
-        assert_eq!(deserialized.messages.len(), 1);
+        let wire = json!({
+            "model": "claude-sonnet-4-20250514",
+            "system": "You are helpful.",
+            "messages": [{"role":"user","content":[{"type":"text","text":"hi"}]}],
+            "max_tokens": 4096, "sampling": {}
+        });
+        assert_eq!(serde_json::to_value(&req).unwrap(), wire);
+        let decoded: ModelRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.model_slug, ModelProfileKey::Generic);
+        assert_eq!(decoded.model, req.model);
+        assert_eq!(decoded.messages, req.messages);
     }
 
     #[test]
-    fn model_effective_context_window_uses_configured_percent() {
-        let model = Model {
-            context_window: 1_000,
-            effective_context_window_percent: Some(80.0),
-            ..Model::default()
-        };
-
-        assert_eq!(model.effective_context_window(), 800);
-    }
-
-    #[test]
-    fn model_effective_context_window_keeps_fractional_percent() {
-        let model = Model {
+    fn effective_context_window_clamps_percentage_and_rounds_down_to_whole_tokens() {
+        for window in [0, 1, 99, 1_000, 1_000_000, u32::MAX] {
+            let mut model = Model {
+                context_window: window,
+                ..Model::default()
+            };
+            // Integer arithmetic provides an independent oracle, including at u32::MAX.
+            for percent in -1_i32..=101 {
+                model.effective_context_window_percent = Some(f64::from(percent));
+                let expected = u64::from(window) * percent.clamp(0, 100) as u64 / 100;
+                assert_eq!(
+                    u64::from(model.effective_context_window()),
+                    expected,
+                    "{window} tokens at {percent}%"
+                );
+            }
+            model.effective_context_window_percent = None;
+            assert_eq!(
+                u64::from(model.effective_context_window()),
+                u64::from(window) * 95 / 100
+            );
+        }
+        let fractional = Model {
             context_window: 1_000_000,
             effective_context_window_percent: Some(33.3333),
             ..Model::default()
         };
-
-        assert_eq!(model.effective_context_window(), 333_333);
-    }
-
-    #[test]
-    fn model_effective_context_window_defaults_to_95_percent() {
-        let model = Model {
-            context_window: 1_000,
-            effective_context_window_percent: None,
-            ..Model::default()
-        };
-
-        assert_eq!(model.effective_context_window(), 950);
-    }
-
-    #[test]
-    fn request_role_roundtrip() {
-        for role in [
-            RequestRole::System,
-            RequestRole::Developer,
-            RequestRole::User,
-            RequestRole::Assistant,
-            RequestRole::Tool,
-            RequestRole::Function,
-        ] {
-            let rendered = role.as_str();
-            let parsed: RequestRole = rendered.parse().unwrap();
-            assert_eq!(parsed, role);
-        }
+        assert_eq!(fractional.effective_context_window(), 333_333);
     }
 }
