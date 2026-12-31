@@ -757,10 +757,12 @@ mod tests {
     }
 
     #[test]
-    fn config_default_has_unified_exec_enabled() {
+    fn internal_defaults_use_the_discrete_local_fetch_plan() {
+        use devo_kernel::ExecutionSurface;
         let config = ToolPlanConfig::default();
-        assert!(config.use_unified_exec);
-        assert!(config.use_shell_command);
+        assert!(config.use_unified_exec && config.use_shell_command && config.web_fetch);
+        assert!(!config.web_search);
+        assert_eq!(config.execution_surface, ExecutionSurface::Discrete);
     }
 
     #[test]
@@ -776,12 +778,6 @@ mod tests {
             ToolPlanConfig::from_app_config(&app_config).execution_surface,
             devo_kernel::ExecutionSurface::Discrete
         );
-    }
-
-    #[test]
-    fn config_validate_does_not_panic() {
-        let config = ToolPlanConfig::default();
-        config.validate(); // should not panic
     }
 
     #[test]
@@ -805,14 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_does_not_expose_an_always_failing_tool() {
-        let plan = build_tool_registry_plan(&ToolPlanConfig::default());
-
-        assert!(plan.specs.iter().all(|spec| spec.name != "invalid"));
-        assert!(plan.handlers.iter().all(|(_, name)| name != "invalid"));
-    }
-
-    #[test]
     fn shell_command_schema_has_command_and_cmd() {
         let schema = shell_command_schema();
         let props = schema.properties.as_ref().unwrap();
@@ -822,104 +810,79 @@ mod tests {
         assert!(props.contains_key("tty"));
     }
 
-    #[test]
-    fn plan_builder_without_unified_exec() {
-        let plan = build_tool_registry_plan(&ToolPlanConfig {
-            use_unified_exec: false,
+    fn configurations() -> impl Iterator<Item = ToolPlanConfig> {
+        (0..16).map(|flags| ToolPlanConfig {
+            use_shell_command: flags & 1 != 0,
+            use_unified_exec: flags & 2 != 0,
+            web_search: flags & 4 != 0,
+            web_fetch: flags & 8 != 0,
             ..ToolPlanConfig::default()
-        });
-        let handler_names: Vec<&str> = plan.handlers.iter().map(|(_, n)| n.as_str()).collect();
-        assert!(!handler_names.contains(&"exec_command"));
-        assert!(!handler_names.contains(&"write_stdin"));
+        })
     }
 
-    #[test]
-    fn plan_builder_registers_shell_command_not_bash_by_default() {
-        let plan = build_tool_registry_plan(&ToolPlanConfig::default());
-        let spec_names: Vec<&str> = plan.specs.iter().map(|spec| spec.name.as_str()).collect();
-
-        assert!(spec_names.contains(&"shell_command"));
-        assert!(!spec_names.contains(&"bash"));
-        assert!(
-            plan.handlers
-                .iter()
-                .any(|(kind, name)| *kind == ToolHandlerKind::ShellCommand
-                    && name == "shell_command")
+    fn assert_bindings(plan: &ToolRegistryPlan, expected: &[(ToolHandlerKind, &str)]) {
+        let names: Vec<_> = plan.specs.iter().map(|spec| spec.name.as_str()).collect();
+        let bindings: Vec<_> = plan
+            .handlers
+            .iter()
+            .map(|(kind, name)| (*kind, name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            expected.iter().map(|(_, name)| *name).collect::<Vec<_>>()
         );
+        assert_eq!(bindings, expected);
     }
 
     #[test]
-    fn plan_builder_registers_web_search_only_when_local_enabled() {
-        let default_plan = build_tool_registry_plan(&ToolPlanConfig::default());
-        let default_spec_names: Vec<&str> = default_plan
-            .specs
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .collect();
-        assert!(!default_spec_names.contains(&"web_search"));
-
-        let local_plan = build_tool_registry_plan(&ToolPlanConfig {
-            web_search: true,
-            ..ToolPlanConfig::default()
-        });
-        let local_spec_names: Vec<&str> = local_plan
-            .specs
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .collect();
-        assert!(local_spec_names.contains(&"web_search"));
-        assert!(!local_spec_names.contains(&"websearch"));
-        let web_search_spec = local_plan
-            .specs
-            .iter()
-            .find(|spec| spec.name == "web_search")
-            .expect("web_search spec");
-        assert!(web_search_spec.description.contains("Source attribution:"));
-        assert!(!web_search_spec.description.contains("Sources:"));
-    }
-
-    #[test]
-    fn plan_builder_registers_webfetch_only_when_local_enabled() {
-        let local_plan = build_tool_registry_plan(&ToolPlanConfig::default());
-        let local_spec_names: Vec<&str> = local_plan
-            .specs
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .collect();
-        assert!(local_spec_names.contains(&"webfetch"));
-
-        let provider_plan = build_tool_registry_plan(&ToolPlanConfig {
-            web_fetch: false,
-            ..ToolPlanConfig::default()
-        });
-        let provider_spec_names: Vec<&str> = provider_plan
-            .specs
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .collect();
-        assert!(!provider_spec_names.contains(&"webfetch"));
-    }
-
-    /// Verifies: the stale host-side file tools (read/write/edit/find/grep)
-    /// are gone from every registry plan — file work goes through the shell
-    /// tool (and the python kernel's rlm front door on the kernel surface).
-    #[test]
-    fn plan_builder_omits_stale_host_file_tools() {
-        for config in [
-            ToolPlanConfig::default(),
-            ToolPlanConfig {
-                execution_surface: devo_kernel::ExecutionSurface::Rlm,
-                ..ToolPlanConfig::default()
-            },
-        ] {
+    fn discrete_specs_and_handlers_agree_for_every_shell_and_web_configuration() {
+        use ToolHandlerKind as Kind;
+        for config in configurations() {
             let plan = build_tool_registry_plan(&config);
-            let spec_names: Vec<&str> = plan.specs.iter().map(|spec| spec.name.as_str()).collect();
-            for stale in ["read", "write", "edit", "find", "grep"] {
-                assert!(
-                    !spec_names.contains(&stale),
-                    "stale file tool {stale} still registered: {spec_names:?}"
-                );
+            let shell = if config.use_shell_command {
+                "shell_command"
+            } else {
+                "bash"
+            };
+            let mut expected = vec![
+                (Kind::ShellCommand, shell),
+                (Kind::ApplyPatch, "apply_patch"),
+                (Kind::Plan, "update_plan"),
+                (Kind::Question, "request_user_input"),
+            ];
+            if config.web_fetch {
+                expected.push((Kind::WebFetch, "webfetch"));
             }
+            if config.web_search {
+                expected.push((Kind::WebSearch, "web_search"));
+                let spec = plan.specs.iter().find(|s| s.name == "web_search").unwrap();
+                assert!(spec.description.contains("Source attribution:"));
+                assert!(!spec.description.contains("Sources:"));
+            }
+            expected.push((Kind::Lsp, "lsp"));
+            if config.use_unified_exec {
+                expected.extend([
+                    (Kind::ExecCommand, "exec_command"),
+                    (Kind::WriteStdin, "write_stdin"),
+                ]);
+            }
+            assert_bindings(&plan, &expected);
+        }
+    }
+
+    #[test]
+    fn rlm_keeps_the_same_host_bindings_regardless_of_discrete_tool_options() {
+        use ToolHandlerKind as Kind;
+        let expected = [
+            (Kind::Ipython, "ipython"),
+            (Kind::ShellCommand, "bash"),
+            (Kind::Plan, "update_plan"),
+            (Kind::Question, "request_user_input"),
+        ];
+        assert_bindings(&build_rlm_registry_plan(), &expected);
+        for mut config in configurations() {
+            config.execution_surface = devo_kernel::ExecutionSurface::Rlm;
+            assert_bindings(&build_tool_registry_plan(&config), &expected);
         }
     }
 
@@ -960,75 +923,5 @@ mod tests {
                     .contains("There are no separate file tools")
             );
         }
-    }
-
-    /// Verifies: the internal RLM plan retains Python, shell, plan, and question handlers.
-    #[test]
-    fn rlm_runtime_plan_includes_ipython_and_bash_handlers() {
-        let plan = build_rlm_registry_plan();
-        let names: Vec<&str> = plan.specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["ipython", "bash", "update_plan", "request_user_input"]
-        );
-        assert!(
-            plan.handlers
-                .iter()
-                .any(|(kind, name)| *kind == ToolHandlerKind::Ipython && name == "ipython")
-        );
-        assert!(
-            plan.handlers
-                .iter()
-                .any(|(kind, name)| *kind == ToolHandlerKind::ShellCommand && name == "bash")
-        );
-        assert!(
-            plan.handlers
-                .iter()
-                .any(|(kind, name)| *kind == ToolHandlerKind::Question
-                    && name == "request_user_input")
-        );
-    }
-
-    /// Verifies: the discrete internal plan retains shell and patch handlers; the
-    /// registry exposure policy hides their schemas from model requests.
-    #[test]
-    fn discrete_plan_keeps_shell_and_patch_tools() {
-        let config = ToolPlanConfig {
-            execution_surface: devo_kernel::ExecutionSurface::Discrete,
-            ..ToolPlanConfig::default()
-        };
-        let plan = build_tool_registry_plan(&config);
-        let names: Vec<&str> = plan.specs.iter().map(|s| s.name.as_str()).collect();
-        assert!(
-            names.contains(&"shell_command"),
-            "discrete registry must keep the shell tool, got {names:?}"
-        );
-        assert!(
-            names.contains(&"apply_patch"),
-            "discrete registry must keep apply_patch, got {names:?}"
-        );
-        assert!(
-            !names.iter().all(|n| *n == "ipython"),
-            "discrete must not collapse to ipython-only"
-        );
-    }
-
-    /// Verifies: Rlm execution_surface selects the RLM root plan.
-    #[test]
-    fn rlm_surface_selects_rlm_root_plan() {
-        let config = ToolPlanConfig {
-            execution_surface: devo_kernel::ExecutionSurface::Rlm,
-            web_fetch: true,
-            web_search: true,
-            ..ToolPlanConfig::default()
-        };
-        let plan = build_tool_registry_plan(&config);
-        let names: Vec<&str> = plan.specs.iter().map(|s| s.name.as_str()).collect();
-        // Plan updates and user questions remain available through RLM host
-        // requests; these handlers are not model-facing schemas.
-        assert_eq!(
-            names,
-            vec!["ipython", "bash", "update_plan", "request_user_input"]
-        );
     }
 }

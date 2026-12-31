@@ -120,86 +120,61 @@ mod tests {
 
     use super::*;
 
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
     #[test]
-    fn string_schema() {
-        let s = JsonSchema::string(Some("a name"));
-        assert_eq!(
-            s.schema_type,
-            Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::String))
-        );
-        assert_eq!(s.description, Some("a name".into()));
+    fn primitive_and_array_schemas_preserve_types_and_optional_descriptions() {
+        for (kind, description, build) in [
+            (
+                "string",
+                "a name",
+                JsonSchema::string as fn(Option<&str>) -> JsonSchema,
+            ),
+            ("boolean", "flag", JsonSchema::boolean),
+            ("integer", "count", JsonSchema::integer),
+            ("number", "price", JsonSchema::number),
+        ] {
+            for description in [None, Some(description)] {
+                let mut wire = json!({"type": kind});
+                if let Some(text) = description {
+                    wire["description"] = json!(text);
+                }
+                let schema = build(description);
+                assert_eq!(schema.to_json_value(), wire);
+                assert_eq!(schema, serde_json::from_value(wire.clone()).unwrap());
+                let array = JsonSchema::array(schema, Some("list"));
+                assert_eq!(
+                    array.to_json_value(),
+                    json!({"type":"array","description":"list","items":wire})
+                );
+            }
+        }
     }
 
     #[test]
-    fn boolean_schema() {
-        let s = JsonSchema::boolean(Some("flag"));
-        assert_eq!(
-            s.schema_type,
-            Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Boolean))
-        );
-        assert_eq!(s.description, Some("flag".into()));
-    }
-
-    #[test]
-    fn integer_number_schema() {
-        let i = JsonSchema::integer(Some("count"));
-        assert_eq!(
-            i.schema_type,
-            Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Integer))
-        );
-        let n = JsonSchema::number(Some("price"));
-        assert_eq!(
-            n.schema_type,
-            Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Number))
-        );
-    }
-
-    #[test]
-    fn array_schema() {
-        let a = JsonSchema::array(JsonSchema::string(None), Some("list"));
-        assert_eq!(
-            a.schema_type,
-            Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Array))
-        );
-        assert!(a.items.is_some());
-        assert_eq!(a.description, Some("list".into()));
-    }
-
-    #[test]
-    fn object_schema() {
-        let mut props = BTreeMap::new();
-        props.insert("name".into(), JsonSchema::string(Some("name")));
-        let o = JsonSchema::object(props, Some(vec!["name".into()]), Some(false));
-        assert_eq!(
-            o.schema_type,
-            Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Object))
-        );
-        assert!(o.properties.is_some());
-        assert_eq!(o.required.unwrap(), vec!["name"]);
-        assert_eq!(
-            o.additional_properties,
-            Some(AdditionalProperties::Bool(false))
-        );
-    }
-
-    #[test]
-    fn to_json_value_roundtrip() {
-        let s = JsonSchema::object(
-            BTreeMap::from([
-                ("name".into(), JsonSchema::string(Some("The name"))),
-                ("count".into(), JsonSchema::integer(None)),
-            ]),
-            Some(vec!["name".into()]),
-            Some(false),
-        );
-        let json = s.to_json_value();
-        assert!(json.is_object());
-        assert_eq!(json["type"], "object");
-        assert!(json["properties"].is_object());
-        assert_eq!(json["required"][0], "name");
-        assert_eq!(json["properties"]["name"]["type"], "string");
-        assert_eq!(json["properties"]["count"]["type"], "integer");
-        assert_eq!(json["additionalProperties"], false);
+    fn object_schemas_preserve_nested_fields_and_distinguish_omitted_flags() {
+        for extra in [None, Some(false), Some(true)] {
+            for description in ["name", "The name"] {
+                let schema = JsonSchema::object(
+                    BTreeMap::from([
+                        ("name".into(), JsonSchema::string(Some(description))),
+                        ("count".into(), JsonSchema::integer(/*description*/ None)),
+                    ]),
+                    Some(vec!["name".into()]),
+                    extra,
+                );
+                let mut expected = json!({
+                    "type":"object", "required":["name"],
+                    "properties":{"name":{"type":"string","description":description},"count":{"type":"integer"}}
+                });
+                if let Some(value) = extra {
+                    expected["additionalProperties"] = json!(value);
+                }
+                assert_eq!(schema.to_json_value(), expected);
+                assert_eq!(schema, serde_json::from_value(expected).unwrap());
+            }
+        }
     }
 
     #[test]

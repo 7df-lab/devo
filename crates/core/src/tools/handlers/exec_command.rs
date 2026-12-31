@@ -673,90 +673,57 @@ mod tests {
     }
 
     #[test]
-    fn format_exec_response_exited() {
-        let output = ProcessOutput {
-            output_artifact: None,
-            capture_error: None,
-            output: "hello world".into(),
-            exit_code: Some(0),
-            wall_time_secs: 1.5,
-            truncated: false,
-            original_token_count: 3,
-        };
-        let text = format_exec_response(&output, None, /*warning*/ None);
-        assert_eq!(text, "Process exited with code 0\nhello world");
-    }
-
-    #[test]
-    fn format_exec_response_running() {
-        let output = ProcessOutput {
-            output_artifact: None,
-            capture_error: None,
-            output: "building...".into(),
-            exit_code: None,
-            wall_time_secs: 10.0,
-            truncated: false,
-            original_token_count: 3,
-        };
-        let text = format_exec_response(&output, Some(42), /*warning*/ None);
-        assert_eq!(text, "Process running with process ID 42\nbuilding...");
-    }
-
-    #[test]
-    fn format_exec_response_truncated() {
-        let output = ProcessOutput {
-            output_artifact: None,
-            capture_error: None,
-            output: "long output...".into(),
-            exit_code: None,
-            wall_time_secs: 5.0,
-            truncated: true,
-            original_token_count: 3,
-        };
-        let text = format_exec_response(&output, Some(1), /*warning*/ None);
-        assert_eq!(text, "Process running with process ID 1\nlong output...");
-    }
-
-    #[test]
-    fn format_exec_response_with_both_exit_and_process_id() {
-        let output = ProcessOutput {
-            output_artifact: None,
-            capture_error: None,
-            output: "done".into(),
-            exit_code: Some(0),
-            wall_time_secs: 3.0,
-            truncated: false,
-            original_token_count: 1,
-        };
-        let text = format_exec_response(&output, Some(99), /*warning*/ None);
-        assert_eq!(text, "Process exited with code 0\ndone");
-    }
-
-    #[test]
-    fn format_exec_response_includes_open_process_warning() {
-        let output = ProcessOutput {
-            output_artifact: None,
-            capture_error: None,
-            output: "building...".into(),
-            exit_code: None,
-            wall_time_secs: 10.0,
-            truncated: false,
-            original_token_count: 3,
-        };
-
-        let text = format_exec_response(
-            &output,
-            Some(42),
-            Some(&open_process_warning(WARNING_PROCESSES)),
-        );
-
-        assert_eq!(
-            text,
-            format!(
-                "Process running with process ID 42\n{}\nbuilding...",
-                open_process_warning(WARNING_PROCESSES)
-            )
-        );
+    fn exec_response_orders_status_warning_output_and_capture_errors() {
+        let warning = open_process_warning(WARNING_PROCESSES);
+        for (exit_code, process_id, status, body) in [
+            (Some(0), None, "Process exited with code 0", "hello world"),
+            (
+                None,
+                Some(42),
+                "Process running with process ID 42",
+                "building...",
+            ),
+            (
+                None,
+                Some(1),
+                "Process running with process ID 1",
+                "long output...",
+            ),
+            (Some(0), Some(99), "Process exited with code 0", "done"),
+            (Some(17), Some(1), "Process exited with code 17", ""),
+            (None, None, "", "output only"),
+        ] {
+            for truncated in [false, true] {
+                for notice in [None, Some(warning.as_str())] {
+                    for error in [None, Some("disk full")] {
+                        let output = ProcessOutput {
+                            output_artifact: None,
+                            capture_error: error.map(str::to_owned),
+                            output: body.into(),
+                            exit_code,
+                            wall_time_secs: 1.5,
+                            truncated,
+                            original_token_count: 3,
+                        };
+                        let expected = [
+                            status,
+                            notice.unwrap_or_default(),
+                            body,
+                            if error.is_some() {
+                                "Full output could not be saved: disk full"
+                            } else {
+                                ""
+                            },
+                        ]
+                        .into_iter()
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                        assert_eq!(format_exec_response(&output, process_id, notice), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

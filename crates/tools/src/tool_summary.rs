@@ -172,21 +172,34 @@ mod tests {
     use std::path::PathBuf;
 
     fn cwd() -> PathBuf {
-        PathBuf::from("/project")
+        #[cfg(unix)]
+        let path = "/project";
+        #[cfg(windows)]
+        let path = r"C:\project";
+        PathBuf::from(path)
     }
 
     #[test]
-    fn bash_summary() {
-        let input = json!({"cmd": "echo hello"});
-        let s = tool_summary("bash", &input, &cwd());
-        assert_eq!(s, "Shell: echo hello");
-    }
-
-    #[test]
-    fn shell_command_summary() {
-        let input = json!({"command": "npm run build"});
-        let s = tool_summary("shell_command", &input, &cwd());
-        assert_eq!(s, "Shell: npm run build");
+    fn command_aliases_fall_back_to_each_other_but_prefer_the_canonical_key() {
+        for (name, prefix, preferred) in [
+            ("bash", "Shell", "long"),
+            ("shell_command", "Shell", "long"),
+            ("exec_command", "exec", "short"),
+        ] {
+            for (input, expected) in [
+                (json!({"cmd": "echo hello"}), "echo hello"),
+                (json!({"command": "npm run build"}), "npm run build"),
+                (json!({"cmd": "make test"}), "make test"),
+                (json!({"command": "long", "cmd": "short"}), preferred),
+                (json!({"command": null, "cmd": "fallback"}), "fallback"),
+            ] {
+                assert_eq!(
+                    tool_summary(name, &input, &cwd()),
+                    format!("{prefix}: {expected}"),
+                    "{name} {input}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -197,46 +210,29 @@ mod tests {
     }
 
     #[test]
-    fn exec_command_summary() {
-        let input = json!({"cmd": "make test"});
-        let s = tool_summary("exec_command", &input, &cwd());
-        assert_eq!(s, "exec: make test");
-    }
-
-    #[test]
-    fn read_summary_offset_limit() {
-        let input = json!({"filePath": "src/main.rs", "offset": 10, "limit": 50});
-        let s = tool_summary("read", &input, &cwd());
-        assert_eq!(s, "read: src/main.rs (offset:10, limit:50)");
-    }
-
-    #[test]
-    fn read_summary_offset_only() {
-        let input = json!({"filePath": "src/main.rs", "offset": 100});
-        let s = tool_summary("read", &input, &cwd());
-        assert_eq!(s, "read: src/main.rs (offset:100)");
-    }
-
-    #[test]
-    fn read_summary_limit_only() {
-        let input = json!({"filePath": "src/main.rs", "limit": 25});
-        let s = tool_summary("read", &input, &cwd());
-        assert_eq!(s, "read: src/main.rs (limit:25)");
-    }
-
-    #[test]
-    fn read_summary_no_offset_limit() {
-        let input = json!({"filePath": "src/main.rs"});
-        let s = tool_summary("read", &input, &cwd());
-        assert_eq!(s, "read: src/main.rs");
-    }
-
-    #[test]
-    fn read_summary_absolute_path_kept_when_outside_cwd() {
-        let cwd = PathBuf::from("/project");
-        let input = json!({"filePath": "/tmp/foo.txt"});
-        let s = tool_summary("read", &input, &cwd);
-        assert_eq!(s, "read: /tmp/foo.txt");
+    fn read_summaries_only_include_unsigned_bounds_for_either_path_key() {
+        let cwd = cwd();
+        let absolute = cwd.join("src").join("main.rs");
+        for (mut input, suffix) in [
+            (json!({"offset":10, "limit":50}), " (offset:10, limit:50)"),
+            (json!({"offset":100}), " (offset:100)"),
+            (json!({"limit":25}), " (limit:25)"),
+            (json!({}), ""),
+            (json!({"offset":0, "limit":0}), " (offset:0, limit:0)"),
+            (json!({"offset":-1, "limit":null}), ""),
+        ] {
+            for key in ["filePath", "path"] {
+                for path in ["src/main.rs", absolute.to_str().unwrap()] {
+                    input[key] = json!(path);
+                    assert_eq!(
+                        tool_summary("read", &input, &cwd),
+                        format!("read: src/main.rs{suffix}"),
+                        "{input}"
+                    );
+                }
+                input.as_object_mut().unwrap().remove(key);
+            }
+        }
     }
 
     #[test]
@@ -254,17 +250,18 @@ mod tests {
     }
 
     #[test]
-    fn find_summary() {
-        let input = json!({"pattern": "**/*.rs", "path": "src"});
-        let s = tool_summary("find", &input, &cwd());
-        assert_eq!(s, "find: **/*.rs in src");
-    }
-
-    #[test]
-    fn glob_summary() {
-        let input = json!({"pattern": "**/*.rs", "path": "src"});
-        let s = tool_summary("glob", &input, &cwd());
-        assert_eq!(s, "glob: **/*.rs in src");
+    fn find_and_glob_keep_the_requested_name() {
+        for name in ["find", "glob"] {
+            for (input, path) in [
+                (json!({"pattern":"**/*.rs", "path":"src"}), "src"),
+                (json!({"pattern":"**/*.rs"}), "."),
+            ] {
+                assert_eq!(
+                    tool_summary(name, &input, &cwd()),
+                    format!("{name}: **/*.rs in {path}")
+                );
+            }
+        }
     }
 
     #[test]
@@ -275,33 +272,20 @@ mod tests {
     }
 
     #[test]
-    fn make_relative_from_cwd() {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let sub = cwd.join("src").join("main.rs");
-        let sub_str = sub.to_string_lossy().to_string();
-        let rel = make_relative(&cwd, &sub_str);
-        assert!(
-            rel == "src/main.rs" || rel == "src\\main.rs",
-            "make_relative('{sub_str}') = '{rel}', expected 'src/main.rs'"
-        );
-    }
-
-    #[test]
-    fn absolute_path_with_same_prefix_stays_absolute() {
-        let cwd = std::env::current_dir().expect("current dir");
-        let cwd_name = cwd
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("current dir has utf-8 file name");
+    fn read_shortens_only_paths_inside_the_working_directory() {
+        let cwd = cwd();
+        let outside = cwd.with_file_name("tmp").join("foo.txt");
         let sibling = cwd
-            .with_file_name(format!("{cwd_name}-backup"))
+            .with_file_name("project-backup")
             .join("src")
             .join("main.rs");
-        let sibling_text = sibling.to_string_lossy().to_string();
-        let input = json!({"filePath": sibling_text});
-
-        let summary = tool_summary("read", &input, &cwd);
-
-        assert_eq!(summary, format!("read: {}", sibling.to_string_lossy()));
+        assert_eq!(make_relative(&cwd, cwd.to_str().unwrap()), ".");
+        for path in [outside, sibling] {
+            let input = json!({"filePath": path});
+            assert_eq!(
+                tool_summary("read", &input, &cwd),
+                format!("read: {}", path.display())
+            );
+        }
     }
 }

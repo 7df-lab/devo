@@ -338,32 +338,27 @@ mod tests {
     }
 
     #[test]
-    fn extracts_double_and_single_quoted_strings() {
-        let cmds = parse_seq("echo \"hello world\"").unwrap();
-        assert_eq!(
-            cmds,
-            vec![vec!["echo".to_string(), "hello world".to_string()]]
-        );
-
-        let cmds2 = parse_seq("echo 'hi there'").unwrap();
-        assert_eq!(
-            cmds2,
-            vec![vec!["echo".to_string(), "hi there".to_string()]]
-        );
-    }
-
-    #[test]
-    fn accepts_double_quoted_strings_with_newlines() {
-        let cmds = parse_seq("git commit -m \"line1\nline2\"").unwrap();
-        assert_eq!(
-            cmds,
-            vec![vec![
-                "git".to_string(),
-                "commit".to_string(),
-                "-m".to_string(),
-                "line1\nline2".to_string(),
-            ]]
-        );
+    fn a_quoted_literal_is_one_word_even_when_attached_to_a_flag() {
+        for quote in ['\'', '"'] {
+            for literal in ["hello world", "hi there", "line1\nline2", "周四 | *"] {
+                let arg = format!("{quote}{literal}{quote}");
+                for prefix in ["echo", "git commit -m"] {
+                    let mut expected: Vec<_> = prefix.split_whitespace().collect();
+                    expected.push(literal);
+                    let src = format!("{prefix} {arg}");
+                    assert_eq!(parse_seq(&src).unwrap(), [expected], "{src}");
+                }
+            }
+            for (name, term, pattern) in [("rg", "foo", "*.py"), ("grep", "pattern", "*.txt")] {
+                let src = format!("{name} -n {quote}{term}{quote} -g{quote}{pattern}{quote}");
+                let flag = format!("-g{pattern}");
+                assert_eq!(
+                    parse_seq(&src).unwrap(),
+                    [[name, "-n", term, flag.as_str()]],
+                    "{src}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -376,12 +371,6 @@ mod tests {
             parse_seq(r#"echo '/usr'"/"'local'/bin"#).unwrap(),
             vec![vec!["echo".to_string(), "/usr/local/bin".to_string()]]
         );
-    }
-
-    #[test]
-    fn rejects_double_quoted_strings_with_expansions() {
-        assert!(parse_seq(r#"echo "hi ${USER}""#).is_none());
-        assert!(parse_seq(r#"echo "$HOME""#).is_none());
     }
 
     #[test]
@@ -398,28 +387,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_parentheses_and_subshells() {
-        assert!(parse_seq("(ls)").is_none());
-        assert!(parse_seq("ls || (pwd && echo hi)").is_none());
+    fn nonliteral_words_prevent_classifying_the_whole_sequence_as_plain() {
+        for expression in [
+            r#""hi $USER""#,
+            r#""hi ${USER}""#,
+            r#""$HOME""#,
+            "$HOME",
+            "$(pwd)",
+            "`pwd`",
+            r#""$VAR""#,
+            r#""${VAR}""#,
+            r#""$(pwd)""#,
+            r#""$(echo '*.py')""#,
+        ] {
+            for src in [
+                format!("echo {expression}"),
+                format!("rg -g{expression} pattern"),
+            ] {
+                assert_eq!(parse_seq(&src), None, "{src}");
+                assert_eq!(parse_seq(&format!("ls && {src} | wc")), None, "{src}");
+            }
+        }
     }
 
     #[test]
-    fn rejects_redirections_and_unsupported_operators() {
-        assert!(parse_seq("ls > out.txt").is_none());
-        assert!(parse_seq("echo hi & echo bye").is_none());
-    }
-
-    #[test]
-    fn rejects_command_and_process_substitutions_and_expansions() {
-        assert!(parse_seq("echo $(pwd)").is_none());
-        assert!(parse_seq("echo `pwd`").is_none());
-        assert!(parse_seq("echo $HOME").is_none());
-        assert!(parse_seq("echo \"hi $USER\"").is_none());
-    }
-
-    #[test]
-    fn rejects_variable_assignment_prefix() {
-        assert!(parse_seq("FOO=bar ls").is_none());
+    fn unsupported_shell_syntax_does_not_return_a_partial_command_list() {
+        for fragment in [
+            "(ls)",
+            "ls || (pwd && echo hi)",
+            "ls > out.txt",
+            "echo hi & echo bye",
+            "FOO=bar ls",
+            "ls ;; pwd",
+        ] {
+            for src in [
+                fragment.to_owned(),
+                format!("pwd; {fragment}"),
+                format!("{fragment}; pwd"),
+            ] {
+                assert_eq!(parse_seq(&src), None, "{src}");
+            }
+        }
     }
 
     #[test]
@@ -442,11 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_command_position_with_double_separator() {
-        assert!(parse_seq("ls ;; pwd").is_none());
-    }
-
-    #[test]
     fn parse_zsh_lc_plain_commands() {
         let command = vec!["zsh".to_string(), "-lc".to_string(), "ls".to_string()];
         let parsed = parse_shell_lc_plain_commands(&command).unwrap();
@@ -454,137 +457,55 @@ mod tests {
     }
 
     #[test]
-    fn accepts_concatenated_flag_and_value() {
-        // Test case: -g"*.py" (flag directly concatenated with quoted value)
-        let cmds = parse_seq("rg -n \"foo\" -g\"*.py\"").unwrap();
-        assert_eq!(
-            cmds,
-            vec![vec![
-                "rg".to_string(),
-                "-n".to_string(),
-                "foo".to_string(),
-                "-g*.py".to_string(),
-            ]]
-        );
+    fn heredoc_prefix_requires_a_single_literal_command() {
+        for shell in ["bash", "zsh"] {
+            for marker in ["<<'PY'", "<< PY"] {
+                for redirect in ["", " > /tmp/out.txt"] {
+                    let body = format!("{marker}{redirect}\nprint('hello')\nPY");
+                    let script = format!("python3 {body}");
+                    let parse = |src: &str| {
+                        parse_shell_lc_single_command_prefix(&[
+                            shell.into(),
+                            "-lc".into(),
+                            src.into(),
+                        ])
+                    };
+                    assert_eq!(
+                        parse(&script),
+                        Some(vec!["python3".to_string()]),
+                        "{shell} {script}"
+                    );
+                    assert_eq!(
+                        parse(&format!("{script}\necho done")),
+                        None,
+                        "{shell} {script}"
+                    );
+                    assert_eq!(
+                        parse(&format!("python3 $((1<<2)) {body}")),
+                        None,
+                        "{shell} {body}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn accepts_concatenated_flag_with_single_quotes() {
-        let cmds = parse_seq("grep -n 'pattern' -g'*.txt'").unwrap();
-        assert_eq!(
-            cmds,
-            vec![vec![
-                "grep".to_string(),
-                "-n".to_string(),
-                "pattern".to_string(),
-                "-g*.txt".to_string(),
-            ]]
-        );
-    }
-
-    #[test]
-    fn rejects_concatenation_with_variable_substitution() {
-        // Environment variables in concatenated strings should be rejected
-        assert!(parse_seq("rg -g\"$VAR\" pattern").is_none());
-        assert!(parse_seq("rg -g\"${VAR}\" pattern").is_none());
-    }
-
-    #[test]
-    fn rejects_concatenation_with_command_substitution() {
-        // Command substitution in concatenated strings should be rejected
-        assert!(parse_seq("rg -g\"$(pwd)\" pattern").is_none());
-        assert!(parse_seq("rg -g\"$(echo '*.py')\" pattern").is_none());
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_supports_heredoc() {
-        let command = vec![
-            "zsh".to_string(),
-            "-lc".to_string(),
-            "python3 <<'PY'\nprint('hello')\nPY".to_string(),
-        ];
-        let parsed = parse_shell_lc_single_command_prefix(&command);
-        assert_eq!(parsed, Some(vec!["python3".to_string()]));
-
-        let command_unquoted = vec![
-            "zsh".to_string(),
-            "-lc".to_string(),
-            "python3 << PY\nprint('hello')\nPY".to_string(),
-        ];
-        let parsed_unquoted = parse_shell_lc_single_command_prefix(&command_unquoted);
-        assert_eq!(parsed_unquoted, Some(vec!["python3".to_string()]));
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_rejects_multi_command_scripts() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            "python3 <<'PY'\nprint('hello')\nPY\necho done".to_string(),
-        ];
-        assert_eq!(parse_shell_lc_single_command_prefix(&command), None);
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_rejects_non_heredoc_redirects() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            "echo hello > /tmp/out.txt".to_string(),
-        ];
-        assert_eq!(parse_shell_lc_single_command_prefix(&command), None);
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_accepts_heredoc_with_extra_redirect() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            "python3 <<'PY' > /tmp/out.txt\nprint('hello')\nPY".to_string(),
-        ];
-        assert_eq!(
-            parse_shell_lc_single_command_prefix(&command),
-            Some(vec!["python3".to_string()])
-        );
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_rejects_herestring_with_chaining() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            r#"echo hello > /tmp/out.txt && cat /tmp/out.txt"#.to_string(),
-        ];
-        assert_eq!(parse_shell_lc_single_command_prefix(&command), None);
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_rejects_herestring_with_substitution() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            r#"python3 <<< "$(rm -rf /)""#.to_string(),
-        ];
-        assert_eq!(parse_shell_lc_single_command_prefix(&command), None);
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_rejects_arithmetic_shift_non_heredoc_script() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            "echo $((1<<2))".to_string(),
-        ];
-        assert_eq!(parse_shell_lc_single_command_prefix(&command), None);
-    }
-
-    #[test]
-    fn parse_shell_lc_single_command_prefix_rejects_heredoc_command_with_word_expansion() {
-        let command = vec![
-            "bash".to_string(),
-            "-lc".to_string(),
-            "python3 $((1<<2)) <<'PY'\nprint('hello')\nPY".to_string(),
-        ];
-        assert_eq!(parse_shell_lc_single_command_prefix(&command), None);
+    fn other_redirects_and_arithmetic_shifts_do_not_have_heredoc_prefixes() {
+        for shell in ["bash", "zsh"] {
+            for script in [
+                "echo hello > /tmp/out.txt",
+                "echo hello > /tmp/out.txt && cat /tmp/out.txt",
+                r#"python3 <<< "$(rm -rf /)""#,
+                "echo $((1<<2))",
+            ] {
+                let command = [shell, "-lc", script].map(str::to_owned);
+                assert_eq!(
+                    parse_shell_lc_single_command_prefix(&command),
+                    None,
+                    "{command:?}"
+                );
+            }
+        }
     }
 }

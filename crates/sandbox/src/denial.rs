@@ -141,66 +141,48 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn inactive_sandbox_never_reports_denial() {
-        assert!(!is_likely_sandbox_denied(
-            false,
-            1,
-            "",
-            "operation not permitted"
-        ));
-    }
-
-    #[test]
-    fn success_exit_never_reports_denial() {
-        assert!(!is_likely_sandbox_denied(true, 0, "", "permission denied"));
-    }
-
-    #[test]
-    fn bare_sandbox_word_is_not_enough_without_exit_code_gate() {
-        assert!(!output_text_suggests_sandbox_denial(
-            "retrying outside the sandbox helper"
-        ));
-        assert!(!output_text_suggests_sandbox_denial(
-            "failed to write file: disk full"
-        ));
-        assert!(output_text_suggests_sandbox_denial(
-            "Operation not permitted"
-        ));
-    }
-
-    #[test]
-    fn keyword_in_stderr_detects_denial() {
-        assert!(is_likely_sandbox_denied(
-            true,
-            1,
-            "",
-            "bash: line 1: /tmp/x: Operation not permitted"
-        ));
-    }
-
-    #[test]
-    fn keyword_in_stdout_detects_denial() {
-        assert!(is_likely_sandbox_denied(
-            true,
-            1,
+    fn denial_evidence_requires_an_active_sandbox_and_a_failed_exit_on_either_stream() {
+        for message in [
+            "operation not permitted",
+            "bash: line 1: /tmp/x: Operation not permitted",
+            "permission denied",
             "read-only file system",
-            ""
-        ));
-    }
-
-    #[test]
-    fn quick_reject_exit_codes_are_not_denials() {
-        for exit_code in [2, 126, 127] {
-            assert!(
-                !is_likely_sandbox_denied(true, exit_code, "", "command not found"),
-                "exit code {exit_code} should not be treated as sandbox denial"
-            );
+            "blocked by SECCOMP",
+            "Landlock restriction",
+        ] {
+            assert!(output_text_suggests_sandbox_denial(message));
+            for (out, err) in [(message, ""), ("", message)] {
+                for active in [false, true] {
+                    for code in [0, 1] {
+                        assert_eq!(
+                            is_likely_sandbox_denied(active, code, out, err),
+                            active && code == 1,
+                            "active={active} code={code} stdout={out:?} stderr={err:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn unrelated_failure_is_not_denial() {
-        assert!(!is_likely_sandbox_denied(true, 1, "command not found", ""));
+    fn unrelated_failures_and_sandbox_chatter_are_never_denial_evidence() {
+        for message in [
+            "retrying outside the sandbox helper",
+            "failed to write file: disk full",
+            "command not found",
+            "",
+        ] {
+            assert!(!output_text_suggests_sandbox_denial(message));
+            for (out, err) in [(message, ""), ("", message)] {
+                for code in [1, 2, 126, 127] {
+                    assert!(
+                        !is_likely_sandbox_denied(/*sandbox_was_active*/ true, code, out, err),
+                        "code={code} stdout={out:?} stderr={err:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
