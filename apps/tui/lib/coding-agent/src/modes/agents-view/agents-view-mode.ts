@@ -25,14 +25,15 @@ import {
 	resolveBuiltinSlashCommandName,
 } from "../../core/slash-commands.js";
 import { canonicalizePath } from "../../utils/paths.js";
-import { ensureTool } from "../../utils/tools-manager.js";
+import { getInteractiveTool } from "../../utils/tools-manager.js";
 import type { AgentConnection, AgentConnectionScheduledTask, AgentConnectionSavedSessionInfo } from "../agent-connection/types.js";
 import type { DaemonClosingReason, DaemonCommand } from "../daemon/daemon-protocol.js";
 import type { DaemonSavedSessionCatalogContext } from "../daemon/saved-session-catalog.js";
 import { resolveAttachModelFallbackMessage, type SessionSummary } from "../daemon/daemon-session-list.js";
 import { CustomEditor } from "../interactive/components/custom-editor.js";
+import { OpeningSessionEditor } from "../interactive/components/opening-session-editor.js";
 import { keyText } from "../interactive/components/keybinding-hints.js";
-import { BrandSplashHeader, InteractiveMode, type BrandSplashHeaderOptions } from "../interactive/interactive-mode.js";
+import { BrandSplashHeader, InteractiveMode, type BrandSplashHeaderOptions, type InteractiveModeOptions } from "../interactive/interactive-mode.js";
 import type { InteractiveModeUiServices } from "../interactive/interactive-mode-services.js";
 import { ClientPromptStashStore } from "../interactive/prompt-stash-state.js";
 import {
@@ -367,7 +368,7 @@ async function runAgentsViewLoop(
 	promptStashStore: ClientPromptStashStore,
 ): Promise<void> {
 	while (true) {
-		const view = new AgentsViewMode(options, persistentState);
+		const view = new AgentsViewMode({ ...options, promptStashStore }, persistentState);
 		const viewResult = await view.run();
 		if (viewResult.type === "exit") return;
 		let result: Extract<AgentsViewRunResult, { type: "open" }>;
@@ -391,10 +392,14 @@ async function runAgentsViewLoop(
 		persistentState.pendingExpandedAncestorSessionIds = result.expandedAncestorSessionIds;
 		if (result.statusMessage) persistentState.statusMessage = result.statusMessage;
 
-		view.beginOpeningSession(result.summary);
+		if (viewResult.type === "scope_back") view.beginOpeningSession(result.summary);
 		let opened: OpenedAgentsViewSession | undefined;
+		let opening: InteractiveModeOptions["opening"];
 		try {
 			opened = await openAgentsViewSession(options, result.summary);
+			if (opened.summary.sessionId !== result.summary.sessionId) {
+				throw new Error("Session changed while opening the draft");
+			}
 			persistentState.backSession = opened.summary;
 			if (opened.cwdFallbackNotice) {
 				persistentState.statusMessage = combineAgentsViewStartupNotices(
@@ -403,13 +408,14 @@ async function runAgentsViewLoop(
 				);
 			}
 			const uiServices = await resolveAgentsViewSessionUiServices(options, opened.summary);
-			view.finishOpeningSession();
+			opening = view.finishOpeningSession();
 			const interactiveMode = new InteractiveMode({
 				agentConnection: opened.connection,
 				daemonSocketPath: undefined,
 				uiServices,
 				promptStashStore,
 				promptStashSessionId: opened.summary.sessionId,
+				opening,
 				bindLocalSessionExtensions: false,
 				migratedProviders: options.migratedProviders,
 				modelFallbackMessage: resolveAttachModelFallbackMessage(opened.summary, options.modelFallbackMessage),
@@ -472,7 +478,13 @@ async function runAgentsViewLoop(
 				
 			}
 		} catch (error) {
-			view.finishOpeningSession();
+			opening ??= view.finishOpeningSession();
+			if (opening) {
+				opening.ui.stop({ preserveAltScreen: true, flushFullscreen: false });
+				const state = promptStashStore.forSession(result.summary.sessionId);
+				opening.editor.saveForRetry(state);
+				promptStashStore.release(result.summary.sessionId, state);
+			}
 			logClientError("Failed to open agent", error);
 			persistentState.statusMessage = formatError("Failed to open agent", error);
 		}
@@ -570,7 +582,7 @@ export function resolveCurrentReplyTargetSummary(
 }
 
 export function renderAgentsViewOpeningSession(
-	session: { title: string; cwd: string; model?: string },
+	session: { title: string; cwd: string; model?: string; frame?: number },
 	width: number,
 	height: number,
 ): string[] {
@@ -578,14 +590,11 @@ export function renderAgentsViewOpeningSession(
 	const safeWidth = Math.max(1, width);
 	const directory = session.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? session.cwd;
 	const content = [
-		"Opening session",
+		`${workingIconFrame(session.frame ?? 0)} Opening session…`,
 		"",
 		session.title,
 		...(session.model ? [`Model: ${session.model}`] : []),
 		...(directory ? [`Directory: ${directory}`] : []),
-		"",
-		"Resuming the session and loading its history…",
-		"This screen is read-only until the session is ready.",
 	];
 	const centered = content.map((line) => {
 		const clipped = truncateToWidth(line, safeWidth);
@@ -668,6 +677,7 @@ export class AgentsViewMode implements Component, Focusable {
 	private statusMessageTimer: ReturnType<typeof setTimeout> | undefined;
 	private stopped = false;
 	private openingSummary: SessionSummary | undefined;
+	private openingEditor?: OpeningSessionEditor;
 	private openingShellActive = false;
 
 	constructor(
@@ -711,7 +721,9 @@ export class AgentsViewMode implements Component, Focusable {
 			placeholder: SEARCH_PROMPT_PLACEHOLDER,
 			placeholderColor: (text) => theme.fg("dim", text),
 		});
-		void ensureTool("fd").then((fdPath) => {
+		void getInteractiveTool("fd").then((result) => {
+			if (this.stopped || result.status !== "available") return;
+			const fdPath = result.path;
 			this.fdPath = fdPath;
 			// Rebind an already-armed provider so @-completion picks up fd.
 			if (this.replyTarget) {
@@ -866,6 +878,15 @@ export class AgentsViewMode implements Component, Focusable {
 
 	beginOpeningSession(summary: SessionSummary): void {
 		this.openingSummary = summary;
+		this.openingEditor = new OpeningSessionEditor(
+			this.ui, this.keybindings, this.options.uiServices.settingsManager,
+			this.options.promptStashStore?.forSession(summary.sessionId) ?? {},
+		);
+		this.animationTimer = setInterval(() => {
+			this.workingIconFrame++;
+			this.ui.requestRender();
+		}, WORKING_ICON_INTERVAL_MS);
+		this.animationTimer.unref();
 		if (!this.openingShellActive) {
 			if (!this.ui.children.includes(this)) this.ui.addChild(this);
 			this.ui.setFocus(this);
@@ -881,16 +902,25 @@ export class AgentsViewMode implements Component, Focusable {
 		this.ui.requestRender(true);
 	}
 
-	finishOpeningSession(): void {
+	finishOpeningSession(): InteractiveModeOptions["opening"] {
+		if (!this.openingEditor) return;
+		clearInterval(this.animationTimer);
+		this.animationTimer = undefined;
+		const editor = this.openingEditor;
+		this.openingEditor = undefined;
 		this.openingSummary = undefined;
-		if (!this.openingShellActive) return;
-		this.ui.stop({ preserveAltScreen: true, flushFullscreen: false });
+		// Keep the input parser alive. A bracketed paste may span the handoff.
+		this.ui.exitFullscreen({ leaveAltScreen: false, flush: false });
 		this.ui.removeChild(this);
 		this.openingShellActive = false;
+		return { ui: this.ui, editor };
 	}
 
 	handleInput(data: string): void {
-		if (this.openingSummary) return;
+		if (this.openingEditor) {
+			this.openingEditor.handleInput(data);
+			return;
+		}
 		// A roster change can move the selection while delete is in flight.
 		// Do not turn a repeated key into an open or a second deletion.
 		if (this.agentDeletionInProgress) {
@@ -997,6 +1027,7 @@ export class AgentsViewMode implements Component, Focusable {
 					title: getAgentsViewSessionTitle(summary),
 					cwd: summary.cwd,
 					model: summary.model?.name ?? summary.model?.id,
+					frame: this.workingIconFrame,
 				},
 				width,
 				height,
@@ -2132,8 +2163,7 @@ export class AgentsViewMode implements Component, Focusable {
 		this.clearDeleteConfirmation({ render: false });
 		this.setStatusMessage(undefined, { render: false });
 		if (result.type === "open") {
-			this.openingSummary = result.summary;
-			this.ui.requestRender(true);
+			this.beginOpeningSession(result.summary);
 		} else {
 			this.ui.stop({
 				preserveAltScreen: result.type !== "exit",
@@ -2316,8 +2346,11 @@ export class AgentsViewMode implements Component, Focusable {
 	}
 
 	private renderDock(width: number): string[] {
-		if (this.openingSummary) return [];
 		const safeWidth = Math.max(1, width);
+		if (this.openingEditor) {
+			const hint = truncateToWidth("  Draft now · Send when the session opens", safeWidth);
+			return [...this.openingEditor.render(safeWidth), theme.fg("muted", hint)];
+		}
 		return [this.renderHints(safeWidth)].map((line) => this.finalizeRenderedLine(line, safeWidth));
 	}
 

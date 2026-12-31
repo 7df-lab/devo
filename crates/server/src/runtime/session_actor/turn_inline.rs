@@ -14,6 +14,7 @@ use crate::turn::RuntimeTurn;
 
 use super::SessionActorState;
 use super::snapshots::HookContextSnapshot;
+use super::state::LiveTextItems;
 
 /// Mutable session fields updated during an active turn without mailbox round-trips.
 ///
@@ -22,6 +23,9 @@ use super::snapshots::HookContextSnapshot;
 /// the turn completes via `MergeTurn`.
 pub(crate) struct TurnInlineState {
     pub(crate) turn_id: NativeTurnId,
+    /// The event task takes a handle once, so individual deltas never wait for
+    /// the session stream lock or copy the growing transcript.
+    pub(crate) live_text: Arc<std::sync::Mutex<LiveTextItems>>,
     pub(crate) turn_kind: TurnKind,
     pub(crate) next_item_seq: u64,
     pub(crate) loaded_item_count: u64,
@@ -62,6 +66,7 @@ impl TurnInlineState {
     pub(crate) fn new(state: &SessionActorState, turn: &RuntimeTurn) -> Self {
         Self {
             turn_id: turn.native.id,
+            live_text: Default::default(),
             turn_kind: turn.native.kind,
             next_item_seq: state.next_item_seq,
             loaded_item_count: state.loaded_item_count,

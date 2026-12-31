@@ -153,8 +153,13 @@ or Ctrl+N to create a session.
 
 ## Transcript navigation
 
-When you run `devo resume <session-id>`, the terminal opens with the latest
-50 transcript items. Scroll up with the wheel or Page Up to fetch earlier
+Open a saved or working session from Agents View to start drafting immediately.
+Press Enter to send once the chat opens. Keystrokes during connection never queue
+a submission. If opening fails, retry that session to recover the draft.
+
+Agents View, `/resume <session-id>` and `devo resume <session-id>` open with the
+latest 50 transcript items. When a turn is running, its streamed text appears
+alongside the saved messages. Scroll up with the wheel or Page Up to fetch earlier
 pages while keeping your place. Ctrl+End returns to live output. In inline
 mode, press Page Up to load an earlier page into terminal scrollback.
 The initial transcript shares the request started during resume. A failed

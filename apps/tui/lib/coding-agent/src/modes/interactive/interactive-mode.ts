@@ -155,7 +155,7 @@ import { parseGitUrl } from "../../utils/git.js";
 import { resizeImage } from "../../utils/image-resize.js";
 import { getCwdRelativePath } from "../../utils/paths.js";
 import { killTrackedDetachedChildren } from "../../utils/shell.js";
-import { ensureTool, ensureToolWithStatus, formatMissingRipgrepMessage } from "../../utils/tools-manager.js";
+import { formatMissingRipgrepMessage, getInteractiveTool } from "../../utils/tools-manager.js";
 import { checkForNewPiVersion } from "../../utils/version-check.js";
 import type {
 	AgentConnection,
@@ -213,6 +213,7 @@ import { ConversationContainer } from "./components/conversation-container.js";
 import { attachTranscriptPager } from "./transcript-pager.js";
 import { CountdownTimer } from "./components/countdown-timer.js";
 import { CustomEditor } from "./components/custom-editor.js";
+import type { OpeningSessionEditor } from "./components/opening-session-editor.js";
 import { FollowUpSuggestion } from "./follow-up-suggestion.js";
 import { CustomMessageComponent } from "./components/custom-message.js";
 import { DaxnutsComponent } from "./components/daxnuts.js";
@@ -629,6 +630,8 @@ export interface InteractiveModeOptions {
 	promptStashStore?: ClientPromptStashStore;
 	/** Initial stable session id used to scope prompt stash state. */
 	promptStashSessionId?: string;
+	/** Draft begun in Agents View while the connection was attaching. */
+	opening?: { ui: TUI; editor: OpeningSessionEditor };
 	/** Override splash logo/title metadata (e.g. Devo product branding). */
 	brandSplash?: Pick<BrandSplashHeaderOptions, "logo" | "title" | "getProxy">;
 	/** Display / update-check version label. Defaults to package VERSION. */
@@ -856,6 +859,7 @@ export class InteractiveMode {
 	private nextImageMarkerId = 1;
 
 	private unsubscribe?: () => void;
+	private readonly unsubscribeInvalidation: () => void;
 	private signalCleanupHandlers: Array<() => void> = [];
 
 	private autoCompactionLoader: Loader | undefined = undefined;
@@ -940,7 +944,7 @@ export class InteractiveMode {
 		if (this.bindLocalSessionExtensions && !options.localSessionHost) {
 			throw new Error("Local extension binding requires localSessionHost");
 		}
-		this.agentConnection.onBeforeSessionInvalidate(() => {
+		this.unsubscribeInvalidation = this.agentConnection.onBeforeSessionInvalidate(() => {
 			this.activityInvalidated = true;
 			this.scheduledMutationRevision += 1;
 			this.activityMonitor?.stop();
@@ -954,7 +958,7 @@ export class InteractiveMode {
 		});
 		this.version = options.version ?? VERSION;
 		this.appTitle = options.appTitle ?? APP_TITLE;
-		this.ui = new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor());
+		this.ui = options.opening?.ui ?? new TUI(new ProcessTerminal(), this.settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.ui.addInputListener((data) => {
 			// Inline terminal scrollback does not report scroll position.
@@ -981,7 +985,8 @@ export class InteractiveMode {
 		setKeybindings(this.keybindings);
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
 		const autocompleteMaxVisible = this.settingsManager.getAutocompleteMaxVisible();
-		this.defaultEditor = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
+		options.opening?.editor.attachToChat(this.promptStashState);
+		this.defaultEditor = options.opening?.editor ?? new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
 			isArgumentCommand: builtinSlashCommandTakesArgument,
@@ -1308,14 +1313,6 @@ export class InteractiveMode {
 
 		this.registerSignalHandlers();
 
-		// Ensure fd and rg are available (downloads if missing, adds to PATH via getBinDir)
-		// fd powers autocomplete, and rg is available for shell commands.
-		const [fdPath, rgResult] = await Promise.all([ensureTool("fd"), ensureToolWithStatus("rg")]);
-		this.fdPath = fdPath;
-		if (rgResult.status === "unavailable") {
-			this.showWarning(formatMissingRipgrepMessage(rgResult));
-		}
-
 		this.ui.addChild(this.headerContainer);
 
 		// Compact butterfly beside runtime metadata.
@@ -1379,8 +1376,11 @@ export class InteractiveMode {
 
 		this.setupKeyHandlers();
 		this.setupEditorSubmitHandler();
-
-		this.ui.start();
+		if (this.options.opening) {
+			this.latestEditorPromptStash = this.snapshotPromptStash(this.editor.getText());
+		} else {
+			this.ui.start();
+		}
 		this.fullscreenEnabled =
 			(this.options.forceFullscreen === true || this.settingsManager.getFullscreen()) &&
 			process.stdout.isTTY === true;
@@ -1389,6 +1389,17 @@ export class InteractiveMode {
 		}
 		this.isInitialized = true;
 
+		// Optional helpers can involve a download. Start the editor and transcript independently.
+		void getInteractiveTool("fd").then((result) => {
+			if (!this.isInitialized || result.status !== "available") return;
+			this.fdPath = result.path;
+			if (this.autocompleteProvider) this.setupAutocompleteProvider();
+		});
+		void getInteractiveTool("rg").then((result) => {
+			if (this.isInitialized && result.status === "unavailable") {
+				this.showWarning(formatMissingRipgrepMessage(result));
+			}
+		});
 		await this.initializeSessionTranscript();
 		this.startPostRenderRefreshes();
 
@@ -9071,18 +9082,23 @@ export class InteractiveMode {
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
 		this.stopWorkingLoader();
-		try {
-			const result = options?.withSession
-				? await this.withActivityTransition(() => this.getLocalSessionHost().switchSession(sessionPath, {
-						withSession: options.withSession,
-					}))
-				: await this.withActivityTransition(() => this.agentConnection.switchSession(sessionPath));
-			if (result.cancelled) {
-				return result;
-			}
-			await this.renderCurrentSessionState();
-			this.showStatus("Resumed session");
+		const resume = async (cwdOverride?: string) => {
+			const generation = this.sessionEventGeneration;
+			const cwd = cwdOverride ? { cwdOverride } : {};
+			const result = await this.withActivityTransition(() => options?.withSession
+				? this.getLocalSessionHost().switchSession(sessionPath, { ...cwd, withSession: options.withSession })
+				: this.agentConnection.switchSession(sessionPath, { ...cwd, historyLoadMode: "paged" }));
+			if (result.cancelled) return result;
+
+			// Native emits session_replaced before switchSession resolves. Its queued
+			// render already owns history and any live events that arrived during it.
+			if (generation !== this.sessionEventGeneration) await this.sessionEventQueue;
+			else await this.renderCurrentSessionState();
+			this.showStatus(cwdOverride ? "Resumed session in current cwd" : "Resumed session");
 			return result;
+		};
+		try {
+			return await resume();
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
 				const selectedCwd = await this.promptForMissingSessionCwd(error);
@@ -9090,18 +9106,7 @@ export class InteractiveMode {
 					this.showStatus("Resume cancelled");
 					return { cancelled: true };
 				}
-				const result = options?.withSession
-					? await this.withActivityTransition(() => this.getLocalSessionHost().switchSession(sessionPath, {
-							cwdOverride: selectedCwd,
-							withSession: options.withSession,
-						}))
-					: await this.withActivityTransition(() => this.agentConnection.switchSession(sessionPath, { cwdOverride: selectedCwd }));
-				if (result.cancelled) {
-					return result;
-				}
-				await this.renderCurrentSessionState();
-				this.showStatus("Resumed session in current cwd");
-				return result;
+				return resume(selectedCwd);
 			}
 			return this.handleFatalRuntimeError("Failed to resume session", error);
 		}
@@ -10671,6 +10676,7 @@ ${interrupt ? `| \`${interrupt}\` | Interrupt current operation |\n` : ""}${shor
 		this.clearExtensionTerminalInputListeners();
 		this.footer.dispose();
 		this.footerDataProvider.dispose();
+		this.unsubscribeInvalidation();
 		if (this.unsubscribe) {
 			this.unsubscribe();
 		}

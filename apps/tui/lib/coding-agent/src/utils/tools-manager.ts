@@ -5,9 +5,11 @@ import { arch, platform } from "os";
 import { join } from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
+import { promisify } from "node:util";
 import { APP_NAME, getBinDir } from "../config.js";
-import { spawnSyncHidden } from "./child-process.js";
+import { execFileHidden } from "./child-process.js";
 
+const runHelper = promisify(execFileHidden);
 const TOOLS_DIR = getBinDir();
 const NETWORK_TIMEOUT_MS = 10_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
@@ -98,30 +100,30 @@ const TOOLS: Record<string, ToolConfig> = {
 };
 
 // Check that a command both launches and reports a successful version.
-function commandWorks(cmd: string): boolean {
+async function commandWorks(cmd: string): Promise<boolean> {
 	try {
-		const result = spawnSyncHidden(cmd, ["--version"], { stdio: "pipe", timeout: COMMAND_TIMEOUT_MS });
-		return !result.error && result.status === 0;
+		await runHelper(cmd, ["--version"], { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS });
+		return true;
 	} catch {
 		return false;
 	}
 }
 
 // Get the path to a tool (system-wide or in our tools dir)
-export function getToolPath(tool: ManagedTool): string | null {
+export async function getToolPath(tool: ManagedTool): Promise<string | null> {
 	const config = TOOLS[tool];
 	if (!config) return null;
 
 	// Check our tools directory first
 	const localPath = join(TOOLS_DIR, config.binaryName + (platform() === "win32" ? ".exe" : ""));
-	if (existsSync(localPath) && commandWorks(localPath)) {
+	if (existsSync(localPath) && await commandWorks(localPath)) {
 		return localPath;
 	}
 
 	// Check system PATH - if found, just return the command name (it's in PATH)
 	const systemBinaryNames = config.systemBinaryNames ?? [config.binaryName];
 	for (const systemBinaryName of systemBinaryNames) {
-		if (commandWorks(systemBinaryName)) {
+		if (await commandWorks(systemBinaryName)) {
 			return systemBinaryName;
 		}
 	}
@@ -224,11 +226,7 @@ async function downloadTool(tool: ManagedTool): Promise<string> {
 
 	try {
 		if (assetName.endsWith(".tar.gz")) {
-			const extractResult = spawnSyncHidden("tar", ["xzf", archivePath, "-C", extractDir], { stdio: "pipe" });
-			if (extractResult.error || extractResult.status !== 0) {
-				const errMsg = extractResult.error?.message ?? extractResult.stderr?.toString().trim() ?? "unknown error";
-				throw new Error(`Failed to extract ${assetName}: ${errMsg}`);
-			}
+			await runHelper("tar", ["xzf", archivePath, "-C", extractDir], { encoding: "utf8" });
 		} else if (assetName.endsWith(".zip")) {
 			await extractZip(archivePath, { dir: extractDir });
 		} else {
@@ -257,7 +255,7 @@ async function downloadTool(tool: ManagedTool): Promise<string> {
 		if (plat !== "win32") {
 			chmodSync(binaryPath, 0o755);
 		}
-		if (!commandWorks(binaryPath)) {
+		if (!(await commandWorks(binaryPath))) {
 			rmSync(binaryPath, { force: true });
 			throw new Error(`Installed ${config.name} binary failed its version check`);
 		}
@@ -321,7 +319,7 @@ export function formatMissingRipgrepMessage(result: ToolUnavailableResult): stri
 
 // Ensure a tool is available, downloading if necessary, and retain why provisioning failed.
 export async function ensureToolWithStatus(tool: ManagedTool, silent: boolean = true): Promise<ToolEnsureResult> {
-	const existingPath = getToolPath(tool);
+	const existingPath = await getToolPath(tool);
 	if (existingPath) {
 		return { status: "available", path: existingPath };
 	}
@@ -381,4 +379,19 @@ export async function ensureToolWithStatus(tool: ManagedTool, silent: boolean = 
 export async function ensureTool(tool: ManagedTool, silent: boolean = true): Promise<string | undefined> {
 	const result = await ensureToolWithStatus(tool, silent);
 	return result.status === "available" ? result.path : undefined;
+}
+
+// Each chat and the session list share a process. Reuse helper discovery and
+// in-flight installs across handoffs, but allow a failed install to be retried.
+const interactiveTools = new Map<ManagedTool, Promise<ToolEnsureResult>>();
+
+export function getInteractiveTool(tool: ManagedTool): Promise<ToolEnsureResult> {
+	const existing = interactiveTools.get(tool);
+	if (existing) return existing;
+	const pending = ensureToolWithStatus(tool).then((result) => {
+		if (result.status === "unavailable") interactiveTools.delete(tool);
+		return result;
+	});
+	interactiveTools.set(tool, pending);
+	return pending;
 }

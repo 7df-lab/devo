@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
 use devo_protocol::native::ids::SessionId;
-use devo_protocol::native::ids::{
-    ItemId as NativeItemId, SessionId as NativeSessionId, TurnId as NativeTurnId,
-};
+use devo_protocol::native::ids::{SessionId as NativeSessionId, TurnId as NativeTurnId};
 
 use super::super::ServerRuntime;
 use super::context_compaction::ContextCompactionLifecycle;
 use super::item_stream::{
-    complete_assistant_item, complete_reasoning_item, push_assistant_text_delta,
+    TextChannel, complete_assistant_item, complete_open_text_items, complete_reasoning_item,
 };
 use super::tool_display::{
     command_display_from_input, tool_start_item_from_input, tool_start_item_from_result,
@@ -22,9 +20,8 @@ use super::trace::{
 use super::types::{PendingToolCall, ToolDisplayKind, TurnEventStreamSummary};
 use crate::ItemDeltaKind;
 use crate::item_delta_notification;
-use crate::runtime::session_actor::state::SessionStreamState;
+use crate::runtime::session_actor::state::{LiveTextItems, SessionStreamState};
 use devo_protocol::native::event::ServerNotification;
-use devo_protocol::native::item::Item;
 use tokio::sync::mpsc;
 
 pub(crate) const QUERY_EVENT_CHANNEL_CAPACITY: usize = 8192;
@@ -84,16 +81,14 @@ pub(crate) fn spawn_turn_event_stream(
         let native_session_id = turn_for_events.native.session_id;
         let native_turn_id = turn_for_events.native.id;
         let usage_session_id = session_id;
-        let mut assistant_item_id = None;
-        let mut assistant_item_seq = None;
-        let mut assistant_delta_seq = 0_u64;
-        let mut assistant_text = String::new();
-        let mut reasoning_item_id = None;
-        let mut reasoning_item_seq = None;
-        let mut reasoning_text = String::new();
-        // Native delta chunk counters (L2-DES-APP-009 DD-2): per item,
-        // reset when a new item starts.
-        let mut reasoning_delta_seq = 0_u64;
+        let live = event_stream
+            .lock()
+            .await
+            .turn_inline
+            .as_ref()
+            .filter(|inline| inline.turn_id == native_turn_id)
+            .map(|inline| Arc::clone(&inline.live_text))
+            .unwrap_or_default();
         let mut command_output_delta_seqs: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
         let mut tool_input_delta_seqs: std::collections::HashMap<String, u64> =
@@ -191,72 +186,24 @@ pub(crate) fn spawn_turn_event_stream(
                     last_context_breakdown = Some(breakdown);
                 }
                 devo_core::QueryEvent::TextDelta(text) => {
-                    push_assistant_text_delta(
-                        &runtime,
-                        &event_stream,
-                        native_session_id,
-                        native_turn_id,
-                        &mut assistant_item_id,
-                        &mut assistant_item_seq,
-                        &mut assistant_text,
-                        &mut assistant_delta_seq,
-                        text,
-                    )
-                    .await;
+                    TextChannel::Assistant
+                        .push_delta(&runtime, &live, native_session_id, native_turn_id, text)
+                        .await;
                 }
                 devo_core::QueryEvent::ModelResponseCompleted => {
-                    // This boundary owns the same local stream state as tool
-                    // transitions; close it before the steered response starts.
-                    complete_open_reasoning_item(
-                        &runtime,
-                        native_session_id,
-                        native_turn_id,
-                        &mut reasoning_item_id,
-                        &mut reasoning_item_seq,
-                        &mut reasoning_text,
-                        &event_stream,
-                    )
-                    .await;
-                    if let (Some(item_id), Some(item_seq)) =
-                        (assistant_item_id.take(), assistant_item_seq.take())
-                    {
-                        complete_assistant_item(
-                            &runtime,
-                            native_session_id,
-                            native_turn_id,
-                            item_id,
-                            item_seq,
-                            std::mem::take(&mut assistant_text),
-                        )
+                    // Close the previous response before the steered one starts.
+                    complete_open_text_items(&runtime, &live, native_session_id, native_turn_id)
                         .await;
-                    }
-                    assistant_delta_seq = 0;
                 }
                 devo_core::QueryEvent::ReasoningDelta(text) => {
-                    handle_reasoning_delta(
-                        &runtime,
-                        &event_stream,
-                        native_session_id,
-                        native_turn_id,
-                        text,
-                        &mut reasoning_item_id,
-                        &mut reasoning_item_seq,
-                        &mut reasoning_text,
-                        &mut reasoning_delta_seq,
-                    )
-                    .await;
+                    TextChannel::Reasoning
+                        .push_delta(&runtime, &live, native_session_id, native_turn_id, text)
+                        .await;
                 }
                 devo_core::QueryEvent::ReasoningCompleted => {
-                    complete_open_reasoning_item(
-                        &runtime,
-                        native_session_id,
-                        native_turn_id,
-                        &mut reasoning_item_id,
-                        &mut reasoning_item_seq,
-                        &mut reasoning_text,
-                        &event_stream,
-                    )
-                    .await;
+                    TextChannel::Reasoning
+                        .complete(&runtime, &live, native_session_id, native_turn_id)
+                        .await;
                 }
                 devo_core::QueryEvent::ToolUseStart { id, name, input } => {
                     handle_tool_use_start(
@@ -268,12 +215,7 @@ pub(crate) fn spawn_turn_event_stream(
                         input,
                         &mut tool_names_by_id,
                         &mut pending_tool_calls,
-                        &mut reasoning_item_id,
-                        &mut reasoning_item_seq,
-                        &mut reasoning_text,
-                        &mut assistant_item_id,
-                        &mut assistant_item_seq,
-                        &mut assistant_text,
+                        &live,
                         &event_tool_registry,
                     )
                     .await;
@@ -398,13 +340,12 @@ pub(crate) fn spawn_turn_event_stream(
             .await;
         {
             let mut stream = event_stream.lock().await;
-            if let (Some(item_id), Some(item_seq)) = (assistant_item_id, assistant_item_seq) {
-                stream.deferred_assistant =
-                    Some((item_id, item_seq, std::mem::take(&mut assistant_text)));
+            let mut items = live.lock().expect("live text");
+            if let Some(item) = items.assistant.take() {
+                stream.deferred_assistant = Some((item.id, item.seq, item.text));
             }
-            if let (Some(item_id), Some(item_seq)) = (reasoning_item_id, reasoning_item_seq) {
-                stream.deferred_reasoning =
-                    Some((item_id, item_seq, std::mem::take(&mut reasoning_text)));
+            if let Some(item) = items.reasoning.take() {
+                stream.deferred_reasoning = Some((item.id, item.seq, item.text));
             }
         }
         complete_deferred_stream_items(&runtime, &event_stream, native_session_id, native_turn_id)
@@ -450,80 +391,6 @@ fn log_dequeued_query_event(event: &devo_core::QueryEvent) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_reasoning_delta(
-    runtime: &Arc<ServerRuntime>,
-    event_stream: &Arc<tokio::sync::Mutex<SessionStreamState>>,
-    session_id: NativeSessionId,
-    turn_id: NativeTurnId,
-    text: String,
-    reasoning_item_id: &mut Option<NativeItemId>,
-    reasoning_item_seq: &mut Option<u64>,
-    reasoning_text: &mut String,
-    reasoning_delta_seq: &mut u64,
-) {
-    let (item_id, item_seq) = match (*reasoning_item_id, *reasoning_item_seq) {
-        (Some(item_id), Some(item_seq)) => (item_id, item_seq),
-        (None, None) => {
-            let (item_id, item_seq) = runtime
-                .start_native_item(
-                    session_id,
-                    turn_id,
-                    Item::Reasoning {
-                        text: String::new(),
-                        provider_payload_ref: None,
-                    },
-                )
-                .await;
-            *reasoning_item_id = Some(item_id);
-            *reasoning_item_seq = Some(item_seq);
-            *reasoning_delta_seq = 0;
-            (item_id, item_seq)
-        }
-        _ => return,
-    };
-    reasoning_text.push_str(&text);
-    let chunk_index = *reasoning_delta_seq;
-    *reasoning_delta_seq = reasoning_delta_seq.saturating_add(1);
-    runtime
-        .broadcast_notification(item_delta_notification(
-            ItemDeltaKind::ReasoningTextDelta,
-            session_id,
-            item_id,
-            chunk_index,
-            text,
-        ))
-        .await;
-    // Deferred reasoning text is written once when the event stream drains.
-    let _ = (event_stream, item_seq, item_id, reasoning_text);
-}
-
-async fn complete_open_reasoning_item(
-    runtime: &Arc<ServerRuntime>,
-    session_id: NativeSessionId,
-    turn_id: NativeTurnId,
-    reasoning_item_id: &mut Option<NativeItemId>,
-    reasoning_item_seq: &mut Option<u64>,
-    reasoning_text: &mut String,
-    event_stream: &Arc<tokio::sync::Mutex<SessionStreamState>>,
-) {
-    if let (Some(item_id), Some(item_seq)) = (reasoning_item_id.take(), reasoning_item_seq.take()) {
-        if let Ok(mut stream) = event_stream.try_lock() {
-            stream.deferred_reasoning.take();
-        }
-        complete_reasoning_item(
-            runtime,
-            session_id,
-            turn_id,
-            item_id,
-            item_seq,
-            reasoning_text.clone(),
-        )
-        .await;
-        reasoning_text.clear();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn handle_tool_use_start(
     runtime: &Arc<ServerRuntime>,
     session_id: NativeSessionId,
@@ -533,41 +400,13 @@ async fn handle_tool_use_start(
     input: serde_json::Value,
     tool_names_by_id: &mut std::collections::HashMap<String, String>,
     pending_tool_calls: &mut std::collections::HashMap<String, PendingToolCall>,
-    reasoning_item_id: &mut Option<NativeItemId>,
-    reasoning_item_seq: &mut Option<u64>,
-    reasoning_text: &mut String,
-    assistant_item_id: &mut Option<NativeItemId>,
-    assistant_item_seq: &mut Option<u64>,
-    assistant_text: &mut String,
+    live: &std::sync::Mutex<LiveTextItems>,
     event_tool_registry: &Arc<devo_core::tools::ToolRegistry>,
 ) {
     tool_names_by_id.insert(id.clone(), name.clone());
     // The provider may emit prose after its early empty-input tool start.
     // Settle that prose before the full-input refresh as well as a new call.
-    if let (Some(item_id), Some(item_seq)) = (reasoning_item_id.take(), reasoning_item_seq.take()) {
-        complete_reasoning_item(
-            runtime,
-            session_id,
-            turn_id,
-            item_id,
-            item_seq,
-            reasoning_text.clone(),
-        )
-        .await;
-        reasoning_text.clear();
-    }
-    if let (Some(item_id), Some(item_seq)) = (assistant_item_id.take(), assistant_item_seq.take()) {
-        complete_assistant_item(
-            runtime,
-            session_id,
-            turn_id,
-            item_id,
-            item_seq,
-            assistant_text.clone(),
-        )
-        .await;
-        assistant_text.clear();
-    }
+    complete_open_text_items(runtime, live, session_id, turn_id).await;
     if let Some(mut pending) = pending_tool_calls.remove(&id) {
         let input_is_empty = |value: &serde_json::Value| {
             value.is_null() || matches!(value, serde_json::Value::Object(map) if map.is_empty())

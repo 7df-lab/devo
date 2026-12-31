@@ -3,6 +3,7 @@ use super::super::ServerRuntime;
 use devo_protocol::native::event::{DeltaChannel, LiveItemSnapshot, StreamSelector};
 use devo_protocol::native::item::Item;
 use devo_protocol::native::session::SessionStatus;
+use std::sync::Arc;
 
 impl ServerRuntime {
     /// Folder snapshots use the startup-maintained index, never replay every
@@ -48,40 +49,35 @@ impl ServerRuntime {
             let Some(stream) = self.active_stream_state(*session_id).await else {
                 continue;
             };
-            let (turn_id, assistant, reasoning) = {
+            let (turn_id, live) = {
                 let stream = stream.lock().await;
                 let Some(inline) = stream.turn_inline.as_ref() else {
                     continue;
                 };
-                (
-                    inline.turn_id,
-                    stream.deferred_assistant.clone(),
-                    stream.deferred_reasoning.clone(),
-                )
+                (inline.turn_id, Arc::clone(&inline.live_text))
             };
-            if let Some((item_id, seq, text)) = assistant {
+            let items = live.lock().expect("live text").clone();
+            if let Some(item) = items.assistant {
                 snapshots.push(super::native_surface::live_item_snapshot(
                     *session_id,
                     turn_id,
-                    item_id,
-                    seq,
-                    Item::AssistantMessage { text: text.clone() },
+                    Item::AssistantMessage {
+                        text: item.text.clone(),
+                    },
                     DeltaChannel::AssistantMessage,
-                    text,
+                    item,
                 ));
             }
-            if let Some((item_id, seq, text)) = reasoning {
+            if let Some(item) = items.reasoning {
                 snapshots.push(super::native_surface::live_item_snapshot(
                     *session_id,
                     turn_id,
-                    item_id,
-                    seq,
                     Item::Reasoning {
-                        text: text.clone(),
+                        text: item.text.clone(),
                         provider_payload_ref: None,
                     },
                     DeltaChannel::Reasoning,
-                    text,
+                    item,
                 ));
             }
         }

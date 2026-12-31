@@ -1,7 +1,7 @@
 //! Exercise the production item boundary handlers, not a reimplemented projector.
 use super::*;
 use anyhow::{Context, Result};
-use devo_protocol::native::ids::{SessionId, TurnId};
+use devo_protocol::native::ids::{ItemId, SessionId, TurnId};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
@@ -55,7 +55,7 @@ async fn fixture_with_provider(
 async fn lifecycle_until(
     notifications: &mut mpsc::Receiver<Value>,
     method: &str,
-    id: NativeItemId,
+    id: ItemId,
 ) -> Result<Vec<Value>> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut lifecycle = Vec::new();
@@ -100,13 +100,11 @@ fn lifecycle_signature(events: &[Value]) -> Vec<Value> {
 async fn full_tool_input_refresh_settles_prose_between_early_and_full_tool_start() -> Result<()> {
     let home = tempfile::tempdir()?;
     let (runtime, session, _connection, mut notifications) = fixture(home.path()).await?;
-    let stream = Arc::new(tokio::sync::Mutex::new(SessionStreamState::default()));
+    let live = std::sync::Mutex::new(LiveTextItems::default());
     let turn = TurnId::new();
     let registry = Arc::new(devo_core::tools::ToolRegistry::new());
     let mut names = std::collections::HashMap::new();
     let mut pending = std::collections::HashMap::new();
-    let (mut reasoning_id, mut reasoning_seq, mut reasoning_text) = (None, None, String::new());
-    let (mut id, mut seq, mut text) = (None, None, String::new());
     handle_tool_use_start(
         &runtime,
         session,
@@ -116,30 +114,21 @@ async fn full_tool_input_refresh_settles_prose_between_early_and_full_tool_start
         Value::Null,
         &mut names,
         &mut pending,
-        &mut reasoning_id,
-        &mut reasoning_seq,
-        &mut reasoning_text,
-        &mut id,
-        &mut seq,
-        &mut text,
+        &live,
         &registry,
     )
     .await;
     let tool_id = pending["call"].item_id;
-    let mut delta_seq = 0;
-    push_assistant_text_delta(
-        &runtime,
-        &stream,
-        session,
-        turn,
-        &mut id,
-        &mut seq,
-        &mut text,
-        &mut delta_seq,
-        "Interleaved prose".into(),
-    )
-    .await;
-    let prose_id = id.context("interleaved prose id")?;
+    TextChannel::Assistant
+        .push_delta(&runtime, &live, session, turn, "Interleaved prose".into())
+        .await;
+    let prose_id = live
+        .lock()
+        .expect("live text")
+        .assistant
+        .as_ref()
+        .context("interleaved prose")?
+        .id;
     handle_tool_use_start(
         &runtime,
         session,
@@ -149,16 +138,11 @@ async fn full_tool_input_refresh_settles_prose_between_early_and_full_tool_start
         json!({"code":"print(1)"}),
         &mut names,
         &mut pending,
-        &mut reasoning_id,
-        &mut reasoning_seq,
-        &mut reasoning_text,
-        &mut id,
-        &mut seq,
-        &mut text,
+        &live,
         &registry,
     )
     .await;
-    assert_eq!((id, seq, text), (None, None, String::new()));
+    assert!(live.lock().expect("live text").assistant.is_none());
     assert_eq!(
         (
             pending.len(),

@@ -2,7 +2,10 @@ import { readHistoryWindow, transcriptTurnStates } from "./native-history-window
 import { applyInterruptedTurnsToAgentMessages } from "./native-to-pi/interrupted-history.js";
 import { requireSessionWorkspace, type WorkspaceTrust } from "./workspace-trust.js";
 import { textHydrationState } from "./native-to-pi/stream-hydration-state.js";
-import { completedItemRevisions, notificationItemIdentity, runningAssistantItems, normalizeHistoryItems, hydrateRunningText } from "./native-history-hydration.js";
+import {
+  completedItemRevisions, notificationItemIdentity, runningAssistantItems, normalizeHistoryItems, hydrateRunningText,
+  SubscriptionTextRecovery, type TextRecoverySnapshot,
+} from "./native-history-hydration.js";
 import { invocableSkills, runSkillsCommand, skillPromptInput, skillSelectorFirst } from "./native-skills.js";
 import type { SessionRecoverResult, SkillListResult } from "./generated/protocol/native.js";
 import { nativeShellTasks } from "./native-to-pi/shell-activity.js";
@@ -275,6 +278,7 @@ export class NativeAgentConnection implements AgentConnection {
   private transcriptNavigationGeneration = 0;
   private pendingInitialMessages?: { sessionId: string; revision: number; mode: "paged" | "deferred"; promise: Promise<never[]> };
   private readonly olderHistory = new WeakMap<unknown[], NonNullable<AgentConnectionSnapshot["loadOlderHistory"]>>();
+  private textRecovery?: SubscriptionTextRecovery;
   private recoveredText: Array<Record<string, unknown>> = [];
   private streamState: StreamState = createStreamState();
   private readonly providerLogout = new ProviderLogoutState();
@@ -495,6 +499,11 @@ export class NativeAgentConnection implements AgentConnection {
       this.fanoutWatchedSession(method, params);
       return;
     }
+    const textDelta = method === "item/assistantMessage/delta" || method === "item/reasoning/delta";
+    if (textDelta && this.textRecovery?.covers(p)) {
+      this.fanoutWatchedSession(method, params);
+      return;
+    }
     if (method.startsWith("session/goal/")) {
       const wireGoal = p.goal as Record<string, unknown> | undefined;
       const goalId = wireGoal?.id ?? wireGoal?.goalId ?? p.goalId ?? p.goal_id;
@@ -509,7 +518,8 @@ export class NativeAgentConnection implements AgentConnection {
       }
     }
     if (
-      appliesToActiveSession &&
+      // Text chunks are transient. They update the live accumulator, never the durable page.
+      appliesToActiveSession && !textDelta &&
       (method.startsWith("turn/") ||
         method.startsWith("item/") ||
         method.startsWith("message/") ||
@@ -1146,6 +1156,7 @@ export class NativeAgentConnection implements AgentConnection {
   ): Promise<void> {
     const sessionId = this.requireSessionId();
     const transitionGeneration = options.transitionGeneration ?? this.sessionTransitionGeneration;
+    this.textRecovery = options.replay === "snapshotOnly" ? new SubscriptionTextRecovery() : undefined;
     const previousSubscriptionId = this.subscriptionId;
     if (previousSubscriptionId) {
       try {
@@ -1158,18 +1169,22 @@ export class NativeAgentConnection implements AgentConnection {
       if (this.subscriptionId === previousSubscriptionId) this.subscriptionId = null;
       if (transitionGeneration !== this.sessionTransitionGeneration) return;
     }
-    const after = this.subscriptionCursors.map((c) => ({
+    const after = options.replay === "snapshotOnly" ? [] : this.subscriptionCursors.map((c) => ({
       streamId: c.streamId,
       seq: c.seq,
     }));
+    const queueRevision = this.queueRevision;
     const result = (await this.rpc.request("subscription/create", {
       selectors: [{ kind: "session", sessionId }],
       includeSnapshot: true,
       ...(options.replay ? { replay: options.replay } : {}),
       after,
+    }).catch(error => {
+      if (transitionGeneration === this.sessionTransitionGeneration) this.textRecovery = undefined;
+      throw error;
     })) as {
       subscriptionId?: string;
-      recoverySnapshots?: Array<{ item: Record<string, unknown> }>;
+      recoverySnapshots?: TextRecoverySnapshot[];
       snapshots?: Array<Record<string, unknown>>;
       replay?: Array<Record<string, unknown>>;
       cursors?: Array<{ streamId: string; seq: number }>;
@@ -1195,6 +1210,9 @@ export class NativeAgentConnection implements AgentConnection {
       // Restore the target's current state before replay; a fresh attachment
       // may never receive the statusChanged event that started compaction.
       if (Array.isArray(session.flags)) this.isCompacting = session.flags.includes("compacting");
+      if (options.replay === "snapshotOnly" && this.queueRevision === queueRevision && Array.isArray(data.queue)) {
+        this.applyQueueEntries(data.queue);
+      }
       const activeTurn = (data.activeTurn ?? data.active_turn) as
         | { id?: string; startedAt?: string }
         | null
@@ -1232,6 +1250,7 @@ export class NativeAgentConnection implements AgentConnection {
       ? runningAssistantItems((result.recoverySnapshots ?? []).map(snapshot => snapshot.item))
         .filter(item => item.sessionId === sessionId && item.turnId === this.expectedTurnId)
       : [];
+    this.textRecovery?.reconcile(this.streamState, result.recoverySnapshots ?? [], this.recoveredText);
     if (!snapshotHasActiveTurn) {
       this.isStreaming = false;
       this.expectedTurnId = null;
@@ -1246,14 +1265,13 @@ export class NativeAgentConnection implements AgentConnection {
     }
 
     if (this.subscriptionId && this.subscriptionCursors.length > 0) {
-      try {
-        await this.rpc.request("subscription/ack", {
-          subscriptionId: this.subscriptionId,
-          cursors: this.subscriptionCursors,
-        });
-      } catch {
-        // best-effort
-      }
+      // The snapshot barrier is already registered. Its best-effort ack
+      // can travel alongside the initial page reads.
+      const ack = this.rpc.request("subscription/ack", {
+        subscriptionId: this.subscriptionId,
+        cursors: this.subscriptionCursors,
+      }).catch(() => {});
+      if (options.replay !== "snapshotOnly") await ack;
     }
 
     if (transitionGeneration !== this.sessionTransitionGeneration) return;
@@ -1431,7 +1449,14 @@ export class NativeAgentConnection implements AgentConnection {
       : persistedRunning;
     const streamingPrefixes = hydrateRunningText(this.streamState, running);
     const runningIds = running.map(item => String(item.id));
-    const runningMessages = nativeItemsToAgentMessages(running);
+    // Deltas can arrive before the chat has subscribed. Paint the accumulator
+    // as it stands now, while keeping the original prefix for queued events.
+    const runningMessages = nativeItemsToAgentMessages(running.map(envelope => {
+      const item = envelope.item as Record<string, unknown>;
+      const accumulator = item.type === "reasoning" ? this.streamState.reasoningTextByItem : this.streamState.assistantTextByItem;
+      const text = accumulator.get(String(envelope.id));
+      return text === undefined ? envelope : { ...envelope, item: { ...item, text } };
+    }));
     const streamingMessage = runningMessages.length ? {
       ...runningMessages[runningMessages.length - 1],
       content: runningMessages.flatMap(message => Array.isArray(message.content) ? message.content : []),
@@ -2030,6 +2055,18 @@ export class NativeAgentConnection implements AgentConnection {
     return { steering: [...this.queue.steering], followUp: [...this.queue.followUp], ordered: this.queue.ordered?.map((item) => ({ ...item })) };
   }
 
+  private applyQueueEntries(entries: unknown[]): void {
+    this.queueRevision += 1;
+    this.queueEntries = parseQueueWireEntries(entries);
+    const ordered = projectOrderedQueue(this.queueEntries);
+    this.queue = {
+      steering: ordered.filter((item) => item.delivery === "steer").map((item) => item.text),
+      followUp: ordered.filter((item) => item.delivery === "followUp").map((item) => item.text),
+      ordered,
+    };
+    this.syncActionsFromQueue();
+  }
+
   /** Reconcile both delivery modes with the authoritative durable queue. */
   private async refreshQueueFromServer(sessionId: string | null = this.sessionId): Promise<boolean> {
     if (!sessionId || this.disposed) return false;
@@ -2043,16 +2080,7 @@ export class NativeAgentConnection implements AgentConnection {
         if (revision < (this.queueWireRevisions.get(sessionId) ?? -1)) return true;
         this.queueWireRevisions.set(sessionId, revision);
       } else if (this.queueRevision !== queueRevision) return true;
-      this.queueRevision += 1;
-      const entries = Array.isArray(result?.entries) ? result.entries : [];
-      this.queueEntries = parseQueueWireEntries(entries);
-      const ordered = projectOrderedQueue(this.queueEntries);
-      this.queue = {
-        steering: ordered.filter((item) => item.delivery === "steer").map((item) => item.text),
-        followUp: ordered.filter((item) => item.delivery === "followUp").map((item) => item.text),
-        ordered,
-      };
-      this.syncActionsFromQueue();
+      this.applyQueueEntries(Array.isArray(result?.entries) ? result.entries : []);
       this.emitSessionEvent({
         type: "session_action_update",
         actions: this.buildState().sessionActions,

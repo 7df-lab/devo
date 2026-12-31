@@ -351,19 +351,17 @@ fn validate_session_cwd(cwd: &std::path::Path) -> Result<PathBuf, CwdError> {
 pub(super) fn live_item_snapshot(
     session_id: devo_protocol::native::ids::SessionId,
     turn_id: devo_protocol::native::ids::TurnId,
-    item_id: devo_protocol::native::ids::ItemId,
-    seq: u64,
     item: Item,
     channel: devo_protocol::native::event::DeltaChannel,
-    text: String,
+    live: crate::runtime::session_actor::state::LiveTextItem,
 ) -> devo_protocol::native::event::LiveItemSnapshot {
     let now = Utc::now();
     devo_protocol::native::event::LiveItemSnapshot {
         item: ItemEnvelope {
-            id: item_id,
+            id: live.id,
             session_id,
             turn_id,
-            seq,
+            seq: live.seq,
             revision: 1,
             created_at: now,
             updated_at: now,
@@ -373,8 +371,8 @@ pub(super) fn live_item_snapshot(
         },
         accumulated: vec![devo_protocol::native::event::ChannelAccumulation {
             channel,
-            text,
-            next_chunk_index: 0,
+            text: live.text,
+            next_chunk_index: live.next_chunk_index,
         }],
     }
 }

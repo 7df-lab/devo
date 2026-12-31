@@ -8,7 +8,7 @@ use devo_protocol::{ModelRequest, ModelResponse, StreamEvent};
 use devo_provider::ModelProviderSDK;
 use devo_server::test_support::TestRuntime;
 use devo_server::{ClientTransportKind, ServerRuntime};
-use futures::Stream;
+use futures::{Stream, StreamExt, stream};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -27,7 +27,21 @@ impl ModelProviderSDK for BlockingProvider {
         _request: ModelRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
         let _ = self.0.send(());
-        std::future::pending().await
+        let prefix = stream::iter([
+            Ok(StreamEvent::ReasoningDelta {
+                index: 0,
+                text: "plan".into(),
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 1,
+                text: "still ".into(),
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 1,
+                text: "working".into(),
+            }),
+        ]);
+        Ok(Box::pin(prefix.chain(stream::pending())))
     }
 
     fn name(&self) -> &str {
@@ -245,14 +259,26 @@ async fn snapshot_bootstrap_keeps_mid_turn_reads_queue_steer_interrupt_and_resum
     tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
         .await?
         .context("provider starts")?;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let (assistant, reasoning) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut active = false;
+        let mut reasoning = None;
+        let mut assistant = None;
         while let Some(event) = notifications.recv().await {
             if event["method"] == "session/statusChanged" && event["params"]["status"] == "active" {
                 assert_eq!(event["params"]["sessionId"], session);
-                return Ok::<_, anyhow::Error>(());
+                active = true;
+            } else if event["method"] == "item/reasoning/delta" {
+                reasoning = Some(event["params"]["itemId"].clone());
+            } else if event["method"] == "item/assistantMessage/delta"
+                && event["params"]["chunkIndex"] == 1
+            {
+                assistant = Some(event["params"]["itemId"].clone());
+            }
+            if active && let (Some(a), Some(r)) = (&assistant, &reasoning) {
+                return Ok::<_, anyhow::Error>((a.clone(), r.clone()));
             }
         }
-        anyhow::bail!("folder selector must receive live active status")
+        anyhow::bail!("missing active status or text deltas")
     })
     .await??;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -272,6 +298,33 @@ async fn snapshot_bootstrap_keeps_mid_turn_reads_queue_steer_interrupt_and_resum
             json!([])
         );
         assert_eq!(snapshot["snapshots"][0]["data"]["activeTurn"]["id"], turn);
+        let recovered = snapshot["recoverySnapshots"]
+            .as_array()
+            .context("live text")?;
+        let payloads: Vec<_> = recovered
+            .iter()
+            .map(|entry| {
+                let item = &entry["item"];
+                json!([
+                    item["sessionId"],
+                    item["turnId"],
+                    item["id"],
+                    item["state"],
+                    item["item"]["type"],
+                    item["item"]["text"],
+                    entry["accumulated"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                json!([session, turn, assistant, "running", "assistantMessage", "still working",
+                  [{"channel":"assistantMessage","text":"still working","nextChunkIndex":2}]]),
+                json!([session, turn, reasoning, "running", "reasoning", "plan",
+                  [{"channel":"reasoning","text":"plan","nextChunkIndex":1}]]),
+            ]
+        );
         let reads = futures::future::join_all([
             request(&runtime, connection, 6, "runtime/ping", json!({})),
             request(
