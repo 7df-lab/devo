@@ -280,7 +280,19 @@ impl From<&Goal> for GoalProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use GoalStatus::{
+        Active, Blocked, BudgetLimited, Canceled, Cleared, Completed, Failed, Paused, UsageLimited,
+    };
     use pretty_assertions::assert_eq;
+
+    const TERMINAL: [GoalStatus; 6] = [
+        BudgetLimited,
+        UsageLimited,
+        Completed,
+        Failed,
+        Canceled,
+        Cleared,
+    ];
 
     /// Verifies: kernel `goal.create` refuses to displace a pending goal
     /// (active/paused/blocked/limited) — the SKILL contract — and replaces a
@@ -330,145 +342,146 @@ mod tests {
     }
 
     #[test]
-    fn goal_create_and_get() {
+    fn duplicate_creation_and_stale_mutations_preserve_the_current_goal() {
         let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
-        };
-        let goal = store.create(params).expect("create");
-        assert_eq!(goal.status, GoalStatus::Active);
-        assert!(store.get().is_some());
-    }
-
-    #[test]
-    fn goal_pause_and_resume() {
-        let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
-        };
-        let goal = store.create(params).expect("create");
-        let goal_id = goal.goal_id;
-
-        store
-            .mutate(GoalMutation {
-                goal_id,
-                action: GoalAction::Pause,
-            })
-            .expect("pause");
-        assert_eq!(store.get().unwrap().status, GoalStatus::Paused);
-
-        store
-            .mutate(GoalMutation {
-                goal_id,
-                action: GoalAction::Resume,
-            })
-            .expect("resume");
-        assert_eq!(store.get().unwrap().status, GoalStatus::Active);
-    }
-
-    #[test]
-    fn goal_complete_is_terminal() {
-        let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
-        };
-        let goal = store.create(params).expect("create");
-        let goal_id = goal.goal_id;
-
-        store
-            .mutate(GoalMutation {
-                goal_id,
-                action: GoalAction::Complete { summary: None },
-            })
-            .expect("complete");
-        assert!(store.get().unwrap().status.is_terminal());
-
-        // Cannot pause a completed goal
-        let result = store.mutate(GoalMutation {
-            goal_id,
-            action: GoalAction::Pause,
-        });
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn goal_cancel() {
-        let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
-        };
-        let goal = store.create(params).expect("create");
-        let goal_id = goal.goal_id;
-
-        store
-            .mutate(GoalMutation {
-                goal_id,
-                action: GoalAction::Cancel,
-            })
-            .expect("cancel");
-        assert_eq!(store.get().unwrap().status, GoalStatus::Canceled);
-    }
-
-    #[test]
-    fn set_status_can_update_terminal_goal() {
-        let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
-        };
-        store.create(params).expect("create");
-        store.set_status(GoalStatus::Completed).expect("complete");
-
-        let goal = store.set_status(GoalStatus::Active).expect("reactivate");
-
+        let params = make_params();
+        let goal = store.create(params.clone()).unwrap();
         assert_eq!(goal.status, GoalStatus::Active);
         assert_eq!(store.get(), Some(&goal));
-    }
-
-    #[test]
-    fn goal_clear_removes() {
-        let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
+        assert!(matches!(
+            store.create(params),
+            Err(GoalError::AlreadyActive)
+        ));
+        assert_eq!(store.get(), Some(&goal));
+        let stale_id = GoalId::new();
+        let stale = GoalMutation {
+            goal_id: stale_id,
+            action: GoalAction::Clear,
         };
-        store.create(params).expect("create");
-
+        assert!(
+            matches!(store.mutate(stale), Err(GoalError::NotFound(id)) if id == stale_id.to_string())
+        );
+        assert_eq!(store.get(), Some(&goal));
         assert!(store.clear());
-        assert!(store.get().is_none());
+        assert_eq!(store.get(), None);
+        assert!(!store.clear());
     }
 
     #[test]
-    fn goal_already_active_errors() {
-        let mut store = GoalStore::new();
-        let params = GoalCreateParams {
-            session_id: SessionId::new(),
-            ..make_params()
+    fn mutations_follow_the_goal_transition_table() {
+        use GoalAction::{Block, Cancel, Clear, Complete, Fail, Pause, Resume};
+
+        // All nine stored states, all seven actions. Clear removes the record
+        // even when no further lifecycle transitions are legal.
+        let live = [Active, Paused, Blocked];
+        let block = Block {
+            reason: "waiting".into(),
         };
-        store.create(params.clone()).expect("create");
-        let result = store.create(params);
-        assert!(result.is_err());
+        let fail = Fail {
+            reason: "failed".into(),
+        };
+        let verified = Complete {
+            summary: Some("verified".into()),
+        };
+        let transitions: [(GoalAction, &[GoalStatus], GoalStatus); 7] = [
+            (Pause, &[Active], Paused),
+            (Resume, &[Paused, Blocked], Active),
+            (block, &[Active], Blocked),
+            (Complete { summary: None }, &live, Completed),
+            (verified, &live, Completed),
+            (fail, &live, Failed),
+            (Cancel, &live, Canceled),
+        ];
+        let mut before = Goal::from_create_params(make_params()).unwrap();
+        before.usage.tokens_used = 1_500;
+        let goal_id = before.goal_id;
+        for source in live.into_iter().chain(TERMINAL) {
+            before.status = source;
+            assert_eq!(source.is_terminal(), TERMINAL.contains(&source));
+            let initial = GoalStore {
+                active_goal: Some(before.clone()),
+            };
+            for (action, allowed, destination) in &transitions {
+                let mut store = initial.clone();
+                let result = store.mutate(GoalMutation {
+                    goal_id,
+                    action: action.clone(),
+                });
+                if !allowed.contains(&source) {
+                    assert!(
+                        matches!(result, Err(GoalError::InvalidTransition)),
+                        "{source:?} {action:?}"
+                    );
+                    assert_eq!(store.get(), Some(&before), "{source:?} {action:?}");
+                    continue;
+                }
+                let changed = result.unwrap();
+                let mut expected = Goal {
+                    status: *destination,
+                    updated_at: changed.updated_at,
+                    ..before.clone()
+                };
+                match action {
+                    Block { reason } | Fail { reason } => {
+                        expected.blocker_summary = Some(reason.clone())
+                    }
+                    Complete { summary } => expected.verification_summary = summary.clone(),
+                    Pause | Resume | Cancel | Clear => {}
+                }
+                assert_eq!(changed, expected, "{source:?} {action:?}");
+                assert_eq!(store.get(), Some(&expected));
+            }
+            let mut store = initial;
+            let clear = GoalMutation {
+                goal_id,
+                action: Clear,
+            };
+            assert_eq!(store.mutate(clear).unwrap(), before);
+            assert_eq!(store.get(), None);
+        }
+    }
+
+    #[test]
+    fn direct_status_updates_can_reactivate_terminal_goals() {
+        let mut store = GoalStore::new();
+        let mut original = store.create(make_params()).unwrap();
+        let goal_id = original.goal_id;
+        for (action, status) in [
+            (GoalAction::Pause, Paused),
+            (GoalAction::Resume, Active),
+            (GoalAction::Complete { summary: None }, Completed),
+        ] {
+            let changed = store.mutate(GoalMutation { goal_id, action }).unwrap();
+            assert_eq!(changed.status, status);
+            assert_eq!(store.get(), Some(&changed));
+        }
+        let completed = store.get().cloned();
+        let pause = GoalMutation {
+            goal_id,
+            action: GoalAction::Pause,
+        };
+        assert!(matches!(
+            store.mutate(pause),
+            Err(GoalError::InvalidTransition)
+        ));
+        assert_eq!(store.get(), completed.as_ref());
+        for status in TERMINAL {
+            assert_eq!(store.set_status(status).unwrap().status, status);
+            let restored = store.set_status(GoalStatus::Active).unwrap();
+            original.updated_at = restored.updated_at;
+            assert_eq!(restored, original);
+            assert_eq!(store.get(), Some(&original));
+        }
     }
 
     #[test]
     fn goal_set_updates_objective_without_resetting_usage() {
         let mut store = GoalStore::new();
-        let session_id = SessionId::new();
-        store
-            .create(GoalCreateParams {
-                session_id,
-                objective: "Refactor auth".into(),
-                token_budget: Some(100_000),
-                replace_existing: false,
-            })
-            .expect("create");
+        let session_id = store.create(make_params()).unwrap().session_id;
         let goal = store.active_goal.as_mut().expect("goal");
         goal.usage.tokens_used = 1_500;
         goal.usage.time_used_seconds = 42;
+        let before = goal.clone();
 
         let updated = store
             .set(GoalSetParams {
@@ -486,40 +499,29 @@ mod tests {
                 token_budget: Some(80_000),
                 ..GoalBudget::default()
             },
-            usage: GoalUsage {
-                turns_used: 0,
-                tokens_used: 1_500,
-                time_used_seconds: 42,
-            },
-            ..updated.clone()
+            updated_at: updated.updated_at,
+            ..before
         };
         assert_eq!(updated, expected);
+        assert_eq!(store.get(), Some(&expected));
     }
 
     #[test]
     fn goal_projection_from_goal() {
         let goal = Goal {
-            goal_id: GoalId::new(),
-            session_id: SessionId::new(),
-            objective: "test".into(),
-            description: None,
-            status: GoalStatus::Active,
-            created_turn_id: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            budget: GoalBudget::default(),
             usage: GoalUsage {
                 turns_used: 3,
                 tokens_used: 1500,
                 time_used_seconds: 0,
             },
             progress_summary: Some("making progress".into()),
-            blocker_summary: None,
-            verification_summary: None,
+            ..Goal::from_create_params(make_params()).unwrap()
         };
         let proj = GoalProjection::from(&goal);
         assert_eq!(proj.turns_used, 3);
         assert_eq!(proj.tokens_used, 1500);
-        assert!(proj.progress_summary.is_some());
+        assert_eq!(proj.progress_summary.as_deref(), Some("making progress"));
+        assert_eq!(proj.goal_id, goal.goal_id.to_string());
+        assert_eq!(proj.objective, goal.objective);
     }
 }

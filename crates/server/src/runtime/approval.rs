@@ -2144,41 +2144,65 @@ mod tests {
     }
 
     #[test]
-    fn file_tool_cache_scope_matches_expected_paths() {
+    fn file_scope_grants_match_only_the_authorized_paths_and_resource() {
+        use crate::execution::ApprovalGrantCache;
+        use ApprovalScopeValue::{Once, PathPrefix, PathPrefixPersist, Session};
+        use devo_safety::ResourceKind::{FileRead, FileWrite};
+
         let root = abs_path(&["workspace", "src"]);
         let granted = root.join("main.rs");
-        let sibling = root.join("helper.rs");
-        let outside = abs_path(&["workspace", "other.rs"]);
-
-        let mut exact_cache = crate::execution::ApprovalGrantCache::default();
-        exact_cache
-            .write_exact_paths
-            .insert(normalize_permission_path(&granted));
-        let mut exact_allowed = test_permission_request("write");
-        exact_allowed.resource = devo_safety::ResourceKind::FileWrite;
-        exact_allowed.path = Some(granted.clone());
-        let mut exact_sibling = exact_allowed.clone();
-        exact_sibling.path = Some(sibling.clone());
-        let mut exact_read = test_permission_request("read");
-        exact_read.resource = devo_safety::ResourceKind::FileRead;
-        exact_read.path = Some(granted.clone());
-        assert!(permission_cache_matches(&exact_cache, &exact_allowed));
-        assert!(!permission_cache_matches(&exact_cache, &exact_sibling));
-        assert!(!permission_cache_matches(&exact_cache, &exact_read));
-
-        let mut prefix_cache = crate::execution::ApprovalGrantCache::default();
-        prefix_cache
-            .write_path_prefixes
-            .insert(path_prefix_grant_root(&granted));
-        let mut prefix_sibling = test_permission_request("edit");
-        prefix_sibling.resource = devo_safety::ResourceKind::FileWrite;
-        prefix_sibling.path = Some(sibling);
-        let mut prefix_outside = test_permission_request("write");
-        prefix_outside.resource = devo_safety::ResourceKind::FileWrite;
-        prefix_outside.path = Some(outside);
-        assert!(permission_cache_matches(&prefix_cache, &exact_allowed));
-        assert!(permission_cache_matches(&prefix_cache, &prefix_sibling));
-        assert!(!permission_cache_matches(&prefix_cache, &prefix_outside));
+        let pending = PendingApproval {
+            tool_name: "write".into(),
+            resource: Some(FileWrite),
+            path: Some(granted.clone()),
+            host: None,
+            command_prefix: None,
+            command_pattern: None,
+            requests_escalation: false,
+            command: None,
+            cwd: abs_path(&["workspace"]),
+            sandbox_permissions: String::new(),
+        };
+        // Match through the live cache reader after a real scope application.
+        // A sibling edit shares the write resource, but a read must not.
+        for (scope, exact, sibling) in [
+            (Once, false, false),
+            (Session, true, false),
+            (PathPrefix, true, true),
+            (PathPrefixPersist, true, true),
+        ] {
+            let mut cache = ApprovalGrantCache::default();
+            let mut turn = ApprovalGrantCache::default();
+            apply_approval_scope_to_state(&mut cache, &mut turn, &scope, &pending);
+            for (tool, resource, path, expected) in [
+                ("write", FileWrite, granted.clone(), exact),
+                (
+                    "write",
+                    FileWrite,
+                    root.join("sub").join("..").join("main.rs"),
+                    exact,
+                ),
+                ("write", FileWrite, root.join("helper.rs"), sibling),
+                ("edit", FileWrite, root.join("helper.rs"), sibling),
+                ("read", FileRead, granted.clone(), false),
+                (
+                    "write",
+                    FileWrite,
+                    abs_path(&["workspace", "other.rs"]),
+                    false,
+                ),
+                ("write", FileWrite, root.join("..").join("other.rs"), false),
+            ] {
+                let mut request = test_permission_request(tool);
+                request.resource = resource;
+                request.path = Some(path.clone());
+                assert_eq!(
+                    permission_cache_matches(&cache, &request),
+                    expected,
+                    "{scope:?} {tool} {path:?}"
+                );
+            }
+        }
     }
 
     #[test]
