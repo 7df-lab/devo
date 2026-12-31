@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { metricNames, parseTrace, positiveInteger, sessionResult, summarize, waitForObservation } from "./tui-latency-support.mjs";
+import { createdSessionId, metricNames, parseTrace, positiveInteger, sessionResult, summarize, waitForObservation } from "./tui-latency-support.mjs";
 
 const request = (id, method, sessionId) => ({ direction: "tui-to-server", id, method, payload: { params: { sessionId } } });
 const response = (id, sessionId) => ({ direction: "server-to-tui", kind: "response", id, payload: { result: { session: { id: sessionId } } } });
@@ -19,6 +19,17 @@ test("only correlated successful RPCs identify the exact restored session", () =
   assert.equal(sessionResult([...events, { ...response(2, "original"), payload: { error: { message: "failed" } } }], "session/resume", "original"), undefined);
   assert.equal(sessionResult([...events, response(2, "original")], "session/resume", "original"), "original");
   assert.equal(sessionResult(events.slice(2), "session/new"), undefined, "old success cannot satisfy a new phase");
+});
+
+test("a new session is ready only after its own successful subscription", () => {
+  const created = [request(1, "session/new"), response(1, "fresh")];
+  const subscribe = sessionId => ({ ...request(2, "subscription/create"),
+    payload: { params: { selectors: [{ kind: "session", sessionId }] } } });
+  const ok = { ...response(2), payload: { result: { subscriptionId: "s" } } };
+  assert.equal(createdSessionId([...created, subscribe("fresh")]), undefined);
+  assert.equal(createdSessionId([...created, subscribe("old"), ok]), undefined);
+  assert.equal(createdSessionId([...created, subscribe("fresh"), { ...ok, id: 3 }]), undefined);
+  assert.equal(createdSessionId([...created, subscribe("fresh"), ok]), "fresh");
 });
 
 test("partial trace is ignored, but corrupt complete records fail", () => {

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { draftReady } from "./smoke-outcomes.js";
+import { createdSessionId, NEW_SESSION_INPUT } from "./tui-latency-support.mjs";
 import { createOwnedSmokeTmux } from "./owned-smoke-tmux.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -22,8 +24,6 @@ async function waitFor(label, predicate) {
   throw new Error(`Timed out: ${label}`);
 }
 const records = path => existsSync(path) ? readFileSync(path, "utf8").split("\n").slice(0, -1).filter(Boolean).map(JSON.parse) : [];
-// This assertion uses the same trace contract as the other product smoke tests.
-const { rpcSucceeded } = await import("./smoke-outcomes.js");
 function launch(label, home, width) {
   const session = `devo-trust-${process.pid}-${label}`;
   const trace = join(home, `${label}.ndjsonl`);
@@ -31,6 +31,15 @@ function launch(label, home, width) {
     "-e", `DEVO_HOME=${home}`, "-e", `DEVO_CODING_AGENT_DIR=${home}`, "-e", `PRIME_AGENT_CODING_AGENT_DIR=${home}`,
     "-e", "DEVO_PROTOCOL_TRACE=1", "-e", `DEVO_PROTOCOL_TRACE_FILE=${trace}`, "--", binary]);
   return { session, trace, pane: () => mux(["capture-pane", "-t", session, "-p"]).stdout };
+}
+async function verifyTrustedBoot({ session, trace, pane }) {
+  await waitFor("trusted draft", () => draftReady(records(trace), pane()));
+  assert.ok(!pane().includes("Trust this workspace?"));
+  mux(["send-keys", "-t", session, "-l", NEW_SESSION_INPUT]);
+  await waitFor("new command typed", () => pane().includes("/new"));
+  const offset = records(trace).length;
+  mux(["send-keys", "-t", session, "Enter"]);
+  await waitFor("explicit session creation", () => createdSessionId(records(trace).slice(offset)));
 }
 function stop(session) {
   mux(["kill-session", "-t", session]);
@@ -63,12 +72,11 @@ try {
   mux(["send-keys", "-t", first.session, "Up"]);
   await waitFor("No selected again", () => first.pane().includes("› No, exit"));
   mux(["send-keys", "-t", first.session, "Down", "Enter"]);
-  await waitFor("session activated", () => rpcSucceeded(records(first.trace), "session/new"));
+  await verifyTrustedBoot(first);
   assert.equal(readdirSync(join(home, "workspace-trust")).filter(name => name.endsWith(".json")).length, 1);
   stop(first.session);
   const second = launch("remembered", home, 100);
-  await waitFor("remembered trust starts without input", () => rpcSucceeded(records(second.trace), "session/new"));
-  assert.ok(!second.pane().includes("Trust this workspace?"));
+  await verifyTrustedBoot(second);
   stop(second.session);
   console.log("Workspace trust real TTY: default No, cancellation, arrows, resize, acceptance, remembered trust passed");
 } finally {

@@ -1,4 +1,6 @@
 /** Statistics and observation helpers for the real product PTY benchmark. */
+import { rpcSucceeded } from "./smoke-outcomes.js";
+
 // /new takes optional arguments: bare-name Enter accepts completion, not submission.
 export const NEW_SESSION_INPUT = "/new ";
 
@@ -21,6 +23,15 @@ export function sessionResult(records, method, expectedId) {
   return records.find(r => r.direction === "server-to-tui" && r.kind === "response" && requests.has(r.id)
     && !r.payload?.error && typeof r.payload?.result?.session?.id === "string"
     && (expectedId === undefined || r.payload.result.session.id === expectedId))?.payload.result.session.id;
+}
+
+// A prior session's confirmation can still be visible while /new is in flight.
+// Wait for the subscription that binds this specific session before probing it.
+export function createdSessionId(records) {
+  const id = sessionResult(records, "session/new");
+  if (id && rpcSucceeded(records, "subscription/create", params =>
+    params?.selectors?.some(selector => selector.kind === "session" && selector.sessionId === id))) return id;
+  return undefined;
 }
 
 export function summarize(samples) {

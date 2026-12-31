@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { scheduledDelivered, rpcSucceeded, turnOutcome } from "../scripts/smoke-outcomes.js";
+import { draftReady, scheduledDelivered, rpcSucceeded, turnOutcome } from "../scripts/smoke-outcomes.js";
 
 const item = (type: string, extra = {}, turnId = "turn-1") => ({ method: "item/completed",
   payload: { params: { item: { turnId, item: { type, ...extra } } } } });
@@ -15,6 +15,23 @@ test("smoke requires a successful response to the matching session request", () 
   assert.equal(rpcSucceeded([request, { ...response, id: 3 }], "session/new"), false);
   assert.equal(rpcSucceeded([request, { ...response, payload: { error: {} } }], "session/new"), false);
   assert.equal(rpcSucceeded([request, response], "session/new"), true);
+});
+
+test("draft readiness requires connected chat controls before session creation", () => {
+  const chrome = "subagents 0 · scheduled 0 · shells 0";
+  const events = ["initialize", "subscription/create"].flatMap((method, id) => [
+    { direction: "tui-to-server", kind: "request", method, id, payload: { params: { selectors: [{ kind: "sessionsByCwd" }] } } },
+    { direction: "server-to-tui", kind: "response", payload: { result: {} }, id },
+  ]);
+  assert.equal(draftReady(events, chrome), true);
+  assert.equal(draftReady(events, "Trust this workspace?"), false);
+  for (const index of [1, 3]) {
+    assert.equal(draftReady(events.filter((_, i) => i !== index), chrome), false);
+  }
+  for (const method of ["session/new", "session/resume", "session/import"]) {
+    const eager = { direction: "tui-to-server", kind: "request", method, id: 2 };
+    assert.equal(draftReady([...events, eager], chrome), false);
+  }
 });
 
 test("smoke cannot pass a prompt echo or failed/empty turn", () => {
