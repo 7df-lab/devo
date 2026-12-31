@@ -219,149 +219,120 @@ mod tests {
     use crate::response_item::ResponseItem;
     use devo_protocol::Message;
 
-    #[test]
-    fn remove_paired_removes_tool_call_and_output() {
-        let mut items = vec![
-            ResponseItem::ToolCall {
-                id: "tc-1".into(),
-                name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
-            },
-            ResponseItem::Message(Message::user("hello")),
-            ResponseItem::ToolCallOutput {
-                tool_use_id: "tc-1".into(),
-                content: "ok".into(),
-                is_error: false,
-            },
+    // Opposite signs mark partners, zero marks an unrelated message. All
+    // subsets include orphans, reversed pairs and distinct payloads on reused IDs.
+    fn histories() -> impl Iterator<Item = Vec<(ResponseItem, i8)>> {
+        let call = |id: &str, cmd: &str| ResponseItem::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            input: serde_json::json!({"cmd":cmd}),
+        };
+        let reply = |id: &str, content: &str| ResponseItem::ToolCallOutput {
+            tool_use_id: id.into(),
+            content: content.into(),
+            is_error: false,
+        };
+        let slots = [
+            (reply("tc-1", "early"), -1),
+            (call("tc-1", "ls"), 1),
+            (ResponseItem::Message(Message::user("hello")), 0),
+            (call("tc-2", "ls"), 2),
+            (reply("tc-1", "ok"), -1),
+            (ResponseItem::Message(Message::assistant_text("world")), 0),
+            (reply("tc-2", "ok"), -2),
+            (call("tc-1", "pwd"), 1),
         ];
-
-        let removed = remove_paired(&mut items, 0);
-        assert_eq!(removed.len(), 2);
-        assert!(removed[0].is_tool_call());
-        assert!(removed[1].is_tool_call_output());
-        assert_eq!(items.len(), 1);
-        assert!(items[0].is_message());
+        (0..1 << slots.len()).map(move |mask| {
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, slot)| slot.clone())
+                .collect()
+        })
     }
 
     #[test]
-    fn remove_paired_removes_output_and_tool_call() {
-        let mut items = vec![
-            ResponseItem::Message(Message::user("hello")),
-            ResponseItem::ToolCall {
-                id: "tc-1".into(),
-                name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
-            },
-            ResponseItem::ToolCallOutput {
-                tool_use_id: "tc-1".into(),
-                content: "ok".into(),
-                is_error: false,
-            },
-        ];
-
-        let removed = remove_paired(&mut items, 2);
-        assert_eq!(removed.len(), 2);
-        assert!(removed[0].is_tool_call_output());
-        assert!(removed[1].is_tool_call());
-        assert_eq!(items.len(), 1);
+    fn removal_returns_the_selected_item_first_and_preserves_unrelated_order() {
+        for history in histories() {
+            for index in 0..=history.len() {
+                let mut items: Vec<_> = history.iter().map(|(item, _)| item.clone()).collect();
+                let mut kept = Vec::new();
+                let mut removed = Vec::new();
+                if let Some((selected, group)) = history.get(index) {
+                    removed.push(selected.clone());
+                    for (i, (item, key)) in history.iter().enumerate() {
+                        if i == index {
+                            continue;
+                        }
+                        if *group != 0 && *key == -group && removed.len() == 1 {
+                            removed.push(item.clone());
+                        } else {
+                            kept.push(item.clone());
+                        }
+                    }
+                } else {
+                    kept = items.clone();
+                }
+                assert_eq!(
+                    (remove_paired(&mut items, index), items),
+                    (removed, kept),
+                    "{index} in {history:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn remove_paired_no_pair_for_message() {
-        let mut items = vec![
-            ResponseItem::Message(Message::user("hello")),
-            ResponseItem::Message(Message::assistant_text("world")),
-        ];
-
-        let removed = remove_paired(&mut items, 0);
-        assert_eq!(removed.len(), 1);
-        assert_eq!(items.len(), 1);
+    fn pairing_is_a_stable_idempotent_filter_of_complete_pairs() {
+        for history in histories() {
+            let mut items: Vec<_> = history.iter().map(|(item, _)| item.clone()).collect();
+            let expected: Vec<_> = history
+                .iter()
+                .filter(|(_, key)| *key == 0 || history.iter().any(|(_, k)| *k == -key))
+                .map(|(item, _)| item.clone())
+                .collect();
+            pair_tool_call_items(&mut items);
+            assert_eq!(items, expected, "{history:?}");
+            pair_tool_call_items(&mut items);
+            assert_eq!(items, expected);
+        }
     }
 
     #[test]
-    fn remove_paired_out_of_bounds() {
-        let mut items: Vec<ResponseItem> = Vec::new();
-        let removed = remove_paired(&mut items, 0);
-        assert!(removed.is_empty());
-    }
-
-    #[test]
-    fn filter_by_modality_keeps_text() {
-        let items = vec![
-            ResponseItem::Message(Message::user("hello")),
-            ResponseItem::Message(Message::assistant_text("world")),
-        ];
-
-        let filtered = filter_by_modality(&items, &[InputModality::Text]);
-        assert_eq!(filtered, items);
-    }
-
-    #[test]
-    fn filter_by_modality_keeps_all_non_message() {
-        let items = vec![
+    fn modalities_filter_messages_without_losing_tool_or_reason_items() {
+        use InputModality::{Image, Text};
+        use devo_protocol::{ContentBlock, Role};
+        let text = ResponseItem::Message(Message::user("hello"));
+        let image = ResponseItem::Message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data_base64: "AA==".into(),
+            }],
+        });
+        let always = vec![
             ResponseItem::Reason {
                 text: "thinking".into(),
             },
             ResponseItem::ToolCall {
                 id: "tc-1".into(),
                 name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
+                input: serde_json::json!({"cmd":"ls"}),
             },
         ];
-
-        let filtered = filter_by_modality(&items, &[InputModality::Text]);
-        assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn pair_tool_call_items_removes_orphan_tool_call() {
-        let mut items = vec![
-            ResponseItem::ToolCall {
-                id: "tc-1".into(),
-                name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
-            },
-            ResponseItem::Message(Message::user("hello")),
-        ];
-
-        pair_tool_call_items(&mut items);
-        assert_eq!(items.len(), 1);
-        assert!(items[0].is_message());
-    }
-
-    #[test]
-    fn pair_tool_call_items_removes_orphan_output() {
-        let mut items = vec![
-            ResponseItem::Message(Message::user("hello")),
-            ResponseItem::ToolCallOutput {
-                tool_use_id: "tc-1".into(),
-                content: "ok".into(),
-                is_error: false,
-            },
-        ];
-
-        pair_tool_call_items(&mut items);
-        assert_eq!(items.len(), 1);
-        assert!(items[0].is_message());
-    }
-
-    #[test]
-    fn pair_tool_call_items_keeps_paired() {
-        let mut items = vec![
-            ResponseItem::ToolCall {
-                id: "tc-1".into(),
-                name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
-            },
-            ResponseItem::ToolCallOutput {
-                tool_use_id: "tc-1".into(),
-                content: "ok".into(),
-                is_error: false,
-            },
-        ];
-
-        pair_tool_call_items(&mut items);
-        assert_eq!(items.len(), 2);
+        let mut mixed = always.clone();
+        mixed.extend([text.clone(), image.clone()]);
+        assert_eq!(filter_by_modality(&mixed, &[]), always);
+        assert_eq!(filter_by_modality(&mixed, &[Text, Image]), mixed);
+        for (mode, item) in [(Text, text), (Image, image)] {
+            let mut expected = always.clone();
+            expected.push(item);
+            assert_eq!(filter_by_modality(&mixed, &[mode]), expected);
+        }
+        let plain =
+            [Message::user("hello"), Message::assistant_text("world")].map(ResponseItem::Message);
+        assert_eq!(filter_by_modality(&plain, &[Text]), plain);
     }
 
     #[test]

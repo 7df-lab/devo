@@ -35,7 +35,9 @@ fn proposal(id: &str, op: RefineEditOp, after: Option<HarnessEntry>) -> RefinePr
         edits: vec![RefineEdit {
             op,
             kind: HarnessKind::Memory,
-            id: "lesson".into(),
+            id: after
+                .as_ref()
+                .map_or_else(|| "lesson".into(), |entry| entry.id.clone()),
             before: None,
             after,
         }],
@@ -95,6 +97,66 @@ fn create_update_delete_have_real_durable_inverse() {
         ));
         assert_eq!(HarnessState::load(&path).unwrap(), undone);
     }
+}
+
+#[test]
+fn same_version_content_drift_rejects_the_entire_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = HarnessState::file_path(directory.path());
+    let mut initial = HarnessState::default();
+    initial
+        .entries
+        .get_mut("memory")
+        .unwrap()
+        .insert("m1".into(), entry("m1", "old"));
+    initial.save_atomic(&path).unwrap();
+    let mut planned = proposal("refine_1", RefineEditOp::Update, Some(entry("m1", "new")));
+    bind_proposal_baseline(&mut planned, &initial).unwrap();
+
+    // A direct edit can change only the content and leave the version intact.
+    let mut changed = HarnessState::load(&path).unwrap();
+    changed
+        .entries
+        .get_mut("memory")
+        .unwrap()
+        .get_mut("m1")
+        .unwrap()
+        .content = "changed".into();
+    changed.save_atomic(&path).unwrap();
+    assert!(matches!(
+        apply_proposal_re_read(&path, &planned),
+        Err(ApplyError::Drift { id }) if id == "m1"
+    ));
+    assert_eq!(HarnessState::load(&path).unwrap(), changed);
+}
+
+#[test]
+fn updating_a_trajectory_lesson_preserves_its_unverified_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = HarnessState::file_path(directory.path());
+    HarnessState::default().save_atomic(&path).unwrap();
+    let mut expected = entry("m2", "hello");
+    expected.source = "trajectory".into();
+    expected.metadata = json!({"trust":"unverified_trajectory_lesson","evidence":"turn-1"});
+    let create = proposal("refine_2", RefineEditOp::Create, Some(expected.clone()));
+    let initial = apply_proposal_re_read(&path, &create).unwrap();
+    expected.updated_at = initial.entries["memory"]["m2"].updated_at;
+    assert_eq!(initial.entries["memory"]["m2"], expected);
+    assert_eq!(HarnessState::load(&path).unwrap(), initial);
+
+    // The rewrite omits provenance. The committed entry and undo record must retain it.
+    let mut update = proposal("update", RefineEditOp::Update, Some(entry("m2", "revised")));
+    bind_proposal_baseline(&mut update, &initial).unwrap();
+    let committed = apply_proposal_re_read(&path, &update).unwrap();
+    expected.content = "revised".into();
+    expected.version = 2;
+    expected.updated_at = committed.entries["memory"]["m2"].updated_at;
+    assert_eq!(committed.entries["memory"]["m2"], expected);
+    assert_eq!(
+        committed.refinement_history[1].applied_edits[0].after,
+        Some(expected)
+    );
+    assert_eq!(HarnessState::load(&path).unwrap(), committed);
 }
 
 #[test]

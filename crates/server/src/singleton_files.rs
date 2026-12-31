@@ -149,6 +149,6 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
         assert!(daemon_home(&home).is_err());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(daemon_home(&home).unwrap(), home);
+        assert_eq!(daemon_home(&home).unwrap(), home.canonicalize().unwrap());
     }
 }

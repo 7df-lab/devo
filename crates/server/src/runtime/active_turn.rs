@@ -442,6 +442,68 @@ mod tests {
         .expect("test turn")
     }
 
+    // Exhaust all 4^5 call orders from idle. Each call takes one registry lock,
+    // so we check the serializations, not scheduler fairness or actor merge timing.
+    #[tokio::test]
+    async fn admission_and_deferred_goal_release_match_turn_history() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Action {
+            Claim(usize),
+            Defer,
+            Release,
+        }
+        use Action::{Claim, Defer, Release};
+
+        let session = SessionId::new();
+        let turns = [turn(session), turn(session)];
+        let actions = [Claim(0), Claim(1), Defer, Release];
+        for mut index in 0..actions.len().pow(5) {
+            let trace: [Action; 5] = std::array::from_fn(|_| {
+                let action = actions[index % actions.len()];
+                index /= actions.len();
+                action
+            });
+            let registry = ActiveTurnRegistry::default();
+            for (step, action) in trace.iter().copied().enumerate() {
+                // The first claim since the last release owns the session.
+                // Only activation requests *after* that claim count, once in total.
+                let mut history = trace[..step]
+                    .rsplit(|a| *a == Release)
+                    .next()
+                    .unwrap()
+                    .iter();
+                let owner = history.find_map(|a| match a {
+                    Claim(i) => Some(turns[*i].id),
+                    Defer | Release => None,
+                });
+                let (actual, expected) = match action {
+                    Claim(i) => (
+                        registry.try_claim_session(session, turns[i].clone()).await,
+                        owner.is_none(),
+                    ),
+                    Defer => (
+                        registry.defer_goal_continuation(session).await,
+                        owner.is_some(),
+                    ),
+                    Release => (
+                        registry.clear_runtime_handles(session).await,
+                        history.as_slice().contains(&Defer),
+                    ),
+                };
+                let next_owner = match action {
+                    Claim(i) => owner.or(Some(turns[i].id)),
+                    Defer => owner,
+                    Release => None,
+                };
+                assert_eq!(
+                    (actual, registry.active_turn_id(session).await),
+                    (expected, next_owner),
+                    "step {step} in {trace:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn user_input_requires_the_original_turn_and_a_live_cancellation_token() {
         let registry = ActiveTurnRegistry::default();

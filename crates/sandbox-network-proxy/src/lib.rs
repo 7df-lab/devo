@@ -267,82 +267,70 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn proxy_forwards_get_through_local_echo_server() {
-        let echo = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
-        let echo_port = echo.local_addr().expect("echo addr").port();
-        let echo_task = tokio::spawn(async move {
-            let (mut stream, _) = echo.accept().await.expect("accept echo");
-            let mut buf = [0u8; 1024];
-            let read = stream.read(&mut buf).await.expect("read echo");
-            stream.write_all(&buf[..read]).await.expect("write echo");
-        });
-
-        let proxy = start_sandbox_network_proxy().await.expect("start proxy");
-        let mut client = TcpStream::connect(format!("127.0.0.1:{}", proxy.http_port()))
-            .await
-            .expect("connect proxy");
-        client
-            .write_all(
-                format!(
-                    "GET http://127.0.0.1:{echo_port}/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .expect("write GET");
+    // A half-close delimits the request independently of TCP packet boundaries.
+    // The return path must stay open until the complete echo arrives.
+    async fn assert_echo(
+        mut client: TcpStream,
+        echo: TcpListener,
+        expected: &[u8],
+    ) -> anyhow::Result<()> {
+        client.shutdown().await?;
+        let (mut upstream, _) = echo.accept().await?;
+        let mut forwarded = Vec::new();
+        upstream.read_to_end(&mut forwarded).await?;
+        assert_eq!(forwarded, expected);
+        upstream.write_all(&forwarded).await?;
+        upstream.shutdown().await?;
 
         let mut response = Vec::new();
-        client
-            .read_to_end(&mut response)
-            .await
-            .expect("read response");
-        let response = String::from_utf8_lossy(&response);
-        assert!(response.contains("GET /ping HTTP/1.1"));
-
-        drop(proxy);
-        echo_task.await.expect("echo task");
+        client.read_to_end(&mut response).await?;
+        assert_eq!(response, expected);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn proxy_connects_to_local_echo_server() {
-        let echo = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
-        let echo_port = echo.local_addr().expect("echo addr").port();
-        let echo_task = tokio::spawn(async move {
-            let (mut stream, _) = echo.accept().await.expect("accept echo");
-            let mut buf = [0u8; 1024];
-            let read = stream.read(&mut buf).await.expect("read echo");
-            stream.write_all(&buf[..read]).await.expect("write echo");
-        });
-
-        let proxy = start_sandbox_network_proxy().await.expect("start proxy");
-        let mut client = TcpStream::connect(format!("127.0.0.1:{}", proxy.http_port()))
-            .await
-            .expect("connect proxy");
-        client
-            .write_all(
-                format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                    .as_bytes(),
+    async fn proxy_forwards_get_through_local_echo_server() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let echo = TcpListener::bind("127.0.0.1:0").await?;
+            let address = echo.local_addr()?;
+            let proxy = start_sandbox_network_proxy().await?;
+            let mut client = TcpStream::connect(("127.0.0.1", proxy.http_port())).await?;
+            let request = format!(
+                "GET http://{address}/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 pRoXy-CoNnEcTiOn: keep-alive\r\nX-Trace: ping\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).await?;
+            assert_echo(
+                client,
+                echo,
+                b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace: ping\r\n\r\n",
             )
             .await
-            .expect("write CONNECT");
+        })
+        .await?
+    }
 
-        let mut established = [0u8; 64];
-        let established_len = client
-            .read(&mut established)
-            .await
-            .expect("read established");
-        assert!(String::from_utf8_lossy(&established[..established_len]).contains("200"));
+    #[tokio::test]
+    async fn proxy_connects_to_local_echo_server() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let echo = TcpListener::bind("127.0.0.1:0").await?;
+            let address = echo.local_addr()?;
+            let proxy = start_sandbox_network_proxy().await?;
+            let mut client = TcpStream::connect(("127.0.0.1", proxy.http_port())).await?;
 
-        client
-            .write_all(b"proxy-payload")
-            .await
-            .expect("write payload");
-        let mut payload = [0u8; 32];
-        let read = client.read(&mut payload).await.expect("read payload");
-        assert_eq!(&payload[..read], b"proxy-payload");
+            // Early tunnel bytes can arrive in the same read as the CONNECT header.
+            let mut request =
+                format!("CONNECT {address} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").into_bytes();
+            request.extend_from_slice(b"\x00\xff");
+            client.write_all(&request).await?;
+            const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+            let mut established = [0; ESTABLISHED.len()];
+            client.read_exact(&mut established).await?;
+            assert_eq!(established.as_slice(), ESTABLISHED);
 
-        drop(proxy);
-        echo_task.await.expect("echo task");
+            client.write_all(b"proxy-payload").await?;
+            assert_echo(client, echo, b"\x00\xffproxy-payload").await
+        })
+        .await?
     }
 }

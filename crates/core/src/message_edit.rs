@@ -199,40 +199,28 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn eligible_message_passes_check() {
-        let item_id = ItemId::new();
-        let result = check_edit_eligibility(item_id, Some(item_id), false, true);
-        assert!(result.is_ok());
-        assert!(result.unwrap().eligible);
-    }
-
-    #[test]
-    fn active_turn_rejects_edit() {
-        let result = check_edit_eligibility(ItemId::new(), None, true, true);
-        assert!(matches!(
-            result.unwrap_err(),
-            EditError::ActiveTurnEditRejected
-        ));
-    }
-
-    #[test]
-    fn mismatched_target_rejects_edit() {
-        let a = ItemId::new();
-        let b = ItemId::new();
-        let result = check_edit_eligibility(a, Some(b), false, true);
-        assert!(matches!(
-            result.unwrap_err(),
-            EditError::ExpectedTargetMessageMismatch
-        ));
-    }
-
-    #[test]
-    fn older_message_rejects_edit() {
-        let result = check_edit_eligibility(ItemId::new(), None, false, false);
-        assert!(matches!(
-            result.unwrap_err(),
-            EditError::OlderMessageRequiresFork
-        ));
+    fn edit_eligibility_preserves_rejection_priority_and_target_identity() {
+        use EditError::{
+            ActiveTurnEditRejected, ExpectedTargetMessageMismatch, OlderMessageRequiresFork,
+        };
+        let target = ItemId::new();
+        let stale = ItemId::new();
+        for expected in [None, Some(target), Some(stale)] {
+            for active in [false, true] {
+                for latest in [false, true] {
+                    let result = check_edit_eligibility(target, expected, active, latest);
+                    match (active, expected == Some(stale), latest, result) {
+                        (true, _, _, Err(ActiveTurnEditRejected))
+                        | (false, true, _, Err(ExpectedTargetMessageMismatch))
+                        | (false, false, false, Err(OlderMessageRequiresFork)) => {}
+                        (false, false, true, Ok(edit)) => {
+                            assert_eq!((edit.target_message_id, edit.eligible), (target, true));
+                        }
+                        unexpected => panic!("unexpected eligibility decision: {unexpected:?}"),
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -304,34 +292,26 @@ mod tests {
         assert_eq!(record.record_kind(), "turn_workspace_restore_completed");
     }
 
-    /// Verifies: safe workspace restore accepts unchanged post-turn file content.
     #[test]
-    fn safe_restore_accepts_matching_post_turn_hash() {
-        let expected_hash = content_sha256_hex("post-turn content");
-
-        assert!(is_safe_to_restore("post-turn content", &expected_hash));
-    }
-
-    /// Verifies: safe workspace restore rejects files that diverged after the superseded turn.
-    #[test]
-    fn safe_restore_rejects_diverged_content() {
-        let expected_hash = content_sha256_hex("post-turn content");
-
-        assert!(!is_safe_to_restore("user changed content", &expected_hash));
-    }
-
-    /// Verifies: safe workspace restore accepts explicit sha256-prefixed hashes.
-    #[test]
-    fn safe_restore_accepts_sha256_prefixed_hash() {
-        let expected_hash = format!("sha256:{}", content_sha256_hex("post-turn content"));
-
-        assert!(is_safe_to_restore("post-turn content", &expected_hash));
-    }
-
-    /// Verifies: safe workspace restore fails closed when no usable post-turn hash exists.
-    #[test]
-    fn safe_restore_rejects_empty_or_malformed_hash() {
-        assert!(!is_safe_to_restore("post-turn content", ""));
-        assert!(!is_safe_to_restore("post-turn content", "not-a-sha256"));
+    fn restore_requires_a_valid_hash_for_the_current_content() {
+        let original = "post-turn content";
+        let hash = content_sha256_hex(original);
+        for expected in [
+            hash.clone(),
+            format!("sha256:{hash}"),
+            format!("  {}  ", hash.to_uppercase()),
+        ] {
+            assert!(is_safe_to_restore(original, &expected));
+            assert!(!is_safe_to_restore("user changed content", &expected));
+        }
+        for invalid in [
+            "",
+            "not-a-sha256",
+            "sha256:",
+            &hash[1..],
+            &format!("x{}", &hash[1..]),
+        ] {
+            assert!(!is_safe_to_restore(original, invalid), "{invalid:?}");
+        }
     }
 }

@@ -2565,134 +2565,116 @@ fn settings_line(
     record: &SessionRecord,
     field: devo_core::SessionSettingsField,
     value: serde_json::Value,
+    epoch: u64,
 ) -> LegacyRolloutLine {
     LegacyRolloutLine::SessionSettings(devo_core::SessionSettingsLine {
         timestamp: Utc::now(),
         session_id: record.id,
         field,
         value,
-        epoch: 0,
+        epoch,
     })
 }
 
-/// Verifies: a field-level settings line wins over the whole-record
-/// SessionMeta value during replay (DD-4).
 #[test]
-fn session_settings_field_line_wins_over_session_meta_preset() {
+fn session_settings_override_stale_metadata_only_for_present_fields() {
+    use devo_core::SessionSettingsField::{Model, PermissionPreset, ReasoningEffortSelection};
+    use devo_protocol::PermissionPreset::{Default, FullAccess};
+    use devo_protocol::native::model::PermissionProfile;
+    use serde_json::json;
+
     let (_dir, _store, mut record) = settings_test_record();
-    record.permission_preset = Some(devo_protocol::PermissionPreset::Default);
-    let mut replay = ReplayState::default();
-    replay
-        .apply_line(LegacyRolloutLine::SessionMeta(Box::new(SessionMetaLine {
-            timestamp: Utc::now(),
-            session: record.clone(),
-        })))
-        .expect("apply session meta");
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::PermissionPreset,
-            serde_json::to_value(devo_protocol::PermissionPreset::FullAccess)
-                .expect("serialize preset"),
-        ))
-        .expect("apply settings line");
-
-    let mut replayed = replay.session.take().expect("session record");
-    replay.apply_session_settings(&mut replayed);
-    assert_eq!(
-        replayed.extras.permission_preset,
-        Some(devo_protocol::PermissionPreset::FullAccess)
-    );
-}
-
-/// Verifies: a PermissionPreset line clears the explicit SandboxProfile
-/// override accumulated so far (approved patch-interaction rule).
-#[test]
-fn session_settings_preset_line_clears_explicit_sandbox_override() {
-    let (_dir, _store, record) = settings_test_record();
-    let mut replay = ReplayState::default();
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::SandboxProfile,
-            serde_json::Value::String("strict".into()),
-        ))
-        .expect("apply sandbox line");
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::PermissionPreset,
-            serde_json::to_value(devo_protocol::PermissionPreset::Default)
-                .expect("serialize preset"),
-        ))
-        .expect("apply preset line");
-
-    assert_eq!(replay.sandbox_profile_override(), None);
-}
-
-/// Verifies: an explicit SandboxProfile line written after the preset line
-/// survives replay as the effective override.
-#[test]
-fn session_settings_explicit_sandbox_survives_when_written_after_preset() {
-    let (_dir, _store, record) = settings_test_record();
-    let mut replay = ReplayState::default();
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::PermissionPreset,
-            serde_json::to_value(devo_protocol::PermissionPreset::Default)
-                .expect("serialize preset"),
-        ))
-        .expect("apply preset line");
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::SandboxProfile,
-            serde_json::Value::String("strict".into()),
-        ))
-        .expect("apply sandbox line");
-
-    assert_eq!(
-        replay.sandbox_profile_override(),
-        Some("strict".to_string())
-    );
-}
-
-/// Verifies: model-family field lines override the corresponding record
-/// fields during replay.
-#[test]
-fn session_settings_model_fields_override_record() {
-    let (_dir, _store, mut record) = settings_test_record();
+    record.permission_preset = Some(Default);
     record.model = Some("old-model".into());
-    let mut replay = ReplayState::default();
-    replay
-        .apply_line(LegacyRolloutLine::SessionMeta(Box::new(SessionMetaLine {
-            timestamp: Utc::now(),
-            session: record.clone(),
-        })))
-        .expect("apply session meta");
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::Model,
-            serde_json::to_value(Some("new-model".to_string())).expect("serialize model"),
-        ))
-        .expect("apply model line");
-    replay
-        .apply_line(settings_line(
-            &record,
-            devo_core::SessionSettingsField::ReasoningEffortSelection,
-            serde_json::to_value(Some("high".to_string())).expect("serialize effort"),
-        ))
-        .expect("apply effort line");
+    let mut baseline = ReplayState::default();
+    apply_session_meta(&mut baseline, record.created_at, record.clone());
+    let original = baseline.session.unwrap();
+    let header = LegacyRolloutLine::SessionMeta(Box::new(SessionMetaLine {
+        timestamp: record.created_at,
+        session: record.clone(),
+    }));
 
-    let mut replayed = replay.session.take().expect("session record");
-    replay.apply_session_settings(&mut replayed);
-    assert_eq!(replayed.native.model.model, "new-model");
-    assert_eq!(
-        replayed.native.settings.reasoning_effort,
-        Some("high".to_string())
-    );
+    // Every subset of three independent settings, with a stale header in
+    // each possible position. All unrelated session fields must survive.
+    for mask in 0..8 {
+        let mut writes = Vec::new();
+        let mut expected = original.clone();
+        if mask & 1 != 0 {
+            writes.push(settings_line(
+                &record,
+                Model,
+                json!("new-model"),
+                /*epoch*/ 0,
+            ));
+            expected.native.model.model = "new-model".into();
+        }
+        if mask & 2 != 0 {
+            writes.push(settings_line(
+                &record,
+                ReasoningEffortSelection,
+                json!("high"),
+                /*epoch*/ 0,
+            ));
+            expected.native.model.reasoning_effort = Some(devo_protocol::ReasoningEffort::High);
+            expected.native.settings.reasoning_effort = Some("high".into());
+        }
+        if mask & 4 != 0 {
+            writes.push(settings_line(
+                &record,
+                PermissionPreset,
+                json!(FullAccess),
+                /*epoch*/ 0,
+            ));
+            expected.extras.permission_preset = Some(FullAccess);
+            expected.native.settings.permission_profile = PermissionProfile::FullAccess;
+        }
+        for header_at in 0..=writes.len() {
+            let mut replay = ReplayState::default();
+            let mut lines = writes.clone();
+            lines.insert(header_at, header.clone());
+            for line in lines {
+                replay.apply_line(line).unwrap();
+            }
+            let mut actual = replay.session.take().unwrap();
+            replay.apply_session_settings(&mut actual);
+            assert_eq!(actual, expected, "mask {mask}, header at {header_at}");
+        }
+    }
+}
+
+#[test]
+fn session_settings_last_preset_or_sandbox_write_controls_the_override() {
+    use devo_core::SessionSettingsField::{PermissionPreset, SandboxProfile};
+    use serde_json::json;
+
+    let (_dir, _store, record) = settings_test_record();
+    let writes = [
+        (
+            PermissionPreset,
+            json!(devo_protocol::PermissionPreset::Default),
+            None,
+        ),
+        (SandboxProfile, json!("strict"), Some("strict")),
+        (SandboxProfile, json!("workspace"), Some("workspace")),
+    ];
+    // Legacy lines may have equal or decreasing epochs. File order wins.
+    for epochs in [[0, 0], [9, 2]] {
+        for first in &writes {
+            for last in &writes {
+                let mut replay = ReplayState::default();
+                for ((field, value, expected), epoch) in [first, last].into_iter().zip(epochs) {
+                    replay
+                        .apply_line(settings_line(&record, *field, value.clone(), epoch))
+                        .unwrap();
+                    assert_eq!(
+                        replay.sandbox_profile_override().as_deref(),
+                        *expected,
+                        "{first:?} then {last:?} at epochs {epochs:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Verifies: a settings line written through RolloutStore lands on disk as

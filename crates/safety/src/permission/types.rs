@@ -68,3 +68,37 @@ impl PolicyDecision {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PolicyDecision::{Allow, Ask, Deny, NoMatch};
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn strongest_decision_and_denial_reason_are_independent_of_order_and_grouping() {
+        // Model three contributions (direct, shell, file). Two distinct reasons
+        // exercise both tie directions, with repeats covering equality.
+        let precedence = [
+            Deny {
+                reason: "alpha".into(),
+            },
+            Deny {
+                reason: "beta".into(),
+            },
+            Ask,
+            Allow,
+            NoMatch,
+        ];
+        for a in &precedence {
+            for b in &precedence {
+                for c in &precedence {
+                    let inputs = [a, b, c];
+                    let expected = precedence.iter().find(|d| inputs.contains(d)).unwrap();
+                    let left = a.clone().combine(b.clone()).combine(c.clone());
+                    let right = a.clone().combine(b.clone().combine(c.clone()));
+                    assert_eq!((&left, &right), (expected, expected), "{inputs:?}");
+                }
+            }
+        }
+    }
+}

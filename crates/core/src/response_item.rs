@@ -336,160 +336,111 @@ mod tests {
     use devo_protocol::{ContentBlock, Message, Role};
 
     #[test]
-    fn response_item_reason_variant() {
-        let item = ResponseItem::Reason {
-            text: "thinking".into(),
-        };
-        assert!(item.is_reason());
-        assert!(!item.is_message());
-        assert!(!item.is_tool_call());
-        assert!(!item.is_tool_call_output());
-    }
-
-    #[test]
-    fn response_item_message_variant() {
-        let msg = Message::user("hello");
-        let item = ResponseItem::Message(msg);
-        assert!(item.is_message());
-        assert!(!item.is_reason());
-    }
-
-    #[test]
-    fn response_item_tool_call_variant() {
-        let item = ResponseItem::ToolCall {
-            id: "call-1".into(),
-            name: "bash".into(),
-            input: serde_json::json!({"cmd": "ls"}),
-        };
-        assert!(item.is_tool_call());
-        assert_eq!(item.tool_call_id(), Some("call-1"));
-    }
-
-    #[test]
-    fn response_item_tool_call_output_variant() {
-        let item = ResponseItem::ToolCallOutput {
-            tool_use_id: "call-1".into(),
-            content: "ok".into(),
-            is_error: false,
-        };
-        assert!(item.is_tool_call_output());
-        assert_eq!(item.tool_call_output_id(), Some("call-1"));
-    }
-
-    #[test]
-    fn from_content_block_reasoning() {
-        let block = ContentBlock::Reasoning {
-            text: "deep thought".into(),
-        };
-        let item: ResponseItem = block.into();
-        assert!(item.is_reason());
-    }
-
-    #[test]
-    fn from_content_block_tool_use() {
-        let block = ContentBlock::ToolUse {
-            id: "tu-1".into(),
-            name: "bash".into(),
-            input: serde_json::json!({"cmd": "pwd"}),
-        };
-        let item: ResponseItem = block.into();
-        assert!(item.is_tool_call());
-        assert_eq!(item.tool_call_id(), Some("tu-1"));
-    }
-
-    #[test]
-    fn from_content_block_tool_result() {
-        let block = ContentBlock::ToolResult {
-            tool_use_id: "tu-1".into(),
-            content: "result".into(),
-            is_error: false,
-        };
-        let item: ResponseItem = block.into();
-        assert!(item.is_tool_call_output());
-        assert_eq!(item.tool_call_output_id(), Some("tu-1"));
-    }
-
-    #[test]
-    fn response_item_to_request_message_reason() {
-        let item = ResponseItem::Reason {
-            text: "thinking".into(),
-        };
-        let req: RequestMessage = item.into();
-        assert_eq!(req.role, "assistant");
-        assert_eq!(req.content.len(), 1);
-    }
-
-    #[test]
-    fn response_item_to_request_message_message() {
-        let item = ResponseItem::Message(Message::user("hello"));
-        let req: RequestMessage = item.into();
-        assert_eq!(req.role, "user");
-    }
-
-    #[test]
-    fn response_item_to_request_message_tool_call() {
-        let item = ResponseItem::ToolCall {
-            id: "tc-1".into(),
-            name: "bash".into(),
-            input: serde_json::json!({"cmd": "ls"}),
-        };
-        let req: RequestMessage = item.into();
-        assert_eq!(req.role, "assistant");
-    }
-
-    #[test]
-    fn response_item_to_request_message_tool_output() {
-        let item = ResponseItem::ToolCallOutput {
-            tool_use_id: "tc-1".into(),
-            content: "done".into(),
-            is_error: false,
-        };
-        let req: RequestMessage = item.into();
-        assert_eq!(
-            serde_json::to_value(req).expect("request message should serialize"),
-            serde_json::json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": "tc-1",
-                    "content": "done",
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn response_item_borrowed_and_owned_request_messages_match() {
-        let items = vec![
+    fn content_blocks_preserve_their_payload_and_have_one_item_kind() {
+        use serde_json::json;
+        let blocks = [
+            ContentBlock::Reasoning {
+                text: "deep thought".into(),
+            },
+            ContentBlock::Text {
+                text: "hello".into(),
+            },
+            ContentBlock::ToolUse {
+                id: "tu-1".into(),
+                name: "bash".into(),
+                input: json!({"cmd":"pwd"}),
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "tu-1".into(),
+                content: "result".into(),
+                is_error: false,
+            },
+        ];
+        let expected = [
             ResponseItem::Reason {
-                text: "thinking".into(),
+                text: "deep thought".into(),
             },
             ResponseItem::Message(Message::assistant_text("hello")),
             ResponseItem::ToolCall {
-                id: "tc-1".into(),
+                id: "tu-1".into(),
                 name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
+                input: json!({"cmd":"pwd"}),
             },
             ResponseItem::ToolCallOutput {
-                tool_use_id: "tc-1".into(),
-                content: "done".into(),
-                is_error: true,
+                tool_use_id: "tu-1".into(),
+                content: "result".into(),
+                is_error: false,
             },
         ];
+        let items = blocks.map(ResponseItem::from);
+        assert_eq!(items, expected);
+        for (index, item) in items.iter().enumerate() {
+            let flags = [
+                item.is_reason(),
+                item.is_message(),
+                item.is_tool_call(),
+                item.is_tool_call_output(),
+            ];
+            assert_eq!(flags, std::array::from_fn(|i| i == index));
+            assert_eq!(item.tool_call_id(), (index == 2).then_some("tu-1"));
+            assert_eq!(item.tool_call_output_id(), (index == 3).then_some("tu-1"));
+        }
+    }
 
-        let owned = items
-            .clone()
-            .into_iter()
-            .map(RequestMessage::from)
-            .map(|message| serde_json::to_value(message).expect("request message should serialize"))
-            .collect::<Vec<_>>();
-        let borrowed = items
-            .iter()
-            .map(RequestMessage::from)
-            .map(|message| serde_json::to_value(message).expect("request message should serialize"))
-            .collect::<Vec<_>>();
-
-        assert_eq!(owned, borrowed);
+    #[test]
+    fn owned_and_borrowed_request_projections_match_the_wire_contract() {
+        use serde_json::{json, to_value};
+        let mut cases = vec![
+            (
+                ResponseItem::Reason {
+                    text: "thinking".into(),
+                },
+                json!({"role":"assistant","content":[{"type":"reasoning","text":"thinking"}]}),
+            ),
+            (
+                ResponseItem::Message(Message::user("hello")),
+                json!({"role":"user","content":[{"type":"text","text":"hello"}]}),
+            ),
+            (
+                ResponseItem::Message(Message::assistant_text("hello")),
+                json!({"role":"assistant","content":[{"type":"text","text":"hello"}]}),
+            ),
+        ];
+        for (id, content) in [("call-1", "ok"), ("tc-1", "done")] {
+            let input = json!({"cmd":"ls"});
+            let block = json!({"type":"tool_use","id":id,"name":"bash","input":input});
+            cases.push((
+                ResponseItem::ToolCall {
+                    id: id.into(),
+                    name: "bash".into(),
+                    input,
+                },
+                json!({"role":"assistant","content":[block]}),
+            ));
+            for is_error in [false, true] {
+                let mut block = json!({"type":"tool_result","tool_use_id":id,"content":content});
+                if is_error {
+                    block["is_error"] = json!(true);
+                }
+                cases.push((
+                    ResponseItem::ToolCallOutput {
+                        tool_use_id: id.into(),
+                        content: content.into(),
+                        is_error,
+                    },
+                    json!({"role":"user","content":[block]}),
+                ));
+            }
+        }
+        for (item, wire) in cases {
+            let encoded = serde_json::to_string(&item).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ResponseItem>(&encoded).unwrap(),
+                item
+            );
+            assert_eq!(to_value(RequestMessage::from(&item)).unwrap(), wire);
+            assert_eq!(to_value(RequestMessage::from(item)).unwrap(), wire);
+        }
     }
 
     #[test]
@@ -514,32 +465,6 @@ mod tests {
         assert!(items[0].is_reason());
         assert!(items[1].is_message());
         assert!(items[2].is_tool_call());
-    }
-
-    #[test]
-    fn response_item_serde_roundtrip() {
-        let items = vec![
-            ResponseItem::Reason {
-                text: "thinking".into(),
-            },
-            ResponseItem::Message(Message::user("hello")),
-            ResponseItem::ToolCall {
-                id: "tc-1".into(),
-                name: "bash".into(),
-                input: serde_json::json!({"cmd": "ls"}),
-            },
-            ResponseItem::ToolCallOutput {
-                tool_use_id: "tc-1".into(),
-                content: "done".into(),
-                is_error: false,
-            },
-        ];
-
-        for item in &items {
-            let json = serde_json::to_string(item).expect("serialize");
-            let restored: ResponseItem = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(*item, restored);
-        }
     }
 
     #[test]

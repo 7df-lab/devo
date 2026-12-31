@@ -783,12 +783,6 @@ mod tests {
     // ── TurnRecord ────────────────────────────────────────────
 
     #[test]
-    fn turn_record_starts_in_pending_or_running() {
-        let turn = make_test_turn(TurnStatus::Running);
-        assert!(matches!(turn.status, TurnStatus::Running));
-    }
-
-    #[test]
     fn turn_record_serde_roundtrip() {
         let turn = TurnRecord {
             status: TurnStatus::Failed,
@@ -806,16 +800,26 @@ mod tests {
     }
 
     #[test]
-    fn turn_record_reads_legacy_record_without_terminal_error() {
+    fn legacy_turn_may_omit_terminal_error_and_occupancy_independently() {
         let expected = make_test_turn(TurnStatus::Completed);
-        let mut value = serde_json::to_value(&expected).expect("serialize value");
-        value
-            .as_object_mut()
-            .expect("turn json object")
-            .remove("error");
-
-        let restored: TurnRecord = serde_json::from_value(value).expect("deserialize legacy");
-        assert_eq!(restored, expected);
+        for missing in [
+            &["error"][..],
+            &["context_occupancy"],
+            &["error", "context_occupancy"],
+        ] {
+            let mut value = serde_json::to_value(&expected).unwrap();
+            // Some fields are already omitted by the current writer.
+            for field in ["error", "context_occupancy"] {
+                value[field] = serde_json::Value::Null;
+            }
+            for field in missing {
+                value.as_object_mut().unwrap().remove(*field);
+            }
+            assert_eq!(
+                serde_json::from_value::<TurnRecord>(value).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -851,42 +855,29 @@ mod tests {
     }
 
     #[test]
-    fn turn_record_reads_legacy_record_without_context_occupancy() {
-        let expected = make_test_turn(TurnStatus::Completed);
-        let mut value = serde_json::to_value(&expected).expect("serialize value");
-        value
-            .as_object_mut()
-            .expect("turn json object")
-            .remove("context_occupancy");
+    fn terminal_turns_remain_distinct_through_native_write_and_replay() {
+        use crate::conversation::{canonical_turn_from_record, turn_record_from_native};
+        use TurnStatus::{Completed, Failed, Interrupted, Pending, Running, WaitingApproval};
+        use devo_protocol::native::turn::TurnStatus as Native;
 
-        let restored: TurnRecord = serde_json::from_value(value).expect("deserialize legacy");
-        assert_eq!(restored.context_occupancy, None);
-        assert_eq!(restored, expected);
-    }
-
-    #[test]
-    fn turn_cannot_transition_from_completed_to_running() {
-        // Per L3-BEH-CORE-001 §4: Completed → Running is ILLEGAL
-        let completed = TurnStatus::Completed;
-        assert!(!matches!(completed, TurnStatus::Running));
-        // Terminal states are final
-        assert!(is_terminal_turn_status(TurnStatus::Completed));
-        assert!(is_terminal_turn_status(TurnStatus::Failed));
-        assert!(is_terminal_turn_status(TurnStatus::Interrupted));
-    }
-
-    #[test]
-    fn turn_terminal_states_are_distinct() {
-        let terminal = [
-            TurnStatus::Completed,
-            TurnStatus::Failed,
-            TurnStatus::Interrupted,
-        ];
-        // All terminal states are different
-        for i in 0..terminal.len() {
-            for j in (i + 1)..terminal.len() {
-                assert_ne!(terminal[i], terminal[j]);
-            }
+        // The writer normalizes live states to InProgress. Replaying any terminal
+        // snapshot must preserve its outcome, never resurrect the turn as Running.
+        for (status, wire, restored) in [
+            (Pending, Native::InProgress, Running),
+            (Running, Native::InProgress, Running),
+            (WaitingApproval, Native::InProgress, Running),
+            (Completed, Native::Completed, Completed),
+            (Failed, Native::Failed, Failed),
+            (Interrupted, Native::Interrupted, Interrupted),
+        ] {
+            let record = make_test_turn(status);
+            let native = canonical_turn_from_record(&record).unwrap();
+            assert_eq!(native.status, wire);
+            let replayed = turn_record_from_native(&native, /*extras*/ None).unwrap();
+            assert_eq!(
+                (replayed.id, replayed.session_id, replayed.status),
+                (record.id, record.session_id, restored)
+            );
         }
     }
 
@@ -1295,12 +1286,5 @@ mod tests {
             error: None,
             schema_version: 1,
         }
-    }
-
-    fn is_terminal_turn_status(s: TurnStatus) -> bool {
-        matches!(
-            s,
-            TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
-        )
     }
 }

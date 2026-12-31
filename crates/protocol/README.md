@@ -115,6 +115,10 @@ progress through server notifications.
 
 - `session/new`, `session/list`, `session/read`, and `session/resume`: create,
   list, read, and resume Native sessions.
+- `session/delete` removes the selected session and its agent descendants.
+  User forks remain independent. A successful deletion emits `session/deleted`
+  to session subscribers and to `sessionsByCwd` subscribers for the original
+  directory. Deleting an already absent session emits no new event.
 - `session/metadata/update`: update session metadata and settings with the
   Native patch shape, including title, model, reasoning effort, permission
   preset, sandbox profile, and compaction threshold.

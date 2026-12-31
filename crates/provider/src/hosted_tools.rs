@@ -167,87 +167,77 @@ mod tests {
 
     use super::*;
 
-    fn web_search_tools() -> Vec<HostedToolDefinition> {
-        vec![HostedToolDefinition::WebSearch(HostedWebSearchTool::new())]
+    fn web_tools() -> [HostedToolDefinition; 2] {
+        [
+            HostedToolDefinition::WebSearch(HostedWebSearchTool::new()),
+            HostedToolDefinition::WebFetch(HostedWebFetchTool {
+                allowed_domains: vec!["docs.example".to_string()],
+                citations: Some(true),
+                ..HostedWebFetchTool::new()
+            }),
+        ]
     }
 
-    fn web_fetch_tools() -> Vec<HostedToolDefinition> {
-        vec![HostedToolDefinition::WebFetch(HostedWebFetchTool {
-            allowed_domains: vec!["docs.example".to_string()],
-            citations: Some(true),
-            ..HostedWebFetchTool::new()
-        })]
-    }
-
-    #[test]
-    fn openai_responses_appends_hosted_web_search_tool() {
-        let mut root = json!({ "tools": [] });
-
-        append_openai_responses_hosted_tools(&mut root, &web_search_tools());
-
-        assert_eq!(root["tools"], json!([{ "type": "web_search" }]));
-    }
-
-    #[test]
-    fn openai_chat_completions_adds_web_search_options_without_touching_model() {
-        let mut root = json!({ "model": "vendor/search-capable-model" });
-
-        apply_openai_chat_completions_hosted_tools(&mut root, &web_search_tools());
-
-        assert_eq!(root["model"], json!("vendor/search-capable-model"));
-        assert_eq!(root["web_search_options"], json!({}));
-    }
-
-    #[test]
-    fn anthropic_messages_appends_server_web_search_tool() {
+    fn assert_appends(
+        render: fn(&mut Value, &[HostedToolDefinition]),
+        search: Value,
+        fetch: Value,
+    ) {
+        let mut tools = web_tools();
+        for mut root in [json!({}), json!({"tools": []})] {
+            render(&mut root, &tools[..1]);
+            assert_eq!(root, json!({"tools":[search]}));
+        }
         let mut root = json!({});
+        render(&mut root, &tools[1..]);
+        assert_eq!(root, json!({"tools":[fetch]}));
 
-        append_anthropic_hosted_tools(&mut root, &web_search_tools());
+        let local = json!({"type":"function","name":"read"});
+        let mut root = json!({"tools":[local]});
+        tools.reverse();
+        render(&mut root, &tools);
+        assert_eq!(root, json!({"tools":[local, fetch, search]}));
+    }
 
-        assert_eq!(
-            root["tools"],
-            json!([{ "type": DEFAULT_ANTHROPIC_WEB_SEARCH_TOOL_TYPE, "name": "web_search" }])
+    #[test]
+    fn responses_appends_search_and_fetch_after_local_tools() {
+        assert_appends(
+            append_openai_responses_hosted_tools,
+            json!({"type":"web_search"}),
+            json!({"type":"web_fetch","allowed_domains":["docs.example"],"citations":true}),
         );
     }
 
     #[test]
-    fn openai_responses_appends_hosted_web_fetch_tool() {
-        let mut root = json!({});
-
-        append_openai_responses_hosted_tools(&mut root, &web_fetch_tools());
-
-        assert_eq!(
-            root["tools"],
-            json!([{ "type": "web_fetch", "allowed_domains": ["docs.example"], "citations": true }])
+    fn anthropic_appends_versioned_tools_with_nested_citations() {
+        assert_appends(
+            append_anthropic_hosted_tools,
+            json!({"type":"web_search_20260209","name":"web_search"}),
+            json!({"type":"web_fetch_20260209","name":"web_fetch",
+                "allowed_domains":["docs.example"],"citations":{"enabled":true}}),
         );
     }
 
     #[test]
-    fn openai_chat_completions_adds_web_fetch_options() {
-        let mut root = json!({});
-
-        apply_openai_chat_completions_hosted_tools(&mut root, &web_fetch_tools());
-
+    fn chat_adds_options_without_changing_the_model_or_creating_tools() {
+        let tools = web_tools();
+        let mut root = json!({"model":"vendor/search-capable-model"});
+        apply_openai_chat_completions_hosted_tools(&mut root, &tools[..1]);
         assert_eq!(
-            root["web_fetch_options"],
-            json!({ "allowed_domains": ["docs.example"], "citations": true })
+            root,
+            json!({"model":"vendor/search-capable-model","web_search_options":{}})
         );
-    }
-
-    #[test]
-    fn anthropic_messages_appends_server_web_fetch_tool() {
-        let mut root = json!({});
-
-        append_anthropic_hosted_tools(&mut root, &web_fetch_tools());
-
+        let mut fetch = json!({});
+        apply_openai_chat_completions_hosted_tools(&mut fetch, &tools[1..]);
         assert_eq!(
-            root["tools"],
-            json!([{
-                "type": DEFAULT_ANTHROPIC_WEB_FETCH_TOOL_TYPE,
-                "name": "web_fetch",
-                "allowed_domains": ["docs.example"],
-                "citations": { "enabled": true }
-            }])
+            fetch,
+            json!({"web_fetch_options":{"allowed_domains":["docs.example"],"citations":true}})
+        );
+        apply_openai_chat_completions_hosted_tools(&mut root, &tools[1..]);
+        assert_eq!(
+            root,
+            json!({"model":"vendor/search-capable-model","web_search_options":{},
+            "web_fetch_options":{"allowed_domains":["docs.example"],"citations":true}})
         );
     }
 }

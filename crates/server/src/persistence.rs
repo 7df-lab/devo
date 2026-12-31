@@ -122,6 +122,7 @@ pub(crate) enum JournalVisibility {
 }
 
 mod child_recovery;
+mod discovery;
 pub(crate) use child_recovery::ChildRegistration;
 
 mod membership;
@@ -1180,20 +1181,13 @@ impl RolloutStore {
         rollout_path: &Path,
         session_id: &SessionId,
     ) -> Result<Option<Option<SessionId>>> {
-        let mut found = None;
-        visit_rollout_lines(rollout_path, "lineage read", |line| {
-            if let RolloutLine::SessionMeta { session, .. } = line
-                && session.id == *session_id
-            {
-                found = Some(session.parent.as_ref().map(|parent| {
-                    let devo_protocol::native::session::SessionParent::Agent { session_id, .. } =
-                        parent;
-                    *session_id
-                }));
-            }
-            Ok(())
-        })?;
-        Ok(found)
+        Ok(self
+            .journal_membership_index(rollout_path)?
+            .lineage
+            .iter()
+            .rev()
+            .find(|(child, _)| child == session_id)
+            .map(|(_, parent)| *parent))
     }
 
     /// Every persisted agent edge, including sessions whose latest marker is a
@@ -1201,17 +1195,13 @@ impl RolloutStore {
     pub(crate) fn persisted_agent_edges(&self) -> Result<Vec<(SessionId, SessionId)>> {
         let mut edges = Vec::new();
         for rollout_path in self.rollout_paths()? {
-            visit_rollout_lines(&rollout_path, "lineage read", |line| {
-                if let RolloutLine::SessionMeta { session, .. } = line
-                    && let Some(devo_protocol::native::session::SessionParent::Agent {
-                        session_id: parent,
-                        ..
-                    }) = session.parent.as_ref()
-                {
-                    edges.push((session.id, *parent));
-                }
-                Ok(())
-            })?;
+            let index = self.journal_membership_index(&rollout_path)?;
+            edges.extend(
+                index
+                    .lineage
+                    .iter()
+                    .filter_map(|&(child, parent)| parent.map(|parent| (child, parent))),
+            );
         }
         Ok(edges)
     }
@@ -1339,7 +1329,7 @@ impl RolloutStore {
             guard.write = None;
             return Ok(false);
         }
-        output_candidates.extend(devo_core::output_replay::read_output_references(&key)?);
+        output_candidates.extend(self.journal_output_references(&key)?);
         let removed = match std::fs::remove_file(&key) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -1607,26 +1597,6 @@ impl RolloutStore {
             Ok(())
         })?;
         Ok(checkpoints)
-    }
-
-    pub(crate) fn rollout_paths(&self) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        let sessions = self.data_root.join("sessions");
-        if sessions
-            .try_exists()
-            .context("inspect sessions directory")?
-        {
-            collect_rollout_files(&sessions, &mut files)?;
-        }
-        let artifacts = self.data_root.join("session-artifacts");
-        if artifacts
-            .try_exists()
-            .context("inspect session artifacts directory")?
-        {
-            collect_rollout_files(&artifacts, &mut files)?;
-        }
-        files.sort();
-        Ok(files)
     }
 
     fn root_rollout_path(&self, session_id: &devo_protocol::native::ids::SessionId) -> PathBuf {
@@ -3853,32 +3823,6 @@ pub(crate) fn session_index_row_from_record(
         model: record.model.clone(),
         reasoning_effort_selection: record.reasoning_effort_selection.clone(),
     }
-}
-
-fn collect_rollout_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(root).with_context(|| format!("read dir {}", root.display()))? {
-        let entry = entry.with_context(|| format!("read entry in {}", root.display()))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("read file type for {}", path.display()))?;
-        if file_type.is_dir() {
-            // `session-artifacts/<id>/harness/` holds refine sidecar state
-            // (harness_state.json, refinements.jsonl), not rollouts. Skip the
-            // whole directory: feeding those files to the boot-time
-            // index/reconcile scans logs "missing SessionMeta" warnings on
-            // every server start.
-            if path.file_name().and_then(|s| s.to_str()) == Some("harness") {
-                continue;
-            }
-            collect_rollout_files(&path, files)?;
-        } else if file_type.is_file()
-            && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 /// Builds path-first turn persistence extras from Native-first runtime state.

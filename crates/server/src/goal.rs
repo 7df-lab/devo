@@ -284,37 +284,29 @@ mod tests {
     }
 
     #[test]
-    fn active_goal_continues() {
-        let goal = make_active_goal();
-        let decision = goal.check_continuation();
-        assert!(decision.should_continue);
-    }
-
-    #[test]
-    fn completed_goal_does_not_continue() {
+    fn turn_limits_stop_even_a_token_budget_wrap_up() {
         let mut goal = make_active_goal();
-        goal.status = GoalStatus::Completed;
-        assert!(!goal.check_continuation().should_continue);
-    }
-
-    #[test]
-    fn turn_budget_exhausted_stops_continuation() {
-        let mut goal = make_active_goal();
-        goal.budget.max_turns = Some(5);
-        goal.usage.turns_used = 5;
-        assert!(!goal.check_continuation().should_continue);
-    }
-
-    #[test]
-    fn token_budget_exhausted_allows_budget_wrap_up_continuation() {
-        let mut goal = make_active_goal();
-        goal.budget.token_budget = Some(1000);
-        goal.usage.tokens_used = 1000;
-        assert_eq!(
-            goal.check_continuation().reason,
-            Some("token budget wrap-up".to_string())
-        );
-        assert!(goal.check_continuation().should_continue);
+        let stop = (false, Some("max turns reached"));
+        let wrap_up = (true, Some("token budget wrap-up"));
+        for (max_turns, turns, token_budget, tokens, expected) in [
+            (Some(5), 4, Some(1000), 999, (true, None)),
+            (Some(5), 5, None, 0, stop),
+            (None, 0, Some(1000), 1000, wrap_up),
+            (Some(5), 4, Some(1000), 1001, wrap_up),
+            (Some(5), 5, Some(1000), 1000, stop),
+            (Some(5), 6, Some(1000), 1001, stop),
+        ] {
+            goal.budget.max_turns = max_turns;
+            goal.usage.turns_used = turns;
+            goal.budget.token_budget = token_budget;
+            goal.usage.tokens_used = tokens;
+            let decision = goal.check_continuation();
+            assert_eq!(
+                (decision.should_continue, decision.reason.as_deref()),
+                expected,
+                "{goal:?}"
+            );
+        }
     }
 
     #[test]
@@ -342,34 +334,35 @@ mod tests {
     }
 
     #[test]
-    fn goal_status_is_terminal() {
-        assert!(GoalStatus::BudgetLimited.is_terminal());
-        assert!(GoalStatus::UsageLimited.is_terminal());
-        assert!(GoalStatus::Completed.is_terminal());
-        assert!(GoalStatus::Failed.is_terminal());
-        assert!(GoalStatus::Canceled.is_terminal());
-        assert!(GoalStatus::Cleared.is_terminal());
-        assert!(!GoalStatus::Active.is_terminal());
-        assert!(!GoalStatus::Paused.is_terminal());
-        assert!(!GoalStatus::Blocked.is_terminal());
-    }
+    fn durable_statuses_preserve_native_identity_and_gate_continuation() {
+        use GoalStatus::{
+            Active, Blocked, BudgetLimited, Canceled, Cleared, Completed, Failed, Paused,
+            UsageLimited,
+        };
+        use devo_protocol::native::goal::GoalStatus as Native;
 
-    #[test]
-    fn goal_status_serde_roundtrip() {
-        for status in &[
-            GoalStatus::Active,
-            GoalStatus::Paused,
-            GoalStatus::Blocked,
-            GoalStatus::UsageLimited,
-            GoalStatus::BudgetLimited,
-            GoalStatus::Completed,
-            GoalStatus::Failed,
-            GoalStatus::Canceled,
-            GoalStatus::Cleared,
+        let mut goal = make_active_goal();
+        for (status, wire, native) in [
+            (Active, "active", Native::Active),
+            (Paused, "paused", Native::Paused),
+            (Blocked, "blocked", Native::Blocked),
+            (UsageLimited, "usage_limited", Native::UsageLimited),
+            (BudgetLimited, "budget_limited", Native::BudgetLimited),
+            (Completed, "completed", Native::Completed),
+            (Failed, "failed", Native::Failed),
+            (Canceled, "canceled", Native::Canceled),
+            (Cleared, "cleared", Native::Canceled),
         ] {
-            let json = serde_json::to_string(status).expect("serialize");
-            let restored: GoalStatus = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(restored, *status);
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!(r#""{wire}""#));
+            goal.status = serde_json::from_str(&json).unwrap();
+            assert_eq!(goal.status, status);
+            assert_eq!(goal.to_native_goal().status, native);
+            assert_eq!(
+                goal.check_continuation().should_continue,
+                status == Active,
+                "{status:?}"
+            );
         }
     }
 
@@ -377,10 +370,12 @@ mod tests {
     fn usage_records_turns_and_tokens() {
         let mut usage = GoalUsage::default();
         assert_eq!(usage.turns_used, 0);
-        usage.record_turn();
-        assert_eq!(usage.turns_used, 1);
-        usage.record_tokens(500);
-        assert_eq!(usage.tokens_used, 500);
+        for count in 1..=2 {
+            usage.record_turn();
+            assert_eq!(usage.turns_used, count);
+            usage.record_tokens(500);
+            assert_eq!(usage.tokens_used, 500 * i64::from(count));
+        }
     }
 
     #[test]

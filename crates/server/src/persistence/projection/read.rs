@@ -1,4 +1,5 @@
 use super::*;
+use devo_core::tools::output_store::OutputArtifact;
 use devo_core::{CanonicalHistory, durable_execution::ExecutionReplay};
 use devo_protocol::native::session::Session;
 
@@ -113,9 +114,11 @@ pub(super) fn fold_history(
     }
     let mut checkpoints = tx.prepare(
         "SELECT DISTINCT turn_id FROM facts WHERE owner=?1 AND kind='execution' AND
-                    ordinal=1 AND turn_id IS NOT NULL",
+                    ordinal=?2 AND turn_id IS NOT NULL",
     )?;
-    for turn in checkpoints.query_map([id.as_str()], |r| r.get::<_, String>(0))? {
+    for turn in
+        checkpoints.query_map(params![id.as_str(), CHECKPOINT], |r| r.get::<_, String>(0))?
+    {
         history
             .checkpointed_turn_ids
             .insert(NativeTurnId::from_string(turn?));
@@ -141,6 +144,79 @@ pub(super) fn fold_history(
 }
 
 impl RolloutStore {
+    /// Read the original artifact records in journal order. The index only
+    /// locates them; it never supplies a path or an identity to delete.
+    pub(in crate::persistence) fn journal_output_references(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<OutputArtifact>> {
+        let indexed = self.indexed(path, |tx, stamp| {
+            // Never infer absence from an incomplete projection. Blank journal
+            // lines have no facts, so those journals use the canonical reader.
+            let covered: u64 =
+                tx.query_row("SELECT COALESCE(sum(size),0) FROM facts", [], |row| {
+                    row.get(0)
+                })?;
+            ensure!(covered == stamp.len, "incomplete journal projection");
+            let mut state = read_state(tx, path)?;
+            let mut output_records = 0;
+            let mut file = File::open(path)?;
+            let mut replay = ExecutionReplay::default();
+            let mut upgrades = Vec::new();
+            let mut query = tx.prepare(
+                "SELECT pos,size,ordinal,owner,turn_id FROM facts WHERE kind='execution'
+                 AND (ordinal IS NULL OR ordinal NOT IN (?1,?2)) ORDER BY pos",
+            )?;
+            let mut rows = query.query(params![OTHER_EXECUTION, CHECKPOINT])?;
+            while let Some(row) = rows.next()? {
+                let pos = row.get(0)?;
+                let RolloutLine::Internal {
+                    session_id,
+                    turn_id,
+                    entry: InternalRecord::Execution { record },
+                    ..
+                } = fact(&mut file, pos, row.get(1)?)?
+                else {
+                    anyhow::bail!("invalid execution range in journal projection");
+                };
+                ensure!(
+                    session_id.as_str() == row.get::<_, String>(3)?
+                        && turn_id.as_ref().map(NativeTurnId::as_str)
+                            == row.get::<_, Option<String>>(4)?.as_deref(),
+                    "wrong execution owner"
+                );
+                let ordinal = execution_ordinal(&record);
+                match row.get::<_, Option<u64>>(2)? {
+                    Some(cached) => ensure!(cached == ordinal, "inconsistent execution ordinal"),
+                    None => upgrades.push((pos, ordinal)),
+                }
+                if ordinal == OUTPUT_ARTIFACTS {
+                    output_records += 1;
+                    replay.apply(&record)?;
+                }
+            }
+            // Finish the ordered scan before updating any legacy rows.
+            drop(rows);
+            if let Some(expected) = state.output_records {
+                ensure!(output_records == expected, "incomplete output references");
+            } else {
+                state.output_records = Some(output_records);
+                tx.execute("UPDATE head SET state=?1", [serde_json::to_vec(&state)?])?;
+            }
+            if !upgrades.is_empty() {
+                let mut update = tx.prepare("UPDATE facts SET ordinal=?2 WHERE pos=?1")?;
+                for (pos, ordinal) in upgrades {
+                    update.execute(params![pos, ordinal])?;
+                }
+            }
+            Ok(replay.artifacts.into_values().collect())
+        });
+        match indexed {
+            Some(references) => Ok(references),
+            None => devo_core::output_replay::read_output_references(path),
+        }
+    }
+
     pub(crate) fn projected_header(&self, path: &Path, id: SessionId) -> Option<Box<Session>> {
         self.indexed(path, |tx, _| {
             let header = header(tx, id)?.context("missing header")?;

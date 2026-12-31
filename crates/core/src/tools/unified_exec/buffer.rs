@@ -160,160 +160,148 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn buffer_keeps_small_content() {
+    fn default_buffer_drains_losslessly_and_can_be_reused() {
         let mut buf = HeadTailBuffer::new();
-        buf.push(b"hello world");
-        let result = buf.collect();
-        assert_eq!(result, "hello world");
-        assert!(!buf.truncated());
-    }
-
-    #[test]
-    fn buffer_keeps_head_and_tail_when_overflow() {
-        let mut buf = HeadTailBuffer::new();
-        buf.head_limit = 10;
-        buf.tail_limit = 10;
-
-        let data = b"0123456789ABCDEFGHIJ";
-        buf.push(data);
-        let result = buf.collect();
-        assert!(result.starts_with("0123456789"));
-        assert!(result.contains("GHIJ"));
-        assert!(buf.truncated());
-        assert_eq!(buf.total(), 20);
-    }
-
-    #[test]
-    fn buffer_preserves_tail_across_multiple_pushes() {
-        let mut buf = HeadTailBuffer::new();
-        buf.head_limit = 5;
-        buf.tail_limit = 5;
-
-        buf.push(b"AAAAA");
-        buf.push(b"BBBBB");
-        buf.push(b"CCCCC");
-        let result = buf.collect();
-        assert!(result.starts_with("AAAAA"));
-        assert!(result.contains("CCCCC"));
-        assert!(buf.truncated());
-    }
-
-    #[test]
-    fn empty_buffer_returns_empty() {
-        let buf = HeadTailBuffer::new();
-        assert!(buf.collect().is_empty());
-    }
-
-    #[test]
-    fn buffer_utf8_multibyte_boundary() {
-        let mut buf = HeadTailBuffer::new();
-        buf.head_limit = 3;
-        buf.tail_limit = 3;
-
-        // 3-byte UTF-8 character "€" = [0xE2, 0x82, 0xAC]
-        // Push data so that head limit is hit in the middle of the character
-        buf.push(b"ab"); // 2 bytes
-        buf.push(&[0xE2, 0x82, 0xAC]); // head overflows within the 3-byte char
-
-        let result = buf.collect();
-        // collect() uses from_utf8_lossy which handles broken UTF-8 gracefully
-        // The important thing is it doesn't panic
-        assert!(result.contains('\u{FFFD}') || result.contains("ab"));
-    }
-
-    #[test]
-    fn buffer_multiple_pushes_no_drop() {
-        let mut buf = HeadTailBuffer::new();
-        for i in 0..10 {
-            buf.push(format!("line {i}\n").as_bytes());
-        }
-        assert!(!buf.truncated());
-        let result = buf.collect();
-        assert!(result.contains("line 0"));
-        assert!(result.contains("line 9"));
-    }
-
-    #[test]
-    fn buffer_zero_byte_push() {
-        let mut buf = HeadTailBuffer::new();
+        assert_eq!(buf.collect(), "");
         buf.push(b"");
-        assert!(buf.collect().is_empty());
-    }
-
-    #[test]
-    fn buffer_total_tracks_bytes() {
-        let mut buf = HeadTailBuffer::new();
-        buf.push(b"abc");
-        buf.push(b"def");
-        assert_eq!(buf.total(), 6);
-    }
-
-    #[test]
-    fn buffer_collect_bytes_matches() {
-        let mut buf = HeadTailBuffer::new();
-        buf.push(b"hello");
-        assert_eq!(&buf.collect_bytes(), b"hello");
-    }
-
-    #[test]
-    fn buffer_drain_collect_bytes_clears_buffer() {
-        let mut buf = HeadTailBuffer::new();
-        buf.push(b"hello");
-
-        assert_eq!(&buf.drain_collect_bytes(), b"hello");
-        assert_eq!(&buf.collect_bytes(), b"");
-        assert_eq!(buf.total(), 0);
-        assert!(!buf.truncated());
-    }
-
-    #[test]
-    fn buffer_truncation_preserves_tail() {
-        let mut buf = HeadTailBuffer::new();
-        buf.head_limit = 20;
-        buf.tail_limit = 20;
-
-        let data = "A".repeat(100);
-        buf.push(data.as_bytes());
-        assert!(buf.truncated());
-
-        let result = buf.collect();
-        // Should have head and tail without inserting a second truncation marker.
-        assert!(result.starts_with("AAAAAAAAAA"));
-        assert_eq!(result.len(), 40);
-    }
-
-    #[test]
-    fn buffer_circular_tail_preserves_exact_order_after_wrap() {
-        let mut buf = HeadTailBuffer::new();
-        buf.head_limit = 0;
-        buf.tail_limit = 8;
-
-        buf.push(b"abcdefgh");
-        buf.push(b"ijkl");
-
-        assert!(buf.truncated());
-        assert_eq!(buf.collect_bytes(), b"efghijkl");
-        assert_eq!(buf.collect(), "efghijkl");
-    }
-
-    #[test]
-    fn buffer_single_push_exactly_fits_head() {
-        let mut buf = HeadTailBuffer::new();
-        buf.head_limit = 10;
-
-        let data = b"1234567890";
-        buf.push(data);
-        assert!(!buf.truncated());
-        assert_eq!(buf.collect(), "1234567890");
-    }
-
-    #[test]
-    fn buffer_collect_empty_on_new() {
-        let buf = HeadTailBuffer::new();
         assert_eq!(buf.collect(), "");
         assert_eq!(buf.collect_bytes(), b"");
         assert_eq!(buf.total(), 0);
         assert!(!buf.truncated());
+
+        buf.push(b"hello");
+        buf.push(b"");
+        assert_eq!(buf.collect_bytes(), b"hello");
+        buf.push(b" world");
+        assert_eq!(buf.collect(), "hello world");
+        assert!(!buf.truncated());
+        assert_eq!(buf.drain_collect_bytes(), b"hello world");
+        assert_eq!(buf.collect_bytes(), b"");
+        assert_eq!(buf.total(), 0);
+        assert!(!buf.truncated());
+
+        let mut lines = String::new();
+        for i in 0..10 {
+            let line = format!("line {i}\n");
+            buf.push(line.as_bytes());
+            lines.push_str(&line);
+        }
+        assert_eq!(buf.total(), lines.len());
+        assert_eq!(buf.collect(), lines);
+        assert!(!buf.truncated());
+    }
+
+    #[test]
+    fn retention_is_independent_of_chunk_boundaries() {
+        // Each bit cuts the stream after one byte. The oracle reads the
+        // original stream, independent of the ring's layout or write cursor.
+        let stream = b"abcdefghi";
+        for head_limit in 0..=4 {
+            for tail_limit in 0..=4 {
+                for cuts in 0..1 << (stream.len() - 1) {
+                    let mut buf = HeadTailBuffer {
+                        head_limit,
+                        tail_limit,
+                        ..HeadTailBuffer::new()
+                    };
+                    let mut start = 0;
+                    for end in 1..=stream.len() {
+                        if end != stream.len() && cuts & (1 << (end - 1)) == 0 {
+                            continue;
+                        }
+                        buf.push(&stream[start..end]);
+                        start = end;
+                        let head = end.min(head_limit);
+                        let tail = head.max(end.saturating_sub(tail_limit));
+                        let expected = [&stream[..head], &stream[tail..end]].concat();
+                        assert_eq!(
+                            (
+                                buf.collect_bytes(),
+                                buf.collect(),
+                                buf.total(),
+                                buf.truncated()
+                            ),
+                            (
+                                expected.clone(),
+                                String::from_utf8(expected).unwrap(),
+                                end,
+                                end > head_limit
+                            ),
+                            "head={head_limit}, tail={tail_limit}, cuts={cuts:b}, end={end}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_head_and_combined_capacity_have_distinct_truncation_flags() {
+        let mut buf = HeadTailBuffer {
+            head_limit: 10,
+            tail_limit: 10,
+            ..HeadTailBuffer::new()
+        };
+        buf.push(b"1234567890");
+        assert!(!buf.truncated());
+        assert_eq!(buf.collect(), "1234567890");
+        assert_eq!(buf.drain_collect_bytes(), b"1234567890");
+
+        buf.push(b"0123456789ABCDEFGHIJ");
+        assert_eq!(buf.collect(), "0123456789ABCDEFGHIJ");
+        assert_eq!(buf.total(), 20);
+        assert!(buf.truncated());
+    }
+
+    #[test]
+    fn large_chunks_replace_only_the_tail_without_a_marker() {
+        let mut buf = HeadTailBuffer {
+            head_limit: 20,
+            tail_limit: 20,
+            ..HeadTailBuffer::new()
+        };
+        buf.push(&[b'A'; 100]);
+        assert!(buf.truncated());
+        assert_eq!(buf.collect(), "A".repeat(40));
+        buf.push(&[b'B'; 20]);
+        buf.push(&[b'C'; 20]);
+        assert_eq!(buf.collect(), "A".repeat(20) + &"C".repeat(20));
+    }
+
+    #[test]
+    fn buffer_circular_tail_preserves_exact_order_after_wrap() {
+        let mut buf = HeadTailBuffer {
+            head_limit: 0,
+            tail_limit: 8,
+            ..HeadTailBuffer::new()
+        };
+        buf.push(b"abcdefgh");
+        buf.push(b"ijkl");
+        assert!(buf.truncated());
+        assert_eq!(buf.collect_bytes(), b"efghijkl");
+        assert_eq!(buf.collect(), "efghijkl");
+        assert_eq!(buf.drain_collect_bytes(), b"efghijkl");
+        assert!(!buf.truncated());
+        assert_eq!(buf.total(), 0);
+        assert!(buf.collect_bytes().is_empty());
+
+        buf.push(b"1234");
+        buf.push(b"5678");
+        assert_eq!(buf.collect_bytes(), b"12345678");
+    }
+
+    #[test]
+    fn buffer_utf8_multibyte_boundary() {
+        let mut buf = HeadTailBuffer {
+            head_limit: 3,
+            tail_limit: 3,
+            ..HeadTailBuffer::new()
+        };
+        buf.push(b"ab");
+        buf.push("€".as_bytes());
+        assert_eq!(buf.collect_bytes(), "ab€".as_bytes());
+        // The head and tail are decoded separately, with lossy substitution.
+        assert_eq!(buf.collect(), "ab\u{FFFD}\u{FFFD}\u{FFFD}");
     }
 
     #[test]

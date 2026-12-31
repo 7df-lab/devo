@@ -118,18 +118,7 @@ export function createNativeAgentsViewBackend(options: {
 
     async deleteSession(summary) {
       const sessionId = summary.sessionId || summary.id;
-      const state = await connection.getState();
-      const attached = String(state.sessionId ?? state.activeSessionId ?? "");
-      await connection.requestNative("session/delete", { sessionId });
-      // Deleting the attached session leaves the connection pointing at a
-      // tombstone; start a fresh session so the next Agents handoff is clean.
-      if (attached && attached === sessionId) {
-        try {
-          await connection.newSession();
-        } catch {
-          // Best-effort; Agents View will create/open explicitly next.
-        }
-      }
+      await connection.deleteSavedSession(sessionId);
     },
 
     async cancelSubagent(_rootActiveSessionId, childId) {

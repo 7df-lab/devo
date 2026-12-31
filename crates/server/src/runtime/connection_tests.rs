@@ -3249,7 +3249,8 @@ async fn manual_compaction_interrupt_orphan_and_queue_push() -> Result<()> {
         build_runtime_with_provider(data_root.path(), Arc::new(TurnOkCompactHangProvider));
     let (connection_id, mut notifications) = connect_stdio(&runtime, true, 512).await;
     let session_id = start_durable_session(&runtime, connection_id, data_root.path()).await?;
-    let _turn_id = start_hanging_compaction(&runtime, connection_id, session_id, 200).await?;
+    let compaction_turn_id =
+        start_hanging_compaction(&runtime, connection_id, session_id, 200).await?;
 
     let session_handle = runtime.session(session_id).await.expect("session");
     let gate = tokio::time::timeout(
@@ -3329,30 +3330,29 @@ async fn manual_compaction_interrupt_orphan_and_queue_push() -> Result<()> {
     .await;
     assert_eq!(response["result"]["entry"]["position"], 2, "{response}");
     let session_handle = runtime.session(session_id).await.expect("session");
-    let compaction_turn_id = _turn_id;
-    let mut queued_turn_admitted = false;
-    for _ in 0..200 {
-        let pending_empty = session_handle
+    // One seed turn and one turn per queued message.
+    wait_for_queue_drain(
+        &runtime,
+        connection_id,
+        session_id,
+        /*completed_regular_turns*/ 3,
+    )
+    .await?;
+    assert!(
+        session_handle
             .pending_queue_snapshot()
             .await
-            .is_none_or(|snapshot| snapshot.pending_count == 0);
-        let newer_turn = session_handle
-            .turn_reservation_snapshot()
-            .await
-            .and_then(|snapshot| snapshot.latest_turn)
-            .is_some_and(|turn| {
-                turn.native.id != compaction_turn_id
-                    && turn.native.kind == devo_protocol::native::turn::TurnKind::Regular
-            });
-        if pending_empty && newer_turn {
-            queued_turn_admitted = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        queued_turn_admitted,
-        "the next send must drain the queue after compaction Stop"
+            .is_none_or(|snapshot| snapshot.pending_count == 0)
+    );
+    let latest = session_handle
+        .turn_reservation_snapshot()
+        .await
+        .and_then(|snapshot| snapshot.latest_turn)
+        .context("latest follow-up")?;
+    assert_ne!(latest.native.id, compaction_turn_id);
+    assert_eq!(
+        latest.native.kind,
+        devo_protocol::native::turn::TurnKind::Regular
     );
     wait_turn_idle(&runtime, session_id).await;
 
@@ -3796,42 +3796,9 @@ async fn rollback_in_non_git_workspace_is_history_only() -> Result<()> {
     Ok(())
 }
 
-async fn queue_list(
-    runtime: &Arc<ServerRuntime>,
-    connection_id: u64,
-    session_id: SessionId,
-) -> Vec<devo_protocol::native::queue::QueueEntry> {
-    let response = history_request(
-        runtime,
-        connection_id,
-        1,
-        "session/queue/list",
-        serde_json::json!({ "sessionId": session_id.to_string() }),
-    )
-    .await;
-    let result: devo_protocol::native::rpc_turn::SessionQueueListResult =
-        json_result(&response, "rpc");
-    result.entries
-}
-
-async fn session_turns_json(
-    runtime: &Arc<ServerRuntime>,
-    connection_id: u64,
-    session_id: SessionId,
-) -> Vec<serde_json::Value> {
-    let response = history_request(
-        runtime,
-        connection_id,
-        90,
-        "session/turns/list",
-        serde_json::json!({ "sessionId": session_id.to_string() }),
-    )
-    .await;
-    response["result"]["data"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-}
+#[path = "queue_observations.rs"]
+mod queue_observations;
+use queue_observations::{queue_list, session_turns_json, wait_for_queue_drain};
 
 #[tokio::test]
 async fn queue_push_idle_starts_turn_and_busy_queues_then_update_remove() -> Result<()> {
@@ -4170,27 +4137,14 @@ async fn stop_before_materialization_keeps_steer_waiting_and_late_steer_joins_fi
         )
         .await;
     assert_eq!(woke["result"]["entry"]["position"], 2, "{woke}");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let turns = session_turns_json(&env.runtime, env.connection_id, session_id).await;
-            let completed_followups = turns
-                .iter()
-                .filter(|turn| turn["status"] == serde_json::json!("completed"))
-                .count();
-            if completed_followups == 2
-                && queue_list(&env.runtime, env.connection_id, session_id)
-                    .await
-                    .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    // The interrupted turn must not be reused for either delivery.
+    let turns = wait_for_queue_drain(
+        &env.runtime,
+        env.connection_id,
+        session_id,
+        /*completed_regular_turns*/ 2,
+    )
     .await?;
-    // The interrupted turn was not reused. The original steer and the wake
-    // input each receive their own turn.
-    let turns = session_turns_json(&env.runtime, env.connection_id, session_id).await;
     let statuses: Vec<&str> = turns
         .iter()
         .filter_map(|turn| turn["status"].as_str())
@@ -4250,23 +4204,17 @@ async fn stop_before_materialization_keeps_steer_waiting_and_late_steer_joins_fi
         )
         .await;
     assert!(pushed.get("error").is_none(), "push: {pushed}");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let drained = queue_list(&env.runtime, env.connection_id, session_id)
-                .await
-                .is_empty();
-            let grew = session_turns_json(&env.runtime, env.connection_id, session_id)
-                .await
-                .len()
-                > turns_before;
-            if drained && grew {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .context("fresh push never drained into its own turn")?;
+    let turns = wait_for_queue_drain(
+        &env.runtime,
+        env.connection_id,
+        session_id,
+        /*completed_regular_turns*/ 4,
+    )
+    .await?;
+    assert!(
+        turns.len() > turns_before,
+        "fresh push must get its own turn"
+    );
     wait_turn_idle(&env.runtime, session_id).await;
     let items: devo_protocol::native::page::Page<devo_protocol::native::item::ItemEnvelope> =
         json_result(

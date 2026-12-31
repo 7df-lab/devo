@@ -836,6 +836,61 @@ impl ServerRuntime {
         notification: ServerNotification,
         delivery_policy: OutboundDeliveryPolicy,
     ) {
+        let event_cwd = if self
+            .sessions_by_cwd_subscriptions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+            && let Some(session_id) = notification_legacy_session_id(&notification)
+        {
+            match self.session(session_id).await {
+                Some(handle) => handle.summary().await.map(|summary| summary.cwd.clone()),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.dispatch_notification(notification, delivery_policy, event_cwd.as_deref())
+            .await;
+    }
+
+    /// Directory subscriptions need the original cwd even after deletion
+    /// removes both the live actor and its persisted index entry.
+    pub(super) async fn delete_session_and_notify(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> Result<(), String> {
+        let cwd = match self.session(session_id).await {
+            Some(handle) => handle.summary().await.map(|summary| summary.cwd.clone()),
+            None => None,
+        };
+        let cwd = match cwd {
+            Some(cwd) => Some(cwd),
+            None => self
+                .deps
+                .db
+                .get_session(&session_id)
+                .map_err(|error| format!("failed to read session index: {error}"))?
+                .map(|row| row.cwd),
+        };
+        let deleted_session_ids = self.delete_session_tree(session_id).await?;
+        if !deleted_session_ids.is_empty() {
+            let notification = ServerNotification::SessionDeleted {
+                session_id,
+                deleted_session_ids,
+            };
+            let policy = notification_delivery_policy(&notification);
+            self.dispatch_notification(notification, policy, cwd.as_deref())
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn dispatch_notification(
+        &self,
+        notification: ServerNotification,
+        delivery_policy: OutboundDeliveryPolicy,
+        event_cwd: Option<&std::path::Path>,
+    ) {
         if let ServerNotification::TurnCompleted { turn } = &notification {
             self.account_goal_turn_completed(turn).await;
         }
@@ -845,19 +900,6 @@ impl ServerRuntime {
         let session_id = notification_legacy_session_id(&notification);
         let (wire_method, wire_params) = wire_from_server_notification(&notification);
         let child_parent_by_session = self.child_parent_by_session().await;
-        let event_cwd = if self
-            .sessions_by_cwd_subscriptions
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0
-            && let Some(session_id) = session_id
-        {
-            match self.session(session_id).await {
-                Some(handle) => handle.summary().await.map(|summary| summary.cwd.clone()),
-                None => None,
-            }
-        } else {
-            None
-        };
         let frames_out = {
             let mut connections = self.connections.lock().await;
             connections
@@ -870,7 +912,7 @@ impl ServerRuntime {
                     ) && !crate::runtime::handlers::subscription::notification_matches_selectors(
                         &connection.event_selectors,
                         &notification,
-                        event_cwd.as_deref(),
+                        event_cwd,
                     ) {
                         return None;
                     }

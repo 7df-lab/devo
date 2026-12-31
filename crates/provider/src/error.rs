@@ -219,15 +219,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_limit_is_recoverable() {
+    fn rate_limit_keeps_retry_metadata_across_the_wire() {
         let err = ProviderError::RateLimitError {
             message: "slow down".into(),
             retry_after_seconds: Some(30),
             provider_name: Some("anthropic".into()),
         };
-        assert!(err.is_recoverable());
-        assert!(err.is_transient());
-        assert_eq!(err.retry_after_seconds(), Some(30));
+        let wire = serde_json::json!({
+            "error_kind":"rate_limit_error", "message":"slow down",
+            "retry_after_seconds":30, "provider_name":"anthropic"
+        });
+        assert_eq!(serde_json::to_value(&err).unwrap(), wire);
+        let restored: ProviderError = serde_json::from_value(wire).unwrap();
+        for error in [err, restored] {
+            assert_eq!(error.error_code(), "RATE_LIMIT_ERROR");
+            assert!(error.is_recoverable());
+            assert!(error.is_transient());
+            assert_eq!(error.retry_after_seconds(), Some(30));
+        }
     }
 
     #[test]
@@ -243,13 +252,21 @@ mod tests {
     }
 
     #[test]
-    fn server_error_503_is_transient() {
-        let err = ProviderError::ProviderServerError {
-            message: "service unavailable".into(),
-            status_code: Some(503),
-            provider_name: None,
-        };
-        assert!(err.is_transient());
+    fn automatic_server_retry_is_limited_to_selected_status_codes() {
+        for status in 400..=599 {
+            let error = ProviderError::ProviderServerError {
+                message: "service unavailable".into(),
+                status_code: Some(status),
+                provider_name: None,
+            };
+            assert!(error.is_recoverable());
+            assert_eq!(
+                error.is_transient(),
+                [429, 502, 503, 504].contains(&status),
+                "{status}"
+            );
+            assert_eq!(error.retry_after_seconds(), None);
+        }
     }
 
     #[test]
@@ -274,76 +291,25 @@ mod tests {
     }
 
     #[test]
-    fn all_variants_have_distinct_codes() {
-        let mut codes = std::collections::HashSet::new();
-        let errors = vec![
-            ProviderError::AuthenticationError {
-                message: "".into(),
-                provider_name: None,
-                status_code: None,
-            },
-            ProviderError::RateLimitError {
-                message: "".into(),
-                retry_after_seconds: None,
-                provider_name: None,
-            },
-            ProviderError::ProviderServerError {
-                message: "".into(),
-                status_code: None,
-                provider_name: None,
-            },
-            ProviderError::ProviderTimeoutError {
-                message: "".into(),
-                provider_name: None,
-            },
-            ProviderError::ContextLimitError {
-                message: "".into(),
-                current_tokens: None,
-                limit: None,
-            },
-            ProviderError::ModelNotFoundError {
-                message: "".into(),
-                model_name: None,
-            },
-            ProviderError::QuotaExceededError {
-                message: "".into(),
-                provider_name: None,
-            },
-            ProviderError::ContentFilteredError {
-                message: "".into(),
-                finish_reason: None,
-            },
-            ProviderError::InvalidRequestError {
-                message: "".into(),
-                details: None,
-            },
-            ProviderError::StreamError {
-                message: "".into(),
-                bytes_received: None,
-            },
-            ProviderError::UnknownError {
-                message: "".into(),
-                status_code: None,
-            },
-        ];
-        for err in &errors {
-            assert!(
-                codes.insert(err.error_code()),
-                "duplicate code: {}",
-                err.error_code()
-            );
+    fn error_codes_match_their_stable_wire_tags_even_without_metadata() {
+        for tag in [
+            "authentication_error",
+            "rate_limit_error",
+            "provider_server_error",
+            "provider_timeout_error",
+            "context_limit_error",
+            "model_not_found_error",
+            "quota_exceeded_error",
+            "content_filtered_error",
+            "invalid_request_error",
+            "stream_error",
+            "unknown_error",
+        ] {
+            let error: ProviderError =
+                serde_json::from_value(serde_json::json!({"error_kind": tag, "message": ""}))
+                    .unwrap();
+            assert_eq!(error.error_code(), tag.to_ascii_uppercase());
+            assert_eq!(serde_json::to_value(error).unwrap()["error_kind"], tag);
         }
-    }
-
-    #[test]
-    fn provider_error_serde_roundtrip() {
-        let err = ProviderError::RateLimitError {
-            message: "slow down".into(),
-            retry_after_seconds: Some(30),
-            provider_name: Some("anthropic".into()),
-        };
-        let json = serde_json::to_string(&err).expect("serialize");
-        let restored: ProviderError = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(restored.error_code(), "RATE_LIMIT_ERROR");
     }
 }

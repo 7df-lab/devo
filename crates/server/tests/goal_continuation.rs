@@ -110,7 +110,7 @@ async fn budget_limited_goal_pause_interrupts_pending_wrapup_turn() -> Result<()
     let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
     let session_id = start_session(&runtime, connection_id, data_root.path()).await?;
 
-    create_goal(
+    let created = create_goal(
         &runtime,
         connection_id,
         session_id,
@@ -130,12 +130,16 @@ async fn budget_limited_goal_pause_interrupts_pending_wrapup_turn() -> Result<()
         .cloned()
         .context("turn id in budget wrap-up turn/started")?;
     wait_for_notification(&mut notifications_rx, "item/assistantMessage/delta").await?;
-    tokio::time::sleep(Duration::from_millis(/*millis*/ 10)).await;
 
     let goal = read_goal(&runtime, connection_id, session_id)
         .await?
         .context("goal to pause")?;
-    support::transition_goal(
+    assert_eq!(goal.id, created.id);
+    assert_eq!(
+        goal.status,
+        devo_protocol::native::goal::GoalStatus::BudgetLimited
+    );
+    let response = support::transition_goal(
         &runtime,
         connection_id,
         session_id,
@@ -143,6 +147,7 @@ async fn budget_limited_goal_pause_interrupts_pending_wrapup_turn() -> Result<()
         &goal.id,
     )
     .await?;
+    assert_eq!(response, goal);
 
     let notifications = collect_until_turn_completed(&mut notifications_rx).await?;
     assert!(
@@ -175,6 +180,10 @@ async fn budget_limited_goal_pause_interrupts_pending_wrapup_turn() -> Result<()
         }),
         "interrupting the wrap-up turn should complete deferred assistant text"
     );
+    let after = read_goal(&runtime, connection_id, session_id)
+        .await?
+        .context("goal after interrupted wrap-up")?;
+    assert_eq!((after.id, after.status), (goal.id, goal.status));
     assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
     Ok(())
 }

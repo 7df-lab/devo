@@ -13,6 +13,10 @@ use tempfile::TempDir;
 #[path = "subagent_python_controls/family.rs"]
 mod family;
 
+// These multi-turn scenarios allow 10 s inside rlm.collect, plus kernel
+// startup and child admission. Keep the default 5 s wait for ordinary turns.
+const COLLECT_TURN_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 15);
+
 #[tokio::test]
 async fn python_collect_progress_and_graceful_end_turn() -> Result<()> {
     let home = TempDir::new()?;
@@ -58,8 +62,13 @@ assert not again.accepted and 0 < again.retry_after_ms <= 10000
         Some("never"),
     )
     .await?;
-    let completed =
-        wait_for_session_notification(&mut notifications, "turn/completed", parent).await?;
+    let completed = wait_for_session_notification_with_timeout(
+        &mut notifications,
+        "turn/completed",
+        parent,
+        COLLECT_TURN_TIMEOUT,
+    )
+    .await?;
     assert_eq!(
         completed["params"]["turn"]["status"],
         json!("completed"),
@@ -530,8 +539,13 @@ while not Path('queue-installed').exists():
     wait_for_task_stream_calls(&provider, 2).await?;
     request_agent_send_message(&runtime, connection, parent, "queued", "Do the follow-up").await?;
     std::fs::write(home.path().join("queue-installed"), "ready")?;
-    let completed =
-        wait_for_session_notification(&mut notifications, "turn/completed", parent).await?;
+    let completed = wait_for_session_notification_with_timeout(
+        &mut notifications,
+        "turn/completed",
+        parent,
+        COLLECT_TURN_TIMEOUT,
+    )
+    .await?;
     assert_eq!(
         completed["params"]["turn"]["status"],
         json!("completed"),

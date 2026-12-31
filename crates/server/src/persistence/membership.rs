@@ -6,7 +6,11 @@ use super::*;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct JournalMembership {
-    sessions: HashSet<SessionId>,
+    pub(super) sessions: HashSet<SessionId>,
+    // Keep every header in journal order. Deletion needs historical edges,
+    // including tombstoned children, while parent lookup uses the last header.
+    #[serde(default)]
+    pub(super) lineage: Vec<(SessionId, Option<SessionId>)>,
     pub(super) deleted: HashSet<SessionId>,
     pub(super) finished_children: HashMap<SessionId, ChildRegistration>,
     goal_sessions: HashSet<SessionId>,
@@ -18,12 +22,23 @@ pub(super) struct MembershipScan {
     children: child_recovery::ChildScan,
 }
 
+impl JournalMembership {
+    pub(super) fn record_header(&mut self, session: &devo_protocol::native::session::Session) {
+        self.sessions.insert(session.id);
+        let parent = session.parent.as_ref().map(|parent| {
+            let devo_protocol::native::session::SessionParent::Agent { session_id, .. } = parent;
+            *session_id
+        });
+        self.lineage.push((session.id, parent));
+    }
+}
+
 impl MembershipScan {
     pub(super) fn observe(&mut self, line: &RolloutLine) {
         self.children.observe(line);
         match line {
             RolloutLine::SessionMeta { session, .. } => {
-                self.index.sessions.insert(session.id);
+                self.index.record_header(session);
             }
             RolloutLine::Internal {
                 session_id,

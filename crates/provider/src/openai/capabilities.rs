@@ -281,87 +281,81 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
+    use OpenAIReasoningMode::{Effort, Thinking, ThinkingWithEffort};
+    use OpenAITransport::{ChatCompletions, Responses};
+    use RequestRole::{Assistant, Developer, Function, System, Tool, User};
+
+    const GENERIC: OpenAIRequestProfile = OpenAIRequestProfile {
+        reasoning_mode: Effort,
+        supported_roles: &[System, Developer, User, Assistant, Tool, Function],
+        supports_temperature: true,
+        supports_top_p: true,
+        supports_top_k: false,
+        require_reasoning_content: false,
+        sampling_reasoning_default: None,
+        max_tokens_parameter: "max_tokens",
+    };
+
     #[test]
-    fn responses_o_series_omit_sampling_controls() {
-        for slug in ["openai/o1", "o3-mini", "o4-mini-2025-04-16"] {
-            let profile = resolve_request_profile(
-                &ModelProfileKey::CatalogSlug(slug.to_string()),
-                OpenAITransport::Responses,
-            );
+    fn responses_reasoning_models_omit_sampling_controls() {
+        for slug in ["openai/o1", "o3-mini", "o4-mini-2025-04-16", "gpt-5.5"] {
             assert_eq!(
-                profile,
+                resolve_request_profile(&ModelProfileKey::CatalogSlug(slug.into()), Responses),
                 OpenAIRequestProfile {
                     supports_temperature: false,
                     supports_top_p: false,
-                    ..DEFAULT_RESPONSES
-                }
+                    ..GENERIC
+                },
+                "{slug}"
             );
         }
     }
 
     #[test]
-    fn resolve_request_profile_uses_zai_thinking_for_chat_completions() {
-        let profile = resolve_request_profile(
-            &ModelProfileKey::CatalogSlug("glm-4.5".to_string()),
-            OpenAITransport::ChatCompletions,
-        );
-        assert_eq!(profile.reasoning_mode, OpenAIReasoningMode::Thinking);
-        assert!(profile.supports_top_k);
-        assert!(profile.require_reasoning_content);
+    fn chat_profiles_follow_the_last_slug_component_regardless_of_case() {
+        for (slug, reasoning_mode) in [
+            ("glm-4.5", Thinking),
+            ("kimi/kimi-k2.6", Thinking),
+            ("deepseek/deepseek-v4-flash", ThinkingWithEffort),
+            ("ollama/qwen3:8b", Effort),
+            ("minimax-m2", Effort),
+        ] {
+            let expected = OpenAIRequestProfile {
+                reasoning_mode,
+                supported_roles: &[System, User, Assistant, Tool, Function],
+                supports_top_k: true,
+                require_reasoning_content: true,
+                ..GENERIC
+            };
+            for alias in [
+                slug.to_owned(),
+                slug.to_ascii_uppercase(),
+                format!("gateway/{slug}"),
+            ] {
+                let key = ModelProfileKey::CatalogSlug(alias);
+                assert_eq!(
+                    resolve_request_profile(&key, ChatCompletions),
+                    expected,
+                    "{key:?}"
+                );
+                assert_eq!(resolve_request_profile(&key, Responses), GENERIC, "{key:?}");
+            }
+        }
     }
 
     #[test]
-    fn resolve_request_profile_uses_generic_profile_without_catalog_slug() {
-        let profile =
-            resolve_request_profile(&ModelProfileKey::Generic, OpenAITransport::ChatCompletions);
-        assert_eq!(profile.reasoning_mode, OpenAIReasoningMode::Effort);
-    }
-
-    #[test]
-    fn resolve_request_profile_matches_prefix_case_insensitively() {
-        let profile = resolve_request_profile(
-            &ModelProfileKey::CatalogSlug("GLM-4.5".to_string()),
-            OpenAITransport::ChatCompletions,
-        );
-        assert_eq!(profile.reasoning_mode, OpenAIReasoningMode::Thinking);
-    }
-
-    #[test]
-    fn resolve_request_profile_matches_provider_catalog_slugs() {
-        let profile = resolve_request_profile(
-            &ModelProfileKey::CatalogSlug("deepseek/deepseek-v4-flash".to_string()),
-            OpenAITransport::ChatCompletions,
-        );
-        assert_eq!(
-            profile.reasoning_mode,
-            OpenAIReasoningMode::ThinkingWithEffort
-        );
-    }
-
-    #[test]
-    fn resolve_request_profile_matches_qwen3_models() {
-        let profile = resolve_request_profile(
-            &ModelProfileKey::CatalogSlug("ollama/qwen3:8b".to_string()),
-            OpenAITransport::ChatCompletions,
-        );
-        assert_eq!(profile.reasoning_mode, OpenAIReasoningMode::Effort);
-    }
-
-    #[test]
-    fn resolve_request_profile_matches_kimi_models() {
-        let profile = resolve_request_profile(
-            &ModelProfileKey::CatalogSlug("kimi/kimi-k2.6".to_string()),
-            OpenAITransport::ChatCompletions,
-        );
-        assert_eq!(profile.reasoning_mode, OpenAIReasoningMode::Thinking);
-    }
-
-    #[test]
-    fn resolve_request_profile_defaults_to_effort_for_responses() {
-        let profile = resolve_request_profile(
-            &ModelProfileKey::CatalogSlug("glm-4.5".to_string()),
-            OpenAITransport::Responses,
-        );
-        assert_eq!(profile.reasoning_mode, OpenAIReasoningMode::Effort);
+    fn provider_names_alone_do_not_enable_model_features() {
+        for key in [
+            ModelProfileKey::Generic,
+            ModelProfileKey::CatalogSlug("glm-4.5/custom".into()),
+        ] {
+            for transport in [ChatCompletions, Responses] {
+                assert_eq!(
+                    resolve_request_profile(&key, transport),
+                    GENERIC,
+                    "{key:?} {transport:?}"
+                );
+            }
+        }
     }
 }

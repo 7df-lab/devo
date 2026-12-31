@@ -170,11 +170,11 @@ mod tests {
     use crate::RequestMessage;
     use crate::Role;
 
-    fn assert_messages_eq(actual: &[RequestMessage], expected: &[RequestMessage]) {
-        assert_eq!(
-            serde_json::to_value(actual).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+    fn assert_normalizes(mut messages: Vec<RequestMessage>, expected: &[RequestMessage]) {
+        normalize_tool_result_messages(&mut messages);
+        assert_eq!(messages, expected);
+        normalize_tool_result_messages(&mut messages);
+        assert_eq!(messages, expected, "normalization must be idempotent");
     }
 
     fn assistant(content: Vec<RequestContent>) -> RequestMessage {
@@ -214,84 +214,99 @@ mod tests {
     }
 
     #[test]
-    fn groups_split_parallel_tool_results_after_assistant_tool_use() {
-        let mut messages = vec![
-            assistant(vec![tool_use("call-1"), tool_use("call-2")]),
-            user(vec![tool_result("call-1", "first")]),
-            user(vec![tool_result("call-2", "second")]),
-            assistant(vec![text("done")]),
-        ];
+    fn parallel_results_keep_arrival_order_across_message_boundaries() {
+        let calls = assistant(vec![tool_use("call-1"), tool_use("call-2")]);
+        let first = tool_result("call-1", "first");
+        let second = tool_result("call-2", "second");
+        let done = assistant(vec![text("done")]);
+        for results in [[first.clone(), second.clone()], [second, first]] {
+            let expected = [calls.clone(), user(results.to_vec()), done.clone()];
+            assert_normalizes(
+                vec![
+                    calls.clone(),
+                    user(vec![results[0].clone()]),
+                    user(vec![results[1].clone()]),
+                    done.clone(),
+                ],
+                &expected,
+            );
 
-        normalize_tool_result_messages(&mut messages);
-
-        assert_messages_eq(
-            &messages,
-            &[
-                assistant(vec![tool_use("call-1"), tool_use("call-2")]),
-                user(vec![
-                    tool_result("call-1", "first"),
-                    tool_result("call-2", "second"),
-                ]),
-                assistant(vec![text("done")]),
-            ],
-        );
+            // All eight partitions of two context blocks interleaved with two results.
+            let input = [
+                text("before"),
+                results[0].clone(),
+                text("between"),
+                results[1].clone(),
+            ];
+            let mut grouped = results.to_vec();
+            grouped.extend([text("before"), text("between")]);
+            let follow_up = user(vec![text("new request")]);
+            let expected = [
+                calls.clone(),
+                user(grouped),
+                follow_up.clone(),
+                done.clone(),
+            ];
+            for cuts in 0..8 {
+                let mut messages = vec![calls.clone(), user(Vec::new())];
+                for (index, block) in input.iter().enumerate() {
+                    if index > 0 && cuts & (1 << (index - 1)) != 0 {
+                        messages.push(user(Vec::new()));
+                    }
+                    messages.last_mut().unwrap().content.push(block.clone());
+                }
+                messages.extend([follow_up.clone(), done.clone()]);
+                assert_normalizes(messages, &expected);
+            }
+        }
     }
 
     #[test]
-    fn moves_intervening_user_text_after_required_tool_results() {
-        let mut messages = vec![
-            assistant(vec![tool_use("call-1")]),
-            user(vec![text(
-                "<context_changes>model changed</context_changes>",
-            )]),
-            user(vec![tool_result("call-1", "ok")]),
-            assistant(vec![text("done")]),
-        ];
-
-        normalize_tool_result_messages(&mut messages);
-
-        assert_messages_eq(
-            &messages,
-            &[
-                assistant(vec![tool_use("call-1")]),
-                user(vec![
-                    tool_result("call-1", "ok"),
-                    text("<context_changes>model changed</context_changes>"),
-                ]),
-                assistant(vec![text("done")]),
-            ],
-        );
+    fn a_result_precedes_user_context_in_the_same_or_a_separate_message() {
+        let call = assistant(vec![tool_use("call-1")]);
+        let result = tool_result("call-1", "ok");
+        let done = assistant(vec![text("done")]);
+        for context in [
+            text("<context_changes>model changed</context_changes>"),
+            text("result follows"),
+        ] {
+            let grouped = user(vec![result.clone(), context.clone()]);
+            assert_normalizes(
+                vec![
+                    call.clone(),
+                    user(vec![context.clone()]),
+                    user(vec![result.clone()]),
+                    done.clone(),
+                ],
+                &[call.clone(), grouped.clone(), done.clone()],
+            );
+            assert_normalizes(
+                vec![call.clone(), user(vec![context, result.clone()])],
+                &[call.clone(), grouped],
+            );
+        }
     }
 
     #[test]
-    fn puts_tool_results_first_within_user_message() {
-        let mut messages = vec![
-            assistant(vec![tool_use("call-1")]),
-            user(vec![text("result follows"), tool_result("call-1", "ok")]),
-        ];
-
-        normalize_tool_result_messages(&mut messages);
-
-        assert_messages_eq(
-            &messages,
-            &[
-                assistant(vec![tool_use("call-1")]),
-                user(vec![tool_result("call-1", "ok"), text("result follows")]),
-            ],
-        );
-    }
-
-    #[test]
-    fn leaves_text_in_place_when_tool_result_is_missing() {
-        let mut messages = vec![
+    fn incomplete_results_never_pull_context_across_an_assistant_message() {
+        let missing = vec![
             assistant(vec![tool_use("call-1")]),
             user(vec![text("follow up")]),
             assistant(vec![text("next")]),
         ];
-        let expected = messages.clone();
-
-        normalize_tool_result_messages(&mut messages);
-
-        assert_messages_eq(&messages, &expected);
+        assert_normalizes(missing.clone(), &missing);
+        for unexpected in ["call-1", "unrelated"] {
+            let incomplete = vec![
+                assistant(vec![tool_use("call-1"), tool_use("call-2")]),
+                user(vec![text("follow up")]),
+                user(vec![
+                    tool_result("call-1", "first"),
+                    tool_result(unexpected, "extra"),
+                ]),
+                assistant(vec![text("next")]),
+                user(vec![tool_result("call-2", "late")]),
+            ];
+            assert_normalizes(incomplete.clone(), &incomplete);
+        }
     }
 }

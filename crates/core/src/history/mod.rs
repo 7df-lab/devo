@@ -491,46 +491,48 @@ mod tests {
     }
 
     #[test]
-    fn history_new_is_empty() {
-        let h = History::new(test_context());
-        assert!(h.is_empty());
-        assert_eq!(h.len(), 0);
-    }
-
-    #[test]
-    fn history_push_and_len() {
+    fn removing_turns_restores_each_prior_prefix_exactly() {
         let mut h = History::new(test_context());
-        h.push(ResponseItem::Message(Message::user("hello")));
-        assert_eq!(h.len(), 1);
-        assert!(!h.is_empty());
-    }
-
-    #[test]
-    fn history_remove_tail_user_message() {
-        let mut h = History::new(test_context());
-        h.push(ResponseItem::Message(Message::user("hello")));
-        h.push(ResponseItem::Message(Message::assistant_text("world")));
-        h.push(ResponseItem::ToolCall {
-            id: "tc-1".into(),
-            name: "bash".into(),
-            input: serde_json::json!({"cmd": "ls"}),
-        });
-        h.push(ResponseItem::ToolCallOutput {
-            tool_use_id: "tc-1".into(),
-            content: "ok".into(),
-            is_error: false,
-        });
-
-        assert!(h.remove_tail_user_message());
-        assert_eq!(h.len(), 0);
-    }
-
-    #[test]
-    fn history_remove_tail_user_message_no_user_message() {
-        let mut h = History::new(test_context());
-        h.push(ResponseItem::Message(Message::assistant_text("hello")));
+        assert_eq!((h.len(), h.is_empty()), (0, true));
+        let mut prefixes = Vec::new();
+        // Empty tails, multiple replies and tool outputs all belong to their user turn.
+        for (question, reply) in [
+            ("hello", "world"),
+            ("first", "reply1"),
+            ("second", "reply2"),
+            ("pending", ""),
+        ] {
+            prefixes.push(h.items.clone());
+            h.push(ResponseItem::Message(Message::user(question)));
+            assert_eq!(
+                (h.len(), h.is_empty()),
+                (prefixes.last().unwrap().len() + 1, false)
+            );
+            if !reply.is_empty() {
+                h.push(ResponseItem::Message(Message::assistant_text(reply)));
+            }
+            if question == "hello" {
+                h.push(ResponseItem::ToolCall {
+                    id: "tc-1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"cmd":"ls"}),
+                });
+                h.push(ResponseItem::ToolCallOutput {
+                    tool_use_id: "tc-1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                });
+            }
+        }
+        for prefix in prefixes.into_iter().rev() {
+            assert!(h.remove_tail_user_message());
+            assert_eq!(h.items, prefix);
+        }
         assert!(!h.remove_tail_user_message());
-        assert_eq!(h.len(), 1);
+        let reply = ResponseItem::Message(Message::assistant_text("hello"));
+        h.push(reply.clone());
+        assert!(!h.remove_tail_user_message());
+        assert_eq!(h.items, vec![reply]);
     }
 
     #[test]
@@ -711,60 +713,39 @@ mod tests {
     }
 
     #[test]
-    fn token_info_default() {
-        let info = TokenInfo::default();
-        assert_eq!(info.input_tokens, 0);
-        assert_eq!(info.cached_input_tokens, 0);
-        assert_eq!(info.output_tokens, 0);
-        assert_eq!(info.total(), 0);
-    }
-
-    #[test]
-    fn token_info_accumulate() {
-        let mut info = TokenInfo {
-            input_tokens: 100,
-            cached_input_tokens: 10,
-            output_tokens: 50,
-        };
-        info.accumulate(&TokenInfo {
-            input_tokens: 50,
-            cached_input_tokens: 5,
-            output_tokens: 25,
-        });
-        assert_eq!(info.input_tokens, 150);
-        assert_eq!(info.cached_input_tokens, 15);
-        assert_eq!(info.output_tokens, 75);
-    }
-
-    #[test]
-    fn token_info_total() {
-        let info = TokenInfo {
-            input_tokens: 100,
-            cached_input_tokens: 20,
-            output_tokens: 50,
-        };
-        assert_eq!(info.total(), 170);
-    }
-
-    #[test]
-    fn remove_tail_multiple_turns() {
-        let mut h = History::new(test_context());
-        // Turn 1
-        h.push(ResponseItem::Message(Message::user("first")));
-        h.push(ResponseItem::Message(Message::assistant_text("reply1")));
-        // Turn 2
-        h.push(ResponseItem::Message(Message::user("second")));
-        h.push(ResponseItem::Message(Message::assistant_text("reply2")));
-
-        assert!(h.remove_tail_user_message());
-        assert_eq!(h.len(), 2);
-        // Only Turn 1 remains
-        if let Some(item) = h.items.first() {
-            match item {
-                ResponseItem::Message(msg) => {
-                    assert_eq!(msg.role, Role::User);
+    fn token_counters_and_total_saturate_independently() {
+        let samples = [
+            (0, 0, 0),
+            (100, 10, 50),
+            (50, 5, 25),
+            (100, 20, 50),
+            (usize::MAX, 0, 0),
+            (0, usize::MAX, 0),
+            (0, 0, usize::MAX),
+        ];
+        let clamp = |n: u128| usize::try_from(n).unwrap_or(usize::MAX);
+        for (a, b, c) in samples {
+            for (x, y, z) in samples {
+                let mut info = TokenInfo::default();
+                for (input_tokens, cached_input_tokens, output_tokens) in [(a, b, c), (x, y, z)] {
+                    info.accumulate(&TokenInfo {
+                        input_tokens,
+                        cached_input_tokens,
+                        output_tokens,
+                    });
                 }
-                _ => panic!("expected user message"),
+                let input = a as u128 + x as u128;
+                let cached = b as u128 + y as u128;
+                let output = c as u128 + z as u128;
+                assert_eq!(
+                    info,
+                    TokenInfo {
+                        input_tokens: clamp(input),
+                        cached_input_tokens: clamp(cached),
+                        output_tokens: clamp(output)
+                    }
+                );
+                assert_eq!(info.total(), clamp(input + cached + output));
             }
         }
     }

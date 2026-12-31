@@ -31,32 +31,25 @@ mod tests {
     fn sample_item(text: &str) -> PendingInputItem {
         PendingInputItem::new(
             devo_protocol::PendingInputKind::UserText { text: text.into() },
-            None,
+            /*metadata*/ None,
             Utc::now(),
         )
     }
 
     #[test]
-    fn turn_state_new_has_empty_pending_input() {
+    fn drains_each_batch_once_in_fifo_order() {
         let mut state = TurnState::new(TurnKind::Regular);
-        assert!(state.take_pending_input().is_empty());
-    }
-
-    #[test]
-    fn turn_state_push_and_take() {
-        let mut state = TurnState::new(TurnKind::Regular);
-        state.push_pending_input(sample_item("test"));
-        let taken = state.take_pending_input();
-        assert_eq!(taken.len(), 1);
-        assert!(state.take_pending_input().is_empty());
-    }
-
-    #[test]
-    fn turn_state_multiple_pushes() {
-        let mut state = TurnState::new(TurnKind::Regular);
-        state.push_pending_input(sample_item("a"));
-        state.push_pending_input(sample_item("b"));
-        state.push_pending_input(sample_item("c"));
-        assert_eq!(state.take_pending_input().len(), 3);
+        for batch in [&[][..], &["test"], &["a", "b", "c"], &["a", "a"]] {
+            let expected: Vec<_> = batch.iter().copied().map(sample_item).collect();
+            for item in &expected {
+                state.push_pending_input(item.clone());
+            }
+            let taken = state.take_pending_input();
+            assert_eq!(
+                serde_json::to_value(taken).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            assert!(state.take_pending_input().is_empty());
+        }
     }
 }

@@ -309,3 +309,95 @@ async fn deleting_concurrent_native_sessions_discards_queues_and_preserves_other
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn deletion_reaches_only_rosters_subscribed_to_the_original_directory() -> Result<()> {
+    async fn connect(runtime: &Arc<ServerRuntime>) -> Result<(u64, mpsc::Receiver<Value>)> {
+        let (outbound, incoming) = devo_server::test_outbound_channel(128);
+        let connection = runtime
+            .register_connection(ClientTransportKind::Stdio, outbound)
+            .await;
+        request(
+            runtime,
+            connection,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1, "clientCapabilities": {},
+                "_meta": { "devo": { "protocol": "native" } },
+            }),
+        )
+        .await?;
+        Ok((connection, incoming))
+    }
+
+    let home = tempfile::tempdir()?;
+    let folders = [home.path().join("project"), home.path().join("other")];
+    let start = || TestRuntime::noop().with_test_model().runtime(home.path());
+    let mut ids = Vec::new();
+    {
+        let runtime = start();
+        let (creator, _events) = connect(&runtime).await?;
+        for (index, cwd) in folders.iter().enumerate() {
+            std::fs::create_dir_all(cwd)?;
+            let session = request(
+                &runtime,
+                creator,
+                2 + index as u64,
+                "session/new",
+                json!({"cwd": std::fs::canonicalize(cwd)?, "idempotencyKey": format!("new-{index}")}),
+            )
+            .await?;
+            ids.push(session["session"]["id"].clone());
+        }
+        runtime.shutdown().await;
+    }
+
+    // After restart neither roster has a direct session subscription and
+    // the original working directories must come from persisted metadata.
+    let runtime = start();
+    let mut clients = Vec::new();
+    for cwd in &folders {
+        let (connection, incoming) = connect(&runtime).await?;
+        request(
+            &runtime,
+            connection,
+            2,
+            "subscription/create",
+            json!({
+                "selectors": [{"kind": "sessionsByCwd", "cwd": std::fs::canonicalize(cwd)?}],
+                "includeSnapshot": false,
+            }),
+        )
+        .await?;
+        clients.push((connection, incoming));
+    }
+    for (index, id) in ids.iter().enumerate() {
+        request(
+            &runtime,
+            clients[0].0,
+            3 + index as u64,
+            "session/delete",
+            json!({"sessionId": id}),
+        )
+        .await?;
+    }
+    // The second client must skip the first deletion.
+    for ((_, mut incoming), expected) in clients.into_iter().zip(ids) {
+        let params = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = incoming.recv().await {
+                if event["method"] == "session/deleted" {
+                    return Ok::<_, anyhow::Error>(event["params"].clone());
+                }
+            }
+            anyhow::bail!("missing session/deleted")
+        })
+        .await
+        .context("roster did not receive session/deleted")??;
+        assert_eq!(
+            params,
+            json!({"sessionId": expected, "deletedSessionIds": [expected]})
+        );
+    }
+    Ok(())
+}

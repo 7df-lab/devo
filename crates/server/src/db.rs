@@ -266,6 +266,7 @@ const CURRENT_SCHEMA_VERSION: u32 = 4;
 /// SQLite database for session metadata, token stats, and pending queues.
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    artifacts_dir: PathBuf,
 }
 
 impl Database {
@@ -275,6 +276,7 @@ impl Database {
             .with_context(|| format!("failed to open database at {}", db_path.display()))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            artifacts_dir: db_path.with_file_name("session-artifacts"),
         };
         db.migrate()?;
         Ok(db)
@@ -930,6 +932,22 @@ impl Database {
         Ok(count > 0)
     }
 
+    /// Older versions indexed journals inside scratch directories, including
+    /// independent homes with their own legacy child journals. Hide those
+    /// rows without cascading deletes. A stale direct child path still carries
+    /// lineage needed to finish a partially completed session deletion.
+    fn nested_home_journal(&self, path: &Path) -> bool {
+        let Some(dir) = path
+            .parent()
+            .and_then(|dir| dir.strip_prefix(&self.artifacts_dir).ok())
+        else {
+            return false;
+        };
+        dir.iter()
+            .skip(1)
+            .any(|part| part == "tmp" || part == "sessions" || part == "session-artifacts")
+    }
+
     /// Retrieves a session's metadata by Native session id.
     pub fn get_session(&self, id: &SessionId) -> Result<Option<SessionIndexRow>> {
         Ok(self.get_session_index(id)?.map(|record| record.session))
@@ -945,19 +963,22 @@ impl Database {
             )
             .context("failed to prepare get_session_index statement")?;
         let result = stmt.query_row(params![id.as_str()], |row| {
+            if self.nested_home_row(row)? {
+                return Ok(None);
+            }
             let session = parse_session_index_row(row)?;
             let rollout_path = row
                 .get::<_, Option<String>>(15)?
                 .map(PathBuf::from)
                 .filter(|path| !path.as_os_str().is_empty());
-            Ok(SessionIndexRecord {
+            Ok(Some(SessionIndexRecord {
                 session,
                 rollout_path,
-            })
+            }))
         });
 
         match result {
-            Ok(index) => Ok(Some(index)),
+            Ok(index) => Ok(index),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -968,27 +989,32 @@ impl Database {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, title_state, model, thinking, cwd, additional_directories, ephemeral, created_at, updated_at, last_activity_at, parent_session_id, fork_from_id, fork_at_turn_id, agent_path
+                "SELECT id, title, title_state, model, thinking, cwd, additional_directories, ephemeral, created_at, updated_at, last_activity_at, parent_session_id, fork_from_id, fork_at_turn_id, agent_path, rollout_path
                  FROM sessions
                  WHERE ephemeral = 0 AND agent_path IS NULL
                  ORDER BY last_activity_at DESC, updated_at DESC",
             )
             .context("failed to prepare list_root_sessions statement")?;
-        collect_session_index_rows(&mut stmt, "root sessions")
+        self.collect_session_index_rows(&mut stmt, "root sessions")
     }
 
     /// Look up only one coordinator's durable children, excluding user forks.
     pub(crate) fn direct_agent_ids(&self, parent: SessionId) -> Result<Vec<SessionId>> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let mut stmt = conn.prepare_cached(
-            "SELECT id FROM sessions
+            "SELECT id, rollout_path FROM sessions
              WHERE parent_session_id = ?1 AND agent_path IS NOT NULL
              ORDER BY last_activity_at DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map([parent.as_str()], |row| {
-            parse_session_id_column(row.get(0)?, /*column*/ 0)
+            if self.nested_home_row(row)? {
+                return Ok(None);
+            }
+            parse_session_id_column(row.get(0)?, /*column*/ 0).map(Some)
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(rows
+            .filter_map(Result::transpose)
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Lists all sessions ordered by most recently updated.
@@ -996,11 +1022,34 @@ impl Database {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, title_state, model, thinking, cwd, additional_directories, ephemeral, created_at, updated_at, last_activity_at, parent_session_id, fork_from_id, fork_at_turn_id, agent_path
+                "SELECT id, title, title_state, model, thinking, cwd, additional_directories, ephemeral, created_at, updated_at, last_activity_at, parent_session_id, fork_from_id, fork_at_turn_id, agent_path, rollout_path
                  FROM sessions ORDER BY last_activity_at DESC, updated_at DESC",
             )
             .context("failed to prepare list_sessions statement")?;
-        collect_session_index_rows(&mut stmt, "sessions")
+        self.collect_session_index_rows(&mut stmt, "sessions")
+    }
+
+    fn nested_home_row(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<bool> {
+        Ok(row
+            .get::<_, Option<String>>("rollout_path")?
+            .is_some_and(|path| self.nested_home_journal(Path::new(&path))))
+    }
+
+    fn collect_session_index_rows(
+        &self,
+        stmt: &mut rusqlite::Statement<'_>,
+        label: &str,
+    ) -> Result<Vec<SessionIndexRow>> {
+        stmt.query_map([], |row| {
+            if self.nested_home_row(row)? {
+                return Ok(None);
+            }
+            parse_session_index_row(row).map(Some)
+        })
+        .with_context(|| format!("failed to query {label}"))?
+        .filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("failed to parse {label}"))
     }
 
     /// Bulk map of session id → on-disk rollout path for list enrichment.
@@ -1022,7 +1071,9 @@ impl Database {
         let mut out = std::collections::HashMap::new();
         for row in rows {
             let (id, path) = row.context("failed to read list_rollout_paths row")?;
-            out.insert(id, path);
+            if !self.nested_home_journal(&path) {
+                out.insert(id, path);
+            }
         }
         Ok(out)
     }
@@ -1318,16 +1369,6 @@ fn collect_pending_rows(
     .context("failed to query pending messages")?
     .collect::<std::result::Result<Vec<_>, _>>()
     .context("failed to decode pending messages")
-}
-
-fn collect_session_index_rows(
-    stmt: &mut rusqlite::Statement<'_>,
-    label: &str,
-) -> Result<Vec<SessionIndexRow>> {
-    stmt.query_map([], parse_session_index_row)
-        .with_context(|| format!("failed to query {label}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("failed to parse {label}"))
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> Result<bool> {

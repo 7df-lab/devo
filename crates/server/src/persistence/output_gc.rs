@@ -9,12 +9,15 @@ impl super::RolloutStore {
         &self,
         candidates: &[OutputArtifact],
     ) -> anyhow::Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
         let mut referenced = HashSet::new();
         for path in self.rollout_paths()? {
             // On an unreadable rollout keep everything: absence of readable
             // evidence must not delete a fork's still-owned output.
             referenced.extend(
-                devo_core::output_replay::read_output_references(&path)?
+                self.journal_output_references(&path)?
                     .into_iter()
                     .map(|artifact| artifact.path),
             );

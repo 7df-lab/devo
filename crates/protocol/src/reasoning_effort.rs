@@ -538,35 +538,31 @@ mod tests {
     use super::levels_with_leading_off;
 
     #[test]
-    fn reasoning_effort_from_str_accepts_wire_values() {
-        assert_eq!("none".parse::<ReasoningEffort>(), Ok(ReasoningEffort::None));
-        assert_eq!(
-            "minimal".parse::<ReasoningEffort>(),
-            Ok(ReasoningEffort::Minimal)
-        );
-        assert_eq!("low".parse::<ReasoningEffort>(), Ok(ReasoningEffort::Low));
-        assert_eq!(
-            "medium".parse::<ReasoningEffort>(),
-            Ok(ReasoningEffort::Medium)
-        );
-        assert_eq!("high".parse::<ReasoningEffort>(), Ok(ReasoningEffort::High));
-        assert_eq!(
-            "xhigh".parse::<ReasoningEffort>(),
-            Ok(ReasoningEffort::XHigh)
-        );
-        assert_eq!("max".parse::<ReasoningEffort>(), Ok(ReasoningEffort::Max));
-    }
-
-    #[test]
-    fn reasoning_effort_from_str_preserves_serde_strictness() {
-        assert_eq!(
-            "High".parse::<ReasoningEffort>(),
-            Err("invalid reasoning_effort: High".to_string())
-        );
-        assert_eq!(
-            " high ".parse::<ReasoningEffort>(),
-            Err("invalid reasoning_effort:  high ".to_string())
-        );
+    fn reasoning_efforts_accept_and_emit_only_canonical_wire_values() {
+        for (wire, effort) in [
+            ("none", ReasoningEffort::None),
+            ("minimal", ReasoningEffort::Minimal),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
+        ] {
+            assert_eq!(wire.parse::<ReasoningEffort>(), Ok(effort));
+            assert_eq!(effort.to_string(), wire);
+            assert_eq!(serde_json::to_value(effort).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ReasoningEffort>(wire.into()).unwrap(),
+                effort
+            );
+        }
+        for invalid in ["High", " high ", "off", ""] {
+            assert_eq!(
+                invalid.parse::<ReasoningEffort>(),
+                Err(format!("invalid reasoning_effort: {invalid}"))
+            );
+            assert!(serde_json::from_value::<ReasoningEffort>(invalid.into()).is_err());
+        }
     }
 
     #[test]
@@ -622,48 +618,26 @@ mod tests {
     }
 
     #[test]
-    fn toggle_with_levels_migrates_to_levels_with_leading_off() {
-        let canonical =
-            serde_json::from_str::<ReasoningCapability>(r#"{"toggle_with_levels":["low","high"]}"#)
-                .expect("canonical reasoning capability should deserialize");
-        let legacy =
-            serde_json::from_str::<ReasoningCapability>(r#"{"togglewithlevels":["low","high"]}"#)
-                .expect("legacy reasoning capability should remain readable");
-
-        assert_eq!(canonical, legacy);
-        assert_eq!(
-            canonical,
-            ReasoningCapability::Levels(vec![
-                ReasoningLevelChoice::Off,
-                ReasoningLevelChoice::Effort(ReasoningEffort::Low),
-                ReasoningLevelChoice::Effort(ReasoningEffort::High),
-            ])
-        );
-        assert_eq!(
-            serde_json::to_value(canonical).expect("reasoning capability should serialize"),
-            serde_json::json!({
-                "levels": ["off", "low", "high"]
-            })
-        );
-    }
-
-    #[test]
-    fn levels_accepts_off_in_array() {
-        let capability =
-            serde_json::from_str::<ReasoningCapability>(r#"{"levels":["off","low","high"]}"#)
-                .expect("levels with off should deserialize");
-        assert_eq!(
-            capability,
-            ReasoningCapability::Levels(vec![
-                ReasoningLevelChoice::Off,
-                ReasoningLevelChoice::Effort(ReasoningEffort::Low),
-                ReasoningLevelChoice::Effort(ReasoningEffort::High),
-            ])
-        );
-        assert!(capability.allows_off());
-        assert_eq!(
-            capability.effort_levels(),
-            vec![ReasoningEffort::Low, ReasoningEffort::High]
-        );
+    fn legacy_toggles_and_explicit_off_converge_to_the_same_levels() {
+        let canonical = serde_json::json!({"levels": ["off", "low", "high"]});
+        let expected = ReasoningCapability::Levels(vec![
+            ReasoningLevelChoice::Off,
+            ReasoningLevelChoice::Effort(ReasoningEffort::Low),
+            ReasoningLevelChoice::Effort(ReasoningEffort::High),
+        ]);
+        for wire in [
+            serde_json::json!({"toggle_with_levels":["low","high"]}),
+            serde_json::json!({"togglewithlevels":["low","high"]}),
+            canonical.clone(),
+        ] {
+            let capability: ReasoningCapability = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(capability, expected, "{wire}");
+            assert!(capability.allows_off());
+            assert_eq!(
+                capability.effort_levels(),
+                vec![ReasoningEffort::Low, ReasoningEffort::High]
+            );
+            assert_eq!(serde_json::to_value(capability).unwrap(), canonical);
+        }
     }
 }

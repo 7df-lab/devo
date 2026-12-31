@@ -291,95 +291,51 @@ pub enum PendingInputKind {
 mod tests {
     use chrono::Utc;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     use super::*;
 
     #[test]
-    fn turn_start_params_serialize_binding_without_legacy_model() {
+    fn turn_start_preserves_independent_selectors_and_omits_regular_mode() {
         let session_id = SessionId::new();
-        let params = TurnStartParams {
-            session_id,
-            input: vec![UserInput::Text {
-                text: "hello".to_string(),
-            }],
-            model: None,
-            model_binding_id: Some("glm-zai".to_string()),
-            reasoning_effort_selection: None,
-            sandbox: None,
-            approval_policy: None,
-            cwd: None,
-            execution_mode: TurnExecutionMode::Regular,
-        };
-
-        assert_eq!(
-            serde_json::to_value(params).expect("serialize"),
-            serde_json::json!({
-                "session_id": session_id,
-                "input": [{ "type": "text", "text": "hello" }],
-                "model_binding_id": "glm-zai",
-                "sandbox": null,
-                "approval_policy": null,
-                "cwd": null
-            })
-        );
-    }
-
-    #[test]
-    fn turn_start_params_read_legacy_model_without_binding() {
-        let session_id = SessionId::new();
-        let restored: TurnStartParams = serde_json::from_value(serde_json::json!({
-            "session_id": session_id,
-            "input": [{ "type": "text", "text": "hello" }],
-            "model": "glm-4.5",
-            "sandbox": null,
-            "approval_policy": null,
-            "cwd": null
-        }))
-        .expect("deserialize legacy turn request");
-
-        assert_eq!(
-            restored,
-            TurnStartParams {
-                session_id,
-                input: vec![UserInput::Text {
-                    text: "hello".to_string(),
-                }],
-                model: Some("glm-4.5".to_string()),
-                model_binding_id: None,
-                reasoning_effort_selection: None,
-                sandbox: None,
-                approval_policy: None,
-                cwd: None,
-                execution_mode: TurnExecutionMode::Regular,
+        for model in [None, Some("glm-4.5")] {
+            for binding in [None, Some("glm-zai")] {
+                let params = TurnStartParams {
+                    session_id,
+                    input: vec![UserInput::Text {
+                        text: "hello".into(),
+                    }],
+                    model: model.map(str::to_owned),
+                    model_binding_id: binding.map(str::to_owned),
+                    reasoning_effort_selection: None,
+                    sandbox: None,
+                    approval_policy: None,
+                    cwd: None,
+                    execution_mode: TurnExecutionMode::Regular,
+                };
+                let mut wire = json!({
+                    "session_id": session_id.to_string(),
+                    "input": [{ "type": "text", "text": "hello" }],
+                    "sandbox": null, "approval_policy": null, "cwd": null
+                });
+                if let Some(model) = model {
+                    wire["model"] = json!(model);
+                }
+                if let Some(binding) = binding {
+                    wire["model_binding_id"] = json!(binding);
+                }
+                assert_eq!(serde_json::to_value(&params).unwrap(), wire);
+                assert_eq!(
+                    serde_json::from_value::<TurnStartParams>(wire).unwrap(),
+                    params
+                );
             }
-        );
-    }
-
-    #[test]
-    fn turn_execution_mode_serializes_default_regular_omitted() {
-        // Verifies: regular remains the default turn/start execution mode.
-        let params = TurnStartParams {
-            session_id: SessionId::new(),
-            input: vec![UserInput::Text {
-                text: "hello".into(),
-            }],
-            model: None,
-            model_binding_id: None,
-            reasoning_effort_selection: None,
-            sandbox: None,
-            approval_policy: None,
-            cwd: None,
-            execution_mode: TurnExecutionMode::Regular,
-        };
-
-        let value = serde_json::to_value(params).expect("serialize");
-
-        assert_eq!(value.get("execution_mode"), None);
+        }
     }
 
     #[test]
     fn turn_start_params_reject_removed_research_execution_mode() {
-        let json = serde_json::json!({
+        let json = json!({
             "session_id": SessionId::new(),
             "input": [{ "type": "text", "text": "research this" }],
             "model": null,
@@ -397,74 +353,56 @@ mod tests {
     }
 
     #[test]
-    fn pending_input_item_user_text_roundtrips() {
-        let item = PendingInputItem::new(
-            PendingInputKind::UserText {
-                text: "hello".into(),
-            },
-            Some(serde_json::json!({"source": "tui"})),
-            Utc::now(),
-        );
-        let json = serde_json::to_string(&item).expect("serialize");
-        let restored: PendingInputItem = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(item.created_at, restored.created_at);
-        assert_eq!(item.metadata, restored.metadata);
-        assert_eq!(format!("{:?}", item.kind), format!("{:?}", restored.kind));
+    fn pending_input_items_preserve_tagged_payloads_and_optional_metadata() {
+        let created_at = Utc::now();
+        for (kind, wire) in [
+            (
+                PendingInputKind::UserText {
+                    text: "hello".into(),
+                },
+                json!({"type": "user_text", "text": "hello"}),
+            ),
+            (
+                PendingInputKind::ToolCallBlockedByHook {
+                    tool_use_id: "tool-1".into(),
+                    reason: "blocked by safety".into(),
+                },
+                json!({"type": "tool_call_blocked_by_hook", "tool_use_id": "tool-1", "reason": "blocked by safety"}),
+            ),
+            (
+                PendingInputKind::BudgetLimitSteering,
+                json!({"type": "budget_limit_steering"}),
+            ),
+        ] {
+            for metadata in [None, Some(json!({"source": "tui"}))] {
+                let item = PendingInputItem::new(kind.clone(), metadata.clone(), created_at);
+                let expected = json!({
+                    "id": item.id.to_string(), "kind": wire, "metadata": metadata,
+                    "created_at": created_at
+                });
+                assert_eq!(serde_json::to_value(&item).unwrap(), expected);
+                let restored: PendingInputItem = serde_json::from_value(expected.clone()).unwrap();
+                assert_eq!(
+                    std::mem::discriminant(&restored.kind),
+                    std::mem::discriminant(&kind)
+                );
+                assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+            }
+        }
     }
 
     #[test]
-    fn pending_input_item_tool_call_blocked_roundtrips() {
-        let item = PendingInputItem::new(
-            PendingInputKind::ToolCallBlockedByHook {
-                tool_use_id: "tool-1".into(),
-                reason: "blocked by safety".into(),
-            },
-            None,
-            Utc::now(),
-        );
-        let json = serde_json::to_string(&item).expect("serialize");
-        let restored: PendingInputItem = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(item.created_at, restored.created_at);
-    }
-
-    #[test]
-    fn pending_input_item_budget_limit_steering_roundtrips() {
-        let item = PendingInputItem::new(PendingInputKind::BudgetLimitSteering, None, Utc::now());
-        let json = serde_json::to_string(&item).expect("serialize");
-        let restored: PendingInputItem = serde_json::from_str(&json).expect("deserialize");
-        assert!(matches!(
-            restored.kind,
-            PendingInputKind::BudgetLimitSteering
-        ));
-    }
-
-    #[test]
-    fn pending_input_kind_serializes_tagged_shape() {
-        let json = serde_json::json!({"type": "user_text", "text": "hello"});
-        let kind: PendingInputKind = serde_json::from_value(json).expect("deserialize");
-        assert!(matches!(kind, PendingInputKind::UserText { .. }));
+    fn turn_kind_accepts_both_unknown_encodings_and_writes_the_legacy_object() {
+        let kind = TurnKind::Other("shell_command".into());
+        let canonical = json!({"other": "shell_command"});
+        for wire in [json!("shell_command"), canonical.clone()] {
+            assert_eq!(serde_json::from_value::<TurnKind>(wire).unwrap(), kind);
+        }
+        assert_eq!(serde_json::to_value(kind).unwrap(), canonical);
     }
 
     #[test]
     fn turn_kind_default_is_regular() {
         assert_eq!(TurnKind::default(), TurnKind::Regular);
-    }
-
-    #[test]
-    fn turn_kind_unknown_string_deserializes_as_other() {
-        let value: TurnKind = serde_json::from_value(serde_json::json!("shell_command"))
-            .expect("deserialize unknown turn kind");
-
-        assert_eq!(value, TurnKind::Other("shell_command".to_string()));
-    }
-
-    #[test]
-    fn turn_kind_legacy_other_object_deserializes_as_other() {
-        let value: TurnKind = serde_json::from_value(serde_json::json!({
-            "other": "shell_command"
-        }))
-        .expect("deserialize legacy other turn kind");
-
-        assert_eq!(value, TurnKind::Other("shell_command".to_string()));
     }
 }

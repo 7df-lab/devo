@@ -227,6 +227,14 @@ pub enum StreamEvent {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    use super::{
+        ModelResponse, ResponseContent, ResponseExtra, ResponseMetadata, StopReason, StreamEvent,
+        Usage,
+    };
+
     #[test]
     fn terminal_sample_provenance_is_internal_and_preserves_real_zero() {
         let zero = super::Usage {
@@ -257,25 +265,6 @@ mod tests {
         ] {
             assert!(partial.is_trusted_stream_sample());
         }
-    }
-
-    use pretty_assertions::assert_eq;
-    use serde_json::json;
-
-    use super::{
-        ModelResponse, ResponseContent, ResponseExtra, ResponseMetadata, StopReason, StreamEvent,
-        Usage,
-    };
-
-    #[test]
-    fn usage_default() {
-        let usage = Usage::default();
-        assert_eq!(usage.input_tokens, 0);
-        assert_eq!(usage.output_tokens, 0);
-        assert_eq!(usage.cache_creation_input_tokens, None);
-        assert_eq!(usage.cache_read_input_tokens, None);
-        assert_eq!(usage.reasoning_output_tokens, None);
-        assert_eq!(usage.total_tokens, None);
     }
 
     #[test]
@@ -340,165 +329,187 @@ mod tests {
     }
 
     #[test]
-    fn usage_serde_skips_none_optional_usage_fields() {
+    fn sparse_usage_reads_legacy_counters_and_only_writes_present_fields() {
+        assert_eq!(
+            serde_json::to_value(Usage::default()).unwrap(),
+            json!({"reported": false, "input_tokens": 0, "output_tokens": 0})
+        );
+        let legacy = json!({"input_tokens": 100, "output_tokens": 50});
         let usage = Usage {
-            terminal_sample: false,
-            unreported_fields: None,
-            reported: true,
             input_tokens: 100,
             output_tokens: 50,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
-            reasoning_output_tokens: None,
-            total_tokens: None,
+            ..Usage::default()
         };
-        let json = serde_json::to_string(&usage).expect("serialize usage");
-        assert!(!json.contains("cache_creation"));
-        assert!(!json.contains("cache_read"));
-        assert!(!json.contains("reasoning_output"));
-        assert!(!json.contains("total_tokens"));
-    }
-
-    #[test]
-    fn usage_serde_defaults_missing_optional_usage_fields() {
-        let usage: Usage = serde_json::from_value(json!({
-            "input_tokens": 100,
-            "output_tokens": 50
-        }))
-        .expect("deserialize legacy usage");
-
+        assert_eq!(serde_json::from_value::<Usage>(legacy).unwrap(), usage);
         assert_eq!(
-            usage,
-            Usage {
-                terminal_sample: false,
-                unreported_fields: None,
-                reported: false,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-                reasoning_output_tokens: None,
-                total_tokens: None,
-            }
+            serde_json::to_value(Usage {
+                reported: true,
+                ..usage
+            })
+            .unwrap(),
+            json!({"reported": true, "input_tokens": 100, "output_tokens": 50})
         );
     }
 
     #[test]
-    fn stop_reason_serde() {
-        for reason in [
-            StopReason::EndTurn,
-            StopReason::ToolUse,
-            StopReason::MaxTokens,
-            StopReason::StopSequence,
-            StopReason::PauseTurn,
-        ] {
-            let json = serde_json::to_string(&reason).expect("serialize stop reason");
-            let deserialized: StopReason =
-                serde_json::from_str(&json).expect("deserialize stop reason");
-            assert_eq!(deserialized, reason);
-        }
-    }
+    fn coverage_distinguishes_missing_counters_from_explicit_zero() {
+        use crate::native::usage::UsageField::*;
 
-    #[test]
-    fn model_response_serde() {
-        let resp = ModelResponse {
-            id: "msg-123".into(),
-            content: vec![ResponseContent::Text("hello".into())],
-            stop_reason: Some(StopReason::EndTurn),
-            usage: Usage {
-                terminal_sample: false,
-                unreported_fields: None,
-                reported: true,
-                input_tokens: 10,
-                output_tokens: 5,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-                reasoning_output_tokens: None,
-                total_tokens: None,
-            },
-            metadata: ResponseMetadata::default(),
-        };
-        let json = serde_json::to_string(&resp).expect("serialize response");
-        let deserialized: ModelResponse =
-            serde_json::from_str(&json).expect("deserialize response");
-        assert_eq!(deserialized.id, "msg-123");
-        assert_eq!(deserialized.content.len(), 1);
-        assert_eq!(deserialized.stop_reason, Some(StopReason::EndTurn));
-    }
-
-    #[test]
-    fn response_content_tool_use_serde() {
-        let content = ResponseContent::ToolUse {
-            id: "tu-1".into(),
-            name: "bash".into(),
-            input: json!({"cmd": "ls"}),
-        };
-        let json = serde_json::to_string(&content).expect("serialize content");
-        let deserialized: ResponseContent =
-            serde_json::from_str(&json).expect("deserialize content");
-        match deserialized {
-            ResponseContent::ToolUse { id, name, input } => {
-                assert_eq!(id, "tu-1");
-                assert_eq!(name, "bash");
-                assert_eq!(input, json!({"cmd": "ls"}));
+        let fields = [
+            InputTokens,
+            OutputTokens,
+            ReasoningTokens,
+            CacheReadInputTokens,
+            CacheCreationInputTokens,
+            TotalTokens,
+        ];
+        for mask in 0u8..64 {
+            let counter = |bit: u8| (mask & (1 << bit) != 0).then_some(0);
+            let sample = Usage {
+                reported: mask != 0,
+                reasoning_output_tokens: counter(2),
+                cache_read_input_tokens: counter(3),
+                cache_creation_input_tokens: counter(4),
+                total_tokens: counter(5),
+                ..Usage::default()
+            };
+            // A missing total can be derived from a complete pair of primary counters.
+            let mut known = mask;
+            if counter(0).is_some() && counter(1).is_some() {
+                known |= 1 << 5;
             }
-            _ => panic!("expected ToolUse"),
+            let missing = fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| (known & (1 << i) == 0).then_some(*field))
+                .collect();
+            let expected = Usage {
+                unreported_fields: (mask != 0).then_some(missing),
+                ..sample.clone()
+            };
+            assert_eq!(
+                sample.with_field_coverage(counter(0), counter(1)),
+                expected,
+                "mask {mask:06b}"
+            );
         }
     }
 
     #[test]
-    fn response_content_hosted_tool_use_serde() {
-        let content = ResponseContent::HostedToolUse {
-            id: "ws-1".into(),
-            name: "web_search".into(),
-            input: json!({"query": "rust"}),
-            output: Some(json!({"results": ["Rust docs"]})),
-            status: Some("completed".into()),
-        };
-        let json = serde_json::to_string(&content).expect("serialize content");
-        let deserialized: ResponseContent =
-            serde_json::from_str(&json).expect("deserialize content");
-        assert_eq!(deserialized, content);
+    fn model_responses_pin_stop_names_and_default_missing_metadata() {
+        for (reason, name) in [
+            (StopReason::EndTurn, "EndTurn"),
+            (StopReason::ToolUse, "ToolUse"),
+            (StopReason::MaxTokens, "MaxTokens"),
+            (StopReason::StopSequence, "StopSequence"),
+            (StopReason::PauseTurn, "PauseTurn"),
+        ] {
+            let mut response = ModelResponse {
+                id: "msg-123".into(),
+                content: vec![ResponseContent::Text("hello".into())],
+                stop_reason: Some(reason),
+                usage: Usage {
+                    reported: true,
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..Usage::default()
+                },
+                metadata: ResponseMetadata::default(),
+            };
+            let mut wire = json!({
+                "id": "msg-123", "content": [{"Text":"hello"}], "stop_reason": name,
+                "usage": {"reported": true, "input_tokens": 10, "output_tokens": 5}
+            });
+            assert_eq!(
+                serde_json::from_value::<ModelResponse>(wire.clone()).unwrap(),
+                response
+            );
+            wire["metadata"] = json!({});
+            assert_eq!(serde_json::to_value(&response).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ModelResponse>(wire.clone()).unwrap(),
+                response
+            );
+
+            response.metadata.extras.push(ResponseExtra::ReasoningText {
+                text: "internal reasoning".into(),
+            });
+            wire["metadata"]["extras"] = json!([{"ReasoningText": {"text": "internal reasoning"}}]);
+            assert_eq!(serde_json::to_value(&response).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ModelResponse>(wire).unwrap(),
+                response
+            );
+        }
     }
 
     #[test]
-    fn response_extra_reasoning_text_roundtrip() {
-        let extra = ResponseExtra::ReasoningText {
-            text: "internal reasoning".into(),
-        };
-        let json = serde_json::to_string(&extra).expect("serialize response extra");
-        let deserialized: ResponseExtra =
-            serde_json::from_str(&json).expect("deserialize response extra");
-        assert_eq!(deserialized, extra);
+    fn response_content_distinguishes_local_and_hosted_tools() {
+        let content = vec![
+            ResponseContent::ToolUse {
+                id: "tu-1".into(),
+                name: "bash".into(),
+                input: json!({"cmd": "ls"}),
+            },
+            ResponseContent::HostedToolUse {
+                id: "ws-1".into(),
+                name: "web_search".into(),
+                input: json!({"query": "rust"}),
+                output: Some(json!({"results": ["Rust docs"]})),
+                status: Some("completed".into()),
+            },
+            ResponseContent::HostedToolUse {
+                id: "ws-2".into(),
+                name: "web_search".into(),
+                input: json!({"query": "rust"}),
+                output: None,
+                status: None,
+            },
+        ];
+        let wire = json!([
+            {"ToolUse": {"id": "tu-1", "name": "bash", "input": {"cmd": "ls"}}},
+            {"HostedToolUse": {
+                "id": "ws-1", "name": "web_search", "input": {"query": "rust"},
+                "output": {"results": ["Rust docs"]}, "status": "completed"
+            }},
+            {"HostedToolUse": {"id": "ws-2", "name": "web_search", "input": {"query": "rust"}}}
+        ]);
+        assert_eq!(serde_json::to_value(&content).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Vec<ResponseContent>>(wire).unwrap(),
+            content
+        );
     }
 
     #[test]
-    fn stream_event_tool_call_roundtrip() {
-        let event = StreamEvent::ToolCallStart {
-            index: 1,
-            id: "call_123".into(),
-            name: "get_weather".into(),
-            input: json!({}),
-        };
-        let json = serde_json::to_string(&event).expect("serialize stream event");
-        let deserialized: StreamEvent =
-            serde_json::from_str(&json).expect("deserialize stream event");
-        assert_eq!(deserialized, event);
-    }
-
-    #[test]
-    fn stream_event_hosted_tool_call_roundtrip() {
-        let event = StreamEvent::HostedToolCallDone {
-            index: 1,
-            id: "ws_123".into(),
-            name: "web_search".into(),
-            input: json!({"query": "rust"}),
-            output: Some(json!({"results": ["Rust docs"]})),
-            status: Some("completed".into()),
-        };
-        let json = serde_json::to_string(&event).expect("serialize stream event");
-        let deserialized: StreamEvent =
-            serde_json::from_str(&json).expect("deserialize stream event");
-        assert_eq!(deserialized, event);
+    fn stream_events_distinguish_local_starts_and_hosted_completions() {
+        let events = vec![
+            StreamEvent::ToolCallStart {
+                index: 1,
+                id: "call_123".into(),
+                name: "get_weather".into(),
+                input: json!({}),
+            },
+            StreamEvent::HostedToolCallDone {
+                index: 1,
+                id: "ws_123".into(),
+                name: "web_search".into(),
+                input: json!({"query": "rust"}),
+                output: Some(json!({"results": ["Rust docs"]})),
+                status: Some("completed".into()),
+            },
+        ];
+        let wire = json!([
+            {"ToolCallStart": {"index": 1, "id": "call_123", "name": "get_weather", "input": {}}},
+            {"HostedToolCallDone": {
+                "index": 1, "id": "ws_123", "name": "web_search", "input": {"query": "rust"},
+                "output": {"results": ["Rust docs"]}, "status": "completed"
+            }}
+        ]);
+        assert_eq!(serde_json::to_value(&events).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Vec<StreamEvent>>(wire).unwrap(),
+            events
+        );
     }
 }

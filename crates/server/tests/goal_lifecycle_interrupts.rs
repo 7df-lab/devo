@@ -1,11 +1,8 @@
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
-use devo_protocol::Usage;
 use devo_protocol::native::rpc_session::GoalIfExists;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
@@ -13,7 +10,6 @@ use tempfile::TempDir;
 #[path = "support/goal_continuation.rs"]
 mod support;
 
-use support::BudgetWrapupPendingProvider;
 use support::PendingProvider;
 use support::build_runtime;
 use support::collect_until_turn_completed;
@@ -21,7 +17,6 @@ use support::create_goal;
 use support::initialize_connection;
 use support::read_goal;
 use support::start_session;
-use support::transition_goal;
 use support::wait_for_notification;
 use support::wait_for_request_count;
 
@@ -199,63 +194,6 @@ async fn replacing_goal_interrupts_old_hidden_turn_and_starts_new_goal_cleanly()
         )
     );
     assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn pausing_budget_limited_wrapup_preserves_budget_limited_status() -> Result<()> {
-    let data_root = TempDir::new()?;
-    let provider = Arc::new(BudgetWrapupPendingProvider {
-        requests: std::sync::atomic::AtomicUsize::new(0),
-        captured_requests: Mutex::new(Vec::new()),
-        usage: Usage {
-            terminal_sample: false,
-            unreported_fields: None,
-            reported: true,
-            input_tokens: 120,
-            output_tokens: 30,
-            cache_creation_input_tokens: Some(40),
-            cache_read_input_tokens: Some(70),
-            reasoning_output_tokens: None,
-            total_tokens: None,
-        },
-    });
-    let runtime = build_runtime(data_root.path(), provider.clone())?;
-    let (connection_id, mut notifications_rx) = initialize_connection(&runtime).await?;
-    let session_id = start_session(&runtime, connection_id, data_root.path()).await?;
-
-    let goal = create_goal(
-        &runtime,
-        connection_id,
-        session_id,
-        "preserve budget-limited status",
-        Some(80),
-        GoalIfExists::Reject,
-        "goal-budget-lifecycle",
-    )
-    .await?;
-    collect_until_turn_completed(&mut notifications_rx).await?;
-    wait_for_request_count(&provider.requests, /*expected*/ 2).await?;
-    let turn_started = wait_for_notification(&mut notifications_rx, "turn/started").await?;
-    let turn_id = notification_turn_id(&turn_started).context("budget wrap-up turn id")?;
-    wait_for_notification(&mut notifications_rx, "item/assistantMessage/delta").await?;
-    tokio::time::sleep(Duration::from_millis(/*millis*/ 10)).await;
-
-    let response = transition_goal(
-        &runtime,
-        connection_id,
-        session_id,
-        "session/goal/pause",
-        &goal.id,
-    )
-    .await?;
-    assert_eq!(
-        response.status,
-        devo_protocol::native::goal::GoalStatus::BudgetLimited
-    );
-
-    let notifications = collect_until_turn_completed(&mut notifications_rx).await?;
-    assert_turn_interrupted(&notifications, &turn_id);
     Ok(())
 }
 

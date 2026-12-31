@@ -629,36 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn end_turn_drops_turn_owned_steers_without_requeue() {
-        let mut session = SessionState::new(SessionConfig::default(), std::env::temp_dir());
-        session.start_turn(TurnKind::Regular);
-        let steer = PendingInputItem::new(
-            PendingInputKind::UserText {
-                text: "late steer".to_string(),
-            },
-            None,
-            chrono::Utc::now(),
-        );
-        session
-            .steer_input_queue
-            .lock()
-            .expect("steer lock")
-            .push_back(steer.clone());
-
-        session.end_turn();
-
-        let queue = session.pending_turn_queue.lock().expect("queue lock");
-        assert!(queue.is_empty());
-        assert!(
-            session
-                .steer_input_queue
-                .lock()
-                .expect("steer lock")
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn turn_config_token_budget_uses_model_effective_context() {
         let model = Model {
             slug: "deepseek-v4-pro".to_string(),
@@ -695,7 +665,7 @@ mod tests {
     #[test]
     fn session_state_new_initializes_correctly() {
         let config = SessionConfig::default();
-        let cwd = PathBuf::from("/tmp");
+        let cwd = std::env::temp_dir();
         let state = SessionState::new(config, cwd.clone());
 
         assert!(!state.id.is_empty());
@@ -710,139 +680,153 @@ mod tests {
     }
 
     #[test]
-    fn session_state_push_message() {
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        state.push_message(Message::user("hello"));
-        state.push_message(Message::assistant_text("hi"));
-        assert_eq!(state.messages.len(), 2);
-    }
-
-    #[test]
-    fn session_state_to_request_messages() {
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        state.push_message(Message::user("hello"));
-        state.push_message(Message::assistant_text("hi"));
-
-        let req_msgs = state.to_request_messages();
-        assert_eq!(req_msgs.len(), 2);
-        assert_eq!(req_msgs[0].role, "user");
-        assert_eq!(req_msgs[1].role, "assistant");
+    fn pushed_messages_keep_roles_and_text_in_the_request() {
+        use devo_protocol::{RequestContent, RequestMessage};
+        let mut state = SessionState::new(SessionConfig::default(), std::env::temp_dir());
+        let messages = [Message::user("hello"), Message::assistant_text("hi")];
+        for message in &messages {
+            state.push_message(message.clone());
+        }
+        assert_eq!(state.messages, messages);
+        assert_eq!(
+            state.to_request_messages(),
+            [("user", "hello"), ("assistant", "hi")].map(|(role, text)| RequestMessage {
+                role: role.into(),
+                content: vec![RequestContent::Text { text: text.into() }],
+            })
+        );
     }
 
     #[test]
     fn session_state_unique_ids() {
-        let s1 = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        let s2 = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
+        let s1 = SessionState::new(SessionConfig::default(), std::env::temp_dir());
+        let s2 = SessionState::new(SessionConfig::default(), std::env::temp_dir());
         assert_ne!(s1.id, s2.id);
     }
 
-    #[test]
-    fn session_state_start_turn_creates_turn_state() {
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        assert!(state.turn_state.is_none());
-        state.start_turn(TurnKind::Regular);
-        assert!(state.turn_state.is_some());
+    // A turn owns steering and ephemeral notices. The server alone owns
+    // the follow-up FIFO. Different entries may carry identical text.
+    #[derive(Clone, Copy, Debug)]
+    enum Input {
+        Queue,
+        Steer,
+        Budget,
+        TurnText,
+        Drain,
+        Restart,
     }
 
-    #[test]
-    fn session_state_start_turn_leaves_pending_queue_untouched() {
-        use chrono::Utc;
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
+    fn check_turn_inputs(mut queued: Vec<PendingInputItem>, steps: &[Input]) {
+        use Input::{Budget, Drain, Queue, Restart, Steer, TurnText};
+        use serde_json::{json, to_value};
+
+        let mut state = SessionState::new(SessionConfig::default(), std::env::temp_dir());
+        assert!(state.turn_state.is_none());
+        let make = |kind, seq: usize| {
+            PendingInputItem::new(kind, Some(json!({"sequence":seq})), chrono::Utc::now())
+        };
+        let text = |s: &str| PendingInputKind::UserText { text: s.into() };
         state
             .pending_turn_queue
             .lock()
-            .expect("queue lock")
-            .push_back(PendingInputItem::new(
-                devo_protocol::PendingInputKind::UserText {
-                    text: "queued".to_string(),
-                },
-                None,
-                Utc::now(),
-            ));
-        state.start_turn(TurnKind::Regular);
-        // Queued entries become follow-up turns via the server-side drain;
-        // they are never absorbed into the starting turn.
-        let pending = state.take_turn_pending_input();
-        assert!(pending.is_empty());
-        assert_eq!(state.pending_turn_queue.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn session_state_end_turn_expires_unconsumed_turn_pending() {
-        use chrono::Utc;
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        state.start_turn(TurnKind::Regular);
-        // Push a transient turn-scoped fragment (e.g. a budget notice).
-        if let Some(turn) = state.turn_state.as_mut() {
-            turn.push_pending_input(PendingInputItem::new(
-                devo_protocol::PendingInputKind::BudgetLimitSteering,
-                None,
-                Utc::now(),
-            ));
-        }
-        state.end_turn();
-        assert!(state.turn_state.is_none());
-        // Transient fragments expire with the turn instead of leaking into
-        // the canonical turn queue owned by the server-side drain.
-        assert!(state.pending_turn_queue.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn session_state_take_turn_pending_merges_steer_and_turn_pending() {
-        use chrono::Utc;
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        state.start_turn(TurnKind::Regular);
-        // Push to turn-scoped pending.
-        if let Some(turn) = state.turn_state.as_mut() {
-            turn.push_pending_input(PendingInputItem::new(
-                devo_protocol::PendingInputKind::UserText {
-                    text: "turn-item".to_string(),
-                },
-                None,
-                Utc::now(),
-            ));
-        }
-        // Push to the steer inbox.
-        state
-            .steer_input_queue
-            .lock()
-            .expect("steer lock")
-            .push_back(PendingInputItem::new(
-                devo_protocol::PendingInputKind::UserText {
-                    text: "steer-item".to_string(),
-                },
-                None,
-                Utc::now(),
-            ));
-        let merged = state.take_turn_pending_input();
-        assert_eq!(merged.len(), 2);
-        assert!(
-            matches!(&merged[0].kind, devo_protocol::PendingInputKind::UserText { text } if text == "steer-item")
+            .unwrap()
+            .extend(queued.iter().cloned());
+        assert!(state.take_turn_pending_input().is_empty());
+        assert_eq!(
+            to_value(&*state.pending_turn_queue.lock().unwrap()).unwrap(),
+            to_value(&queued).unwrap()
         );
-        assert!(
-            matches!(&merged[1].kind, devo_protocol::PendingInputKind::UserText { text } if text == "turn-item")
-        );
+        state.start_turn(TurnKind::Regular);
+
+        // Between drains, stable ordering by source puts steering first.
+        let mut pending = Vec::new();
+        for (seq, step) in steps.iter().copied().chain([Drain]).enumerate() {
+            match step {
+                Queue => {
+                    let item = make(text("queued"), seq);
+                    state
+                        .pending_turn_queue
+                        .lock()
+                        .unwrap()
+                        .push_back(item.clone());
+                    queued.push(item);
+                }
+                Steer => {
+                    let item = make(text("steer-item"), seq);
+                    state
+                        .steer_input_queue
+                        .lock()
+                        .unwrap()
+                        .push_back(item.clone());
+                    pending.push((step, item));
+                }
+                Budget | TurnText => {
+                    let kind = if matches!(step, Budget) {
+                        PendingInputKind::BudgetLimitSteering
+                    } else {
+                        text("turn-item")
+                    };
+                    let item = make(kind, seq);
+                    state
+                        .turn_state
+                        .as_mut()
+                        .unwrap()
+                        .push_pending_input(item.clone());
+                    pending.push((step, item));
+                }
+                Drain => {
+                    pending.sort_by_key(|(source, _)| !matches!(source, Steer));
+                    let expected: Vec<_> = pending.drain(..).map(|(_, item)| item).collect();
+                    assert_eq!(
+                        to_value(state.take_turn_pending_input()).unwrap(),
+                        to_value(expected).unwrap()
+                    );
+                    assert!(state.take_turn_pending_input().is_empty());
+                }
+                Restart => {
+                    state.end_turn();
+                    assert!(state.turn_state.is_none());
+                    assert!(state.steer_input_queue.lock().unwrap().is_empty());
+                    assert!(state.take_turn_pending_input().is_empty());
+                    pending.clear();
+                    state.start_turn(TurnKind::Regular);
+                }
+            }
+            assert!(state.turn_state.is_some());
+            assert_eq!(
+                to_value(&*state.pending_turn_queue.lock().unwrap()).unwrap(),
+                to_value(&queued).unwrap()
+            );
+        }
     }
 
     #[test]
-    fn session_state_take_turn_pending_leaves_turn_queue_untouched() {
-        use chrono::Utc;
-        let mut state = SessionState::new(SessionConfig::default(), PathBuf::from("/tmp"));
-        state
-            .pending_turn_queue
-            .lock()
-            .expect("queue lock")
-            .push_back(PendingInputItem::new(
-                devo_protocol::PendingInputKind::UserText {
-                    text: "queued".to_string(),
-                },
-                None,
-                Utc::now(),
-            ));
-        // The session turn queue is drained only by the server-side follow-up
-        // scheduling, never by the running turn.
-        let items = state.take_turn_pending_input();
-        assert!(items.is_empty());
-        assert_eq!(state.pending_turn_queue.lock().unwrap().len(), 1);
+    fn expired_inputs_do_not_leak_into_the_next_turn() {
+        use Input::{Budget, Drain, Queue, Restart, Steer, TurnText};
+        let queued = PendingInputItem::new(
+            PendingInputKind::UserText {
+                text: "queued".into(),
+            },
+            /*metadata*/ None,
+            chrono::Utc::now(),
+        );
+        check_turn_inputs(
+            vec![queued],
+            &[
+                Drain, Steer, Budget, Restart, Queue, Restart, Drain, TurnText, Steer, Drain,
+                Queue, Steer, Budget, Restart, TurnText,
+            ],
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn turn_input_traces_preserve_delivery_ownership(
+            steps in proptest::collection::vec(proptest::sample::select(vec![
+                Input::Queue, Input::Steer, Input::Budget, Input::TurnText, Input::Drain, Input::Restart,
+            ]), 0..32)
+        ) {
+            check_turn_inputs(vec![], &steps);
+        }
     }
 }

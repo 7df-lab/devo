@@ -178,8 +178,15 @@ mod tests {
 
     use super::*;
 
+    fn local_client_builder() -> reqwest::ClientBuilder {
+        // Disable automatic system proxy discovery before injecting test routes.
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+    }
+
     fn env_from(
-        values: BTreeMap<&'static str, &'static str>,
+        values: BTreeMap<&str, &str>,
     ) -> impl Fn(&str) -> Result<String, std::env::VarError> {
         move |key| {
             values
@@ -208,83 +215,105 @@ mod tests {
     }
 
     #[test]
-    fn proxy_env_prefers_lowercase_values() {
-        let env = env_from(BTreeMap::from([
-            ("http_proxy", "http://lower.example:8080"),
-            ("HTTP_PROXY", "http://upper.example:8080"),
-        ]));
+    fn proxy_env_trims_before_selecting_case_aliases() {
+        for (left, right) in [("", ""), ("  ", "  "), ("", "  "), ("\u{2003}", "\t")] {
+            let https = format!("{left}socks5h://proxy.example:1080{right}");
+            let env = env_from(BTreeMap::from([
+                ("http_proxy", "http://lower.example:8080"),
+                ("HTTP_PROXY", "http://upper.example:8080"),
+                ("https_proxy", https.as_str()),
+                ("HTTPS_PROXY", "ignored"),
+                ("all_proxy", "http://all.example"),
+                ("ALL_PROXY", "ignored"),
+                ("NO_PROXY", "  127.0.0.1,localhost  "),
+                ("no_proxy", "ignored.example"),
+            ]));
 
-        assert_eq!(
-            ProxyEnv::from_env(env).http,
-            Some("http://lower.example:8080".to_string())
-        );
+            assert_eq!(
+                ProxyEnv::from_env(env),
+                ProxyEnv {
+                    http: Some("http://lower.example:8080".into()),
+                    https: Some("socks5h://proxy.example:1080".into()),
+                    all: Some("http://all.example".into()),
+                    no_proxy: Some("127.0.0.1,localhost".into()),
+                }
+            );
+        }
     }
 
     #[test]
-    fn proxy_env_trims_values() {
-        let env = env_from(BTreeMap::from([(
-            "https_proxy",
-            "  socks5h://proxy.example:1080  ",
-        )]));
+    fn blank_values_behave_like_missing_keys() {
+        for blank in ["", "   ", "\t\u{2003}"] {
+            let env = env_from(BTreeMap::from([
+                ("http_proxy", blank),
+                ("https_proxy", blank),
+                ("HTTPS_PROXY", "https://fallback.example"),
+                ("all_proxy", blank),
+                ("ALL_PROXY", "http://all.example"),
+                ("NO_PROXY", blank),
+                ("no_proxy", "localhost"),
+            ]));
 
-        assert_eq!(
-            ProxyEnv::from_env(env).https,
-            Some("socks5h://proxy.example:1080".to_string())
-        );
-    }
-
-    #[test]
-    fn proxy_env_trims_trailing_whitespace() {
-        let env = env_from(BTreeMap::from([(
-            "https_proxy",
-            "socks5h://proxy.example:1080  ",
-        )]));
-
-        assert_eq!(
-            ProxyEnv::from_env(env).https,
-            Some("socks5h://proxy.example:1080".to_string())
-        );
-    }
-
-    #[test]
-    fn proxy_env_ignores_whitespace_only_values() {
-        let env = env_from(BTreeMap::from([("http_proxy", "   ")]));
-
-        assert_eq!(ProxyEnv::from_env(env).http, None);
-    }
-
-    #[test]
-    fn proxy_env_reads_no_proxy_values() {
-        let env = env_from(BTreeMap::from([
-            ("NO_PROXY", "  127.0.0.1,localhost  "),
-            ("no_proxy", "ignored.example"),
-        ]));
-
-        assert_eq!(
-            ProxyEnv::from_env(env).no_proxy,
-            Some("127.0.0.1,localhost".to_string())
-        );
+            assert_eq!(
+                ProxyEnv::from_env(env),
+                ProxyEnv {
+                    http: None,
+                    https: Some("https://fallback.example".into()),
+                    all: Some("http://all.example".into()),
+                    no_proxy: Some("localhost".into()),
+                }
+            );
+        }
     }
 
     #[tokio::test]
-    async fn http_proxy_env_applies_to_https_requests() {
+    async fn https_connect_prefers_config_then_https_then_http() -> Result<()> {
+        // Observe CONNECT before TLS starts. Even a direct or misrouted request
+        // can only reach our second loopback listener.
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let other = TcpListener::bind("127.0.0.1:0").await?;
+        let target = other.local_addr()?;
+        let proxy_url = format!("http://{}", proxy.local_addr()?);
+        let other_url = format!("http://{target}");
+        let expected = format!("CONNECT {target} HTTP/1.1\r\n");
+        for (config, http, https) in [
+            (None, &proxy_url, None),
+            (None, &other_url, Some(&proxy_url)),
+            (Some(proxy_url.as_str()), &other_url, Some(&other_url)),
+        ] {
+            let mut env = BTreeMap::from([("http_proxy", http.as_str())]);
+            if let Some(url) = https {
+                env.insert("https_proxy", url);
+            }
+            let client =
+                apply_proxy_with_env(local_client_builder(), config, env_from(env))?.build()?;
+
+            tokio::select! {
+                result = client.get(format!("https://{target}/")).send() =>
+                    panic!("request ended before CONNECT: {result:?}"),
+                _ = other.accept() => panic!("wrong route for config={config:?}, https_proxy={https:?}"),
+                line = async {
+                    let (mut stream, _) = proxy.accept().await.expect("accept CONNECT");
+                    let mut line = vec![0; expected.len()];
+                    stream.read_exact(&mut line).await.expect("read CONNECT");
+                    line
+                } => assert_eq!(line.as_slice(), expected.as_bytes()),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_proxy_env_applies_to_http_requests() {
         let target_url = spawn_response_server("proxied").await;
         let proxy_url = spawn_response_server("proxy").await;
-        let env = move |key: &str| -> std::result::Result<String, std::env::VarError> {
-            match key {
-                "http_proxy" => Ok(proxy_url.clone()),
-                _ => Err(std::env::VarError::NotPresent),
-            }
-        };
+        let env = env_from(BTreeMap::from([("http_proxy", proxy_url.as_str())]));
 
-        let client = apply_proxy_with_env(
-            reqwest::Client::builder().timeout(Duration::from_secs(5)),
-            None,
-            env,
-        )
-        .expect("proxy config")
-        .build()
-        .expect("client");
+        let client =
+            apply_proxy_with_env(local_client_builder(), /*config_proxy_url*/ None, env)
+                .expect("proxy config")
+                .build()
+                .expect("client");
         let body = client
             .get(target_url)
             .send()
@@ -301,22 +330,16 @@ mod tests {
     async fn no_proxy_bypasses_matching_env_proxy() {
         let target_url = spawn_response_server("direct").await;
         let proxy_url = spawn_response_server("proxied").await;
-        let env = move |key: &str| -> std::result::Result<String, std::env::VarError> {
-            match key {
-                "http_proxy" => Ok(proxy_url.clone()),
-                "NO_PROXY" => Ok("127.0.0.1".to_string()),
-                _ => Err(std::env::VarError::NotPresent),
-            }
-        };
+        let env = env_from(BTreeMap::from([
+            ("http_proxy", proxy_url.as_str()),
+            ("NO_PROXY", "127.0.0.1"),
+        ]));
 
-        let client = apply_proxy_with_env(
-            reqwest::Client::builder().timeout(Duration::from_secs(5)),
-            None,
-            env,
-        )
-        .expect("proxy config")
-        .build()
-        .expect("client");
+        let client =
+            apply_proxy_with_env(local_client_builder(), /*config_proxy_url*/ None, env)
+                .expect("proxy config")
+                .build()
+                .expect("client");
         let body = client
             .get(target_url)
             .send()
@@ -338,13 +361,10 @@ mod tests {
             no_proxy: Some("127.0.0.1".to_string()),
         };
 
-        let client = apply_proxy_config(
-            reqwest::Client::builder().timeout(Duration::from_secs(5)),
-            &config,
-        )
-        .expect("proxy config")
-        .build()
-        .expect("client");
+        let client = apply_proxy_config(local_client_builder(), &config)
+            .expect("proxy config")
+            .build()
+            .expect("client");
         let body = client
             .get(target_url)
             .send()

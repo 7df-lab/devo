@@ -34,7 +34,7 @@ pub fn run(corpus: &Path) -> Result<()> {
                     "invalid rollout line {} in {}:\n{}",
                     index + 1,
                     path.display(),
-                    truncate(&line, 240)
+                    truncate(&line, /*max*/ 240)
                 )
             })?;
             line_count += 1;
@@ -65,6 +65,40 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max])
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn malformed_rollout_keeps_line_number_and_a_bounded_utf8_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("broken.jsonl");
+        let prefix = "z".repeat(239);
+        for (suffix, shown) in [("x", "x"), ("xy", "x…"), ("€", "…"), ("🦀", "…")] {
+            fs::write(&file, format!("\n{prefix}{suffix}\n"))?;
+            let error = run(dir.path()).expect_err("invalid JSONL should be rejected");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid rollout line 2 in {}:\n{prefix}{shown}",
+                    file.display()
+                )
+            );
+            assert!(
+                error
+                    .downcast_ref::<devo_core::RolloutLineReadError>()
+                    .is_some()
+            );
+        }
+        Ok(())
     }
 }

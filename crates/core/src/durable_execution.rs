@@ -619,76 +619,48 @@ mod tests {
         assert!(replay.incorporated_input_ids.is_empty());
     }
 
-    /// A delta checkpoint replays to exactly the state of the equivalent
-    /// full checkpoint — replay consumers cannot tell the encodings apart.
     #[test]
-    fn leg_checkpoint_replays_to_full_checkpoint_state() {
-        let prompt_a = vec![call_item("a"), call_item("b")];
-        let tail = vec![call_item("c")];
-        let delta_replay = replay_of(&[
-            ExecutionRecord::PromptCheckpoint {
-                incorporated_input_ids: Vec::new(),
-                turn_input_indices: Vec::new(),
-                items: prompt_a.clone(),
-                counters: None,
-            },
-            ExecutionRecord::LegCheckpoint {
-                incorporated_input_ids: Vec::new(),
-                turn_input_indices: Vec::new(),
-                from: prompt_a.len(),
-                items: tail,
-                counters: None,
-            },
-        ]);
-        let full_replay = replay_of(&[ExecutionRecord::PromptCheckpoint {
-            incorporated_input_ids: Vec::new(),
+    fn every_delta_cut_matches_a_full_checkpoint_or_fails_atomically() {
+        let full = |items, incorporated_input_ids| ExecutionRecord::PromptCheckpoint {
+            items,
+            incorporated_input_ids,
             turn_input_indices: Vec::new(),
-            items: vec![call_item("a"), call_item("b"), call_item("c")],
             counters: None,
-        }]);
-        assert_eq!(delta_replay, full_replay);
-    }
-
-    /// The delta replaces the tail from `from`, matching the full
-    /// checkpoint's replace semantics when the prompt shrinks above `from`.
-    #[test]
-    fn leg_checkpoint_replaces_tail_not_appends() {
-        let replay = replay_of(&[
-            ExecutionRecord::PromptCheckpoint {
-                incorporated_input_ids: Vec::new(),
-                turn_input_indices: Vec::new(),
-                items: vec![call_item("a"), call_item("b"), call_item("c")],
-                counters: None,
-            },
-            ExecutionRecord::LegCheckpoint {
-                incorporated_input_ids: Vec::new(),
-                turn_input_indices: Vec::new(),
-                from: 1,
-                items: vec![call_item("x")],
-                counters: None,
-            },
-        ]);
-        assert_eq!(replay.items, vec![call_item("a"), call_item("x")]);
-    }
-
-    /// A base beyond the replay length means the journal was reordered or
-    /// truncated; fail closed rather than replay a fabricated prompt.
-    #[test]
-    fn leg_checkpoint_beyond_replay_length_is_rejected() {
-        let mut replay = replay_of(&[ExecutionRecord::PromptCheckpoint {
-            incorporated_input_ids: Vec::new(),
-            turn_input_indices: Vec::new(),
-            items: vec![call_item("a")],
-            counters: None,
-        }]);
-        let result = replay.apply(&ExecutionRecord::LegCheckpoint {
-            incorporated_input_ids: Vec::new(),
-            turn_input_indices: Vec::new(),
-            from: 5,
-            items: vec![call_item("b")],
-            counters: None,
-        });
-        assert!(result.is_err());
+        };
+        let base = ["a", "b", "c"].map(call_item);
+        let tails = [
+            vec![],
+            vec![call_item("b")],
+            vec![call_item("c")],
+            vec![call_item("x")],
+            vec![call_item("b"), call_item("x")],
+        ];
+        for len in 0..=base.len() {
+            let initial = replay_of(&[full(base[..len].to_vec(), vec![])]);
+            for from in 0..=5 {
+                for tail in &tails {
+                    for ids in [vec![], vec![devo_protocol::ItemId::new()]] {
+                        let mut actual = initial.clone();
+                        let result = actual.apply(&ExecutionRecord::LegCheckpoint {
+                            from,
+                            items: tail.clone(),
+                            incorporated_input_ids: ids.clone(),
+                            turn_input_indices: Vec::new(),
+                            counters: None,
+                        });
+                        if from > len {
+                            assert!(result.is_err());
+                            assert_eq!(actual, initial);
+                            continue;
+                        }
+                        result.unwrap();
+                        let expected = [base[..from].to_vec(), tail.clone()].concat();
+                        assert_eq!(actual.items, expected);
+                        assert_eq!(actual, replay_of(&[full(expected, ids)]));
+                    }
+                }
+            }
+        }
     }
 
     /// Duplicate entries inside one batch commit once; a conflicting entry
